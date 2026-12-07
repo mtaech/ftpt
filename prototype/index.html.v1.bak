@@ -1,0 +1,3295 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Photo Tool 2.0 Pro - 专业数字暗房人机工程原型 (含完整导入与打开工作流)</title>
+  <style>
+    :root {
+      --bg-darkroom: #0c0d10;
+      --bg-canvas: #121317;
+      --bg-surface: #18191f;
+      --bg-surface-elevated: #20222a;
+      --bg-hover: #292c36;
+      --border-subtle: rgba(255, 255, 255, 0.08);
+      --border-medium: rgba(255, 255, 255, 0.16);
+      --border-active: #3b82f6;
+      --text-main: #f1f3f7;
+      --text-muted: #949aa8;
+      --text-dim: #5c6374;
+      --accent: #3b82f6;
+      --accent-hover: #60a5fa;
+      --accent-glow: rgba(59, 130, 246, 0.3);
+      --pick-green: #22c55e;
+      --pick-green-glow: rgba(34, 197, 94, 0.25);
+      --reject-red: #ef4444;
+      --reject-red-glow: rgba(239, 68, 68, 0.25);
+      --rating-amber: #f59e0b;
+      --font-ui: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Noto Sans SC", sans-serif;
+      --font-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+      --radius-sm: 3px;
+      --radius-md: 5px;
+      --radius-lg: 8px;
+    }
+
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+      user-select: none;
+    }
+
+    body {
+      font-family: var(--font-ui);
+      background-color: var(--bg-darkroom);
+      color: var(--text-main);
+      overflow: hidden;
+      height: 100vh;
+      display: flex;
+      flex-direction: column;
+      font-size: 13px;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    /* ── 顶部一体化命令栏 (38px 极致紧凑) ── */
+    #top-bar {
+      height: 38px;
+      background: var(--bg-surface);
+      border-bottom: 1px solid var(--border-subtle);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 12px;
+      z-index: 50;
+      flex-shrink: 0;
+      position: relative;
+    }
+
+    .top-left {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .dir-badge {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      background: var(--bg-surface-elevated);
+      padding: 3px 8px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border-subtle);
+      cursor: pointer;
+      transition: all 0.15s;
+      position: relative;
+    }
+    .dir-badge:hover {
+      background: var(--bg-hover);
+      border-color: var(--border-medium);
+    }
+    .dir-badge .icon { color: var(--accent); font-size: 13px; }
+    .dir-badge .name { font-weight: 600; font-size: 12px; color: var(--text-main); }
+    .dir-badge .count { color: var(--text-muted); font-size: 11px; font-family: var(--font-mono); }
+
+    /* 面包屑下拉菜单 */
+    #dir-menu-dropdown {
+      display: none;
+      position: absolute;
+      top: 36px;
+      left: 12px;
+      background: var(--bg-surface-elevated);
+      border: 1px solid var(--border-medium);
+      border-radius: var(--radius-md);
+      box-shadow: 0 12px 32px rgba(0,0,0,0.7);
+      padding: 6px;
+      z-index: 100;
+      min-width: 280px;
+    }
+    #dir-menu-dropdown.open { display: block; }
+    .dropdown-item {
+      padding: 6px 10px;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      border-radius: var(--radius-sm);
+      color: var(--text-muted);
+      cursor: pointer;
+      font-size: 12px;
+    }
+    .dropdown-item:hover { background: var(--bg-hover); color: var(--text-main); }
+    .dropdown-divider { height: 1px; background: var(--border-subtle); margin: 4px 0; }
+
+    .device-pill {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+      background: rgba(34, 197, 94, 0.1);
+      border: 1px solid rgba(34, 197, 94, 0.28);
+      color: var(--pick-green);
+      font-size: 11px;
+      padding: 2px 8px;
+      border-radius: 12px;
+      font-weight: 500;
+      cursor: pointer;
+    }
+    .device-pill:hover {
+      background: rgba(34, 197, 94, 0.18);
+    }
+    .device-pill .dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: var(--pick-green);
+      box-shadow: 0 0 6px var(--pick-green);
+    }
+
+    /* 核心视图切换分段器 */
+    .view-segmented {
+      display: flex;
+      background: var(--bg-darkroom);
+      padding: 2px;
+      border-radius: var(--radius-md);
+      border: 1px solid var(--border-subtle);
+      gap: 2px;
+    }
+    .view-btn {
+      background: transparent;
+      border: none;
+      color: var(--text-muted);
+      padding: 4px 10px;
+      border-radius: var(--radius-sm);
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      gap: 5px;
+      transition: all 0.15s ease;
+    }
+    .view-btn:hover {
+      color: var(--text-main);
+      background: var(--bg-surface-elevated);
+    }
+    .view-btn.active {
+      color: #fff;
+      background: var(--accent);
+      box-shadow: 0 1px 3px var(--accent-glow);
+    }
+    .view-btn kbd {
+      font-family: var(--font-mono);
+      font-size: 10px;
+      opacity: 0.7;
+      background: rgba(0,0,0,0.3);
+      padding: 1px 4px;
+      border-radius: 2px;
+    }
+
+    .top-right {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .ai-status {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      background: rgba(59, 130, 246, 0.1);
+      border: 1px solid rgba(59, 130, 246, 0.25);
+      color: var(--accent-hover);
+      padding: 2px 8px;
+      border-radius: 12px;
+      font-size: 11px;
+    }
+    .ai-spinner {
+      width: 9px;
+      height: 9px;
+      border: 1.5px solid var(--accent);
+      border-top-color: transparent;
+      border-radius: 50%;
+      animation: spin 0.8s linear infinite;
+    }
+    @keyframes spin { 100% { transform: rotate(360deg); } }
+
+    .btn-icon {
+      background: transparent;
+      border: 1px solid transparent;
+      color: var(--text-muted);
+      width: 28px;
+      height: 28px;
+      border-radius: var(--radius-sm);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      font-size: 12px;
+      transition: all 0.15s;
+    }
+    .btn-icon:hover {
+      background: var(--bg-hover);
+      border-color: var(--border-subtle);
+      color: var(--text-main);
+    }
+
+    /* 暗房背景色选择器 */
+    .bg-mode-dropdown {
+      display: flex;
+      align-items: center;
+      background: var(--bg-darkroom);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-sm);
+      padding: 2px 4px;
+      gap: 3px;
+    }
+    .bg-color-dot {
+      width: 12px;
+      height: 12px;
+      border-radius: 2px;
+      cursor: pointer;
+      border: 1px solid rgba(255,255,255,0.2);
+    }
+    .bg-color-dot.active {
+      outline: 1.5px solid var(--accent);
+      outline-offset: 1px;
+    }
+
+    /* ── 主工作区 (完全移除 Activity Bar) ── */
+    #main-workspace {
+      display: flex;
+      flex: 1;
+      overflow: hidden;
+      position: relative;
+    }
+
+    /* 左侧导航栏 */
+    #left-panel {
+      width: 240px;
+      background: var(--bg-surface);
+      border-right: 1px solid var(--border-subtle);
+      display: flex;
+      flex-direction: column;
+      flex-shrink: 0;
+      transition: width 0.22s cubic-bezier(0.2, 0.8, 0.2, 1);
+      overflow: hidden;
+      position: relative;
+    }
+    #left-panel.collapsed { width: 0; border-right: none; }
+
+    .panel-header {
+      height: 32px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 10px;
+      border-bottom: 1px solid var(--border-subtle);
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--text-dim);
+      text-transform: uppercase;
+      letter-spacing: 0.5px;
+    }
+    .panel-header .collapse-btn {
+      cursor: pointer;
+      color: var(--text-muted);
+      padding: 2px 4px;
+      border-radius: 2px;
+    }
+    .panel-header .collapse-btn:hover { color: var(--text-main); background: var(--bg-hover); }
+
+    .panel-content {
+      flex: 1;
+      overflow-y: auto;
+      padding: 8px 8px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    /* 打开与导入主操作区 */
+    .primary-action-block {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .btn-primary-open {
+      width: 100%;
+      height: 32px;
+      background: var(--accent);
+      border: none;
+      color: #fff;
+      font-size: 12px;
+      font-weight: 600;
+      border-radius: var(--radius-sm);
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      box-shadow: 0 2px 8px var(--accent-glow);
+      transition: all 0.15s;
+    }
+    .btn-primary-open:hover {
+      background: var(--accent-hover);
+      transform: translateY(-1px);
+    }
+    .btn-secondary-import {
+      width: 100%;
+      height: 28px;
+      background: var(--bg-surface-elevated);
+      border: 1px solid var(--border-subtle);
+      color: var(--text-main);
+      font-size: 11px;
+      font-weight: 500;
+      border-radius: var(--radius-sm);
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      transition: all 0.15s;
+    }
+    .btn-secondary-import:hover {
+      background: var(--bg-hover);
+      border-color: var(--border-medium);
+    }
+
+    /* 相机存储卡读卡器卡片 */
+    .device-card-ingest {
+      background: rgba(34, 197, 94, 0.05);
+      border: 1px solid rgba(34, 197, 94, 0.25);
+      border-radius: var(--radius-md);
+      padding: 8px 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .dev-card-head {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .dev-icon {
+      font-size: 18px;
+    }
+    .dev-info {
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+    }
+    .dev-name { font-size: 12px; font-weight: 600; color: #fff; }
+    .dev-meta { font-size: 10px; color: var(--text-muted); font-family: var(--font-mono); }
+    .btn-card-ingest {
+      width: 100%;
+      height: 26px;
+      background: rgba(34, 197, 94, 0.15);
+      border: 1px solid rgba(34, 197, 94, 0.4);
+      color: var(--pick-green);
+      font-size: 11px;
+      font-weight: 600;
+      border-radius: var(--radius-sm);
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 5px;
+      transition: all 0.15s;
+    }
+    .btn-card-ingest:hover {
+      background: var(--pick-green);
+      color: #000;
+    }
+
+    .nav-section-title {
+      font-size: 10px;
+      color: var(--text-dim);
+      padding: 2px 4px;
+      font-weight: 700;
+      letter-spacing: 0.5px;
+    }
+    .nav-item {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      padding: 5px 8px;
+      border-radius: var(--radius-sm);
+      color: var(--text-muted);
+      cursor: pointer;
+      font-size: 12px;
+      transition: all 0.12s;
+    }
+    .nav-item:hover { background: var(--bg-hover); color: var(--text-main); }
+    .nav-item.active {
+      background: var(--bg-surface-elevated);
+      color: var(--accent);
+      font-weight: 500;
+      border-left: 2.5px solid var(--accent);
+      padding-left: 5.5px;
+    }
+    .nav-item .count { margin-left: auto; font-size: 11px; color: var(--text-dim); font-family: var(--font-mono); }
+
+    /* 中央视口 */
+    #center-canvas {
+      flex: 1;
+      background: var(--bg-canvas);
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+      position: relative;
+      transition: background 0.2s;
+    }
+
+    /* 空态引导 (Empty State) */
+    #empty-state-view {
+      display: none;
+      flex: 1;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 16px;
+      background: var(--bg-canvas);
+    }
+    #empty-state-view.active { display: flex; }
+    .empty-icon-wrap {
+      width: 72px;
+      height: 72px;
+      border-radius: 50%;
+      background: var(--bg-surface-elevated);
+      border: 1px solid var(--border-medium);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 32px;
+      color: var(--accent);
+    }
+    .empty-title { font-size: 16px; font-weight: 600; color: var(--text-main); }
+    .empty-desc { font-size: 12px; color: var(--text-muted); max-width: 340px; text-align: center; line-height: 1.6; }
+    .empty-actions { display: flex; gap: 10px; margin-top: 8px; }
+
+    /* 全屏拖拽遮罩 (Drag & Drop Overlay) */
+    #drag-overlay {
+      display: none;
+      position: absolute;
+      inset: 0;
+      background: rgba(15, 17, 23, 0.88);
+      backdrop-filter: blur(8px);
+      border: 2px dashed var(--accent);
+      z-index: 200;
+      align-items: center;
+      justify-content: center;
+      flex-direction: column;
+      gap: 12px;
+      pointer-events: none;
+    }
+    #drag-overlay.active { display: flex; }
+    .drag-icon { font-size: 48px; color: var(--accent); animation: bounce 1s infinite alternate; }
+    @keyframes bounce { from { transform: translateY(0); } to { transform: translateY(-8px); } }
+
+    /* 视图容器 */
+    .view-pane {
+      flex: 1;
+      display: none;
+      overflow: hidden;
+      position: relative;
+    }
+    .view-pane.active { display: flex; flex-direction: column; }
+
+    /* ── 视图 1: Grid 网格 ── */
+    #grid-scroll-area {
+      flex: 1;
+      overflow-y: auto;
+      padding: 12px;
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
+      gap: 12px;
+      align-content: start;
+    }
+
+    .photo-card {
+      background: var(--bg-surface);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-md);
+      overflow: hidden;
+      cursor: pointer;
+      display: flex;
+      flex-direction: column;
+      transition: border-color 0.15s, transform 0.15s, box-shadow 0.15s;
+      position: relative;
+    }
+    .photo-card:hover {
+      border-color: var(--border-medium);
+      transform: translateY(-2px);
+      box-shadow: 0 4px 12px rgba(0,0,0,0.3);
+    }
+    .photo-card.selected {
+      border-color: var(--accent);
+      box-shadow: 0 0 0 2px var(--accent-glow);
+    }
+
+    .photo-card .thumb-wrap {
+      width: 100%;
+      aspect-ratio: 3 / 2;
+      background: #0f1013;
+      position: relative;
+      overflow: hidden;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .thumb-wrap img {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      transition: transform 0.25s ease;
+    }
+    .photo-card:hover .thumb-wrap img {
+      transform: scale(1.02);
+    }
+
+    .thumb-badge-format {
+      position: absolute;
+      top: 6px;
+      left: 6px;
+      background: rgba(15, 17, 23, 0.8);
+      backdrop-filter: blur(4px);
+      padding: 1px 5px;
+      border-radius: 2px;
+      font-size: 10px;
+      font-family: var(--font-mono);
+      font-weight: 600;
+      color: #cbd5e1;
+      border: 1px solid rgba(255,255,255,0.1);
+    }
+    .thumb-badge-flag {
+      position: absolute;
+      top: 6px;
+      right: 6px;
+      width: 18px;
+      height: 18px;
+      border-radius: 50%;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 10px;
+      font-weight: 700;
+      box-shadow: 0 2px 4px rgba(0,0,0,0.4);
+    }
+    .thumb-badge-flag.pick { background: var(--pick-green); color: #fff; }
+    .thumb-badge-flag.reject { background: var(--reject-red); color: #fff; }
+
+    .thumb-badge-burst {
+      position: absolute;
+      bottom: 6px;
+      left: 6px;
+      background: rgba(15, 17, 23, 0.85);
+      border: 1px solid rgba(245, 158, 11, 0.3);
+      padding: 1px 6px;
+      border-radius: 2px;
+      font-size: 10px;
+      color: #fbbf24;
+      display: flex;
+      align-items: center;
+      gap: 3px;
+      font-weight: 500;
+      backdrop-filter: blur(4px);
+    }
+    .thumb-badge-best {
+      position: absolute;
+      bottom: 6px;
+      right: 6px;
+      background: rgba(245, 158, 11, 0.95);
+      color: #000;
+      font-size: 9px;
+      font-weight: 700;
+      padding: 1px 5px;
+      border-radius: 2px;
+    }
+
+    .photo-card .meta-bar {
+      padding: 6px 8px;
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+      background: var(--bg-surface);
+      border-top: 1px solid rgba(255,255,255,0.03);
+    }
+    .meta-row-1 {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 11px;
+    }
+    .meta-name { font-weight: 500; font-family: var(--font-mono); color: var(--text-main); }
+    .meta-stars { color: var(--rating-amber); font-size: 10px; letter-spacing: -1px; }
+    .meta-row-2 {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 11px;
+    }
+    .meta-species {
+      color: var(--accent-hover);
+      font-size: 11px;
+      font-weight: 500;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .meta-confidence { font-family: var(--font-mono); font-size: 10px; color: var(--text-dim); }
+
+    /* 网格底部常驻 Culling 筛选条 (30px) */
+    #bottom-culling-bar {
+      height: 30px;
+      background: var(--bg-surface);
+      border-top: 1px solid var(--border-subtle);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 12px;
+      font-size: 11px;
+      flex-shrink: 0;
+    }
+    .culling-group {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .filter-chip {
+      background: var(--bg-darkroom);
+      border: 1px solid var(--border-subtle);
+      color: var(--text-muted);
+      padding: 2px 7px;
+      border-radius: var(--radius-sm);
+      cursor: pointer;
+      font-size: 11px;
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      transition: all 0.12s;
+    }
+    .filter-chip:hover { color: var(--text-main); border-color: var(--border-medium); }
+    .filter-chip.active {
+      background: var(--bg-surface-elevated);
+      color: var(--accent);
+      border-color: var(--accent);
+      font-weight: 500;
+    }
+
+    .auto-advance-toggle {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+      padding: 2px 8px;
+      border-radius: var(--radius-sm);
+      background: rgba(34, 197, 94, 0.08);
+      border: 1px solid rgba(34, 197, 94, 0.25);
+      color: var(--pick-green);
+      font-weight: 500;
+      cursor: pointer;
+      transition: all 0.15s;
+    }
+    .auto-advance-toggle.off {
+      background: var(--bg-darkroom);
+      border-color: var(--border-subtle);
+      color: var(--text-dim);
+    }
+
+    /* ── 视图 2: Loupe 单图审焦 ── */
+    #loupe-view {
+      position: relative;
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+    }
+    .loupe-viewport {
+      flex: 1;
+      position: relative;
+      overflow: hidden;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background: var(--bg-canvas);
+      cursor: grab;
+    }
+    .loupe-viewport:active { cursor: grabbing; }
+
+    .image-stage {
+      position: absolute;
+      transition: transform 0.28s cubic-bezier(0.16, 1, 0.3, 1);
+      transform-origin: center center;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .image-stage img {
+      max-width: 88vw;
+      max-height: 74vh;
+      border-radius: 2px;
+      box-shadow: 0 10px 40px rgba(0,0,0,0.7);
+      pointer-events: none;
+    }
+
+    .focus-reticle {
+      position: absolute;
+      width: 52px;
+      height: 52px;
+      border: 1.5px solid #f59e0b;
+      border-radius: 50%;
+      pointer-events: none;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      transform: translate(-50%, -50%);
+      box-shadow: 0 0 16px rgba(245, 158, 11, 0.45);
+      transition: opacity 0.2s;
+    }
+    .focus-reticle::after {
+      content: "";
+      width: 6px;
+      height: 6px;
+      background: #f59e0b;
+      border-radius: 50%;
+    }
+    .focus-reticle-crosshair {
+      position: absolute;
+      width: 100%;
+      height: 100%;
+      pointer-events: none;
+    }
+    .focus-reticle-crosshair::before {
+      content: "";
+      position: absolute;
+      top: 50%;
+      left: -6px;
+      right: -6px;
+      height: 1px;
+      background: rgba(245, 158, 11, 0.6);
+    }
+    .focus-reticle-crosshair::after {
+      content: "";
+      position: absolute;
+      left: 50%;
+      top: -6px;
+      bottom: -6px;
+      width: 1px;
+      background: rgba(245, 158, 11, 0.6);
+    }
+
+    .focus-label {
+      position: absolute;
+      top: -22px;
+      left: 50%;
+      transform: translateX(-50%);
+      background: rgba(15, 17, 23, 0.9);
+      border: 1px solid #f59e0b;
+      color: #f59e0b;
+      font-weight: 700;
+      font-size: 10px;
+      font-family: var(--font-mono);
+      padding: 1px 6px;
+      border-radius: 3px;
+      white-space: nowrap;
+      box-shadow: 0 2px 8px rgba(0,0,0,0.5);
+    }
+
+    /* 胶片条 Filmstrip (72px) */
+    #filmstrip-bar {
+      height: 72px;
+      background: var(--bg-surface);
+      border-top: 1px solid var(--border-subtle);
+      display: flex;
+      align-items: center;
+      padding: 0 8px;
+      gap: 6px;
+      overflow-x: auto;
+      flex-shrink: 0;
+    }
+    .filmstrip-item {
+      height: 56px;
+      aspect-ratio: 3 / 2;
+      border-radius: var(--radius-sm);
+      background: #0f1013;
+      border: 1.5px solid transparent;
+      overflow: hidden;
+      cursor: pointer;
+      flex-shrink: 0;
+      position: relative;
+      transition: all 0.15s;
+    }
+    .filmstrip-item:hover { border-color: var(--border-medium); }
+    .filmstrip-item.active {
+      border-color: var(--accent);
+      box-shadow: 0 0 0 1px var(--accent);
+    }
+    .filmstrip-item img { width: 100%; height: 100%; object-fit: cover; }
+    .filmstrip-item .fs-badge {
+      position: absolute;
+      bottom: 2px;
+      right: 2px;
+      background: rgba(0,0,0,0.8);
+      font-size: 9px;
+      padding: 1px 4px;
+      border-radius: 2px;
+      color: var(--rating-amber);
+      font-weight: 600;
+    }
+
+    /* 悬浮工具栏 HUD */
+    .loupe-hud {
+      position: absolute;
+      bottom: 84px;
+      left: 50%;
+      transform: translateX(-50%);
+      background: rgba(24, 25, 31, 0.88);
+      backdrop-filter: blur(14px);
+      border: 1px solid var(--border-medium);
+      padding: 4px 8px;
+      border-radius: 24px;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      box-shadow: 0 8px 24px rgba(0,0,0,0.6);
+      z-index: 30;
+    }
+    .hud-btn {
+      background: transparent;
+      border: none;
+      color: var(--text-muted);
+      padding: 4px 10px;
+      border-radius: 14px;
+      font-size: 11px;
+      font-weight: 500;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      gap: 5px;
+      transition: all 0.15s;
+    }
+    .hud-btn:hover { color: #fff; background: var(--bg-hover); }
+    .hud-btn.active { color: #fff; background: var(--accent); }
+
+    /* ── 视图 3: Compare 双图 A/B 对比 ── */
+    #compare-view {
+      flex: 1;
+      display: flex;
+      overflow: hidden;
+    }
+    .compare-pane {
+      flex: 1;
+      border-right: 1px solid var(--border-subtle);
+      display: flex;
+      flex-direction: column;
+      position: relative;
+    }
+    .compare-pane:last-child { border-right: none; }
+    .compare-header {
+      height: 30px;
+      background: var(--bg-surface);
+      border-bottom: 1px solid var(--border-subtle);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 10px;
+      font-size: 11px;
+      font-weight: 500;
+    }
+    .compare-canvas {
+      flex: 1;
+      background: #090a0d;
+      position: relative;
+      overflow: hidden;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .compare-canvas img {
+      max-width: 95%;
+      max-height: 90%;
+      object-fit: contain;
+      border-radius: 3px;
+    }
+
+    /* ── 视图 4: Survey 多图速筛 ── */
+    #survey-view {
+      flex: 1;
+      padding: 12px;
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      grid-template-rows: 1fr 1fr;
+      gap: 12px;
+      background: #090a0d;
+      transition: all 0.25s ease;
+    }
+    .survey-card {
+      background: var(--bg-surface);
+      border: 1.5px solid var(--border-subtle);
+      border-radius: var(--radius-md);
+      position: relative;
+      overflow: hidden;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      transition: all 0.2s;
+    }
+    .survey-card:hover { border-color: var(--border-medium); }
+    .survey-card img {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+    }
+    .survey-card .kick-btn {
+      position: absolute;
+      top: 8px;
+      right: 8px;
+      background: rgba(239, 68, 68, 0.88);
+      backdrop-filter: blur(4px);
+      border: none;
+      color: #fff;
+      width: 26px;
+      height: 26px;
+      border-radius: 50%;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-weight: 700;
+      font-size: 11px;
+      box-shadow: 0 2px 6px rgba(0,0,0,0.5);
+      transition: transform 0.15s;
+    }
+    .survey-card .kick-btn:hover { transform: scale(1.15); }
+    .survey-label {
+      position: absolute;
+      bottom: 8px;
+      left: 8px;
+      background: rgba(0,0,0,0.75);
+      backdrop-filter: blur(4px);
+      padding: 2px 8px;
+      border-radius: 3px;
+      font-size: 11px;
+      font-family: var(--font-mono);
+      color: #fff;
+    }
+
+    /* ── 右侧 Inspector 检查器 (270px) ── */
+    #right-panel {
+      width: 270px;
+      background: var(--bg-surface);
+      border-left: 1px solid var(--border-subtle);
+      display: flex;
+      flex-direction: column;
+      flex-shrink: 0;
+      transition: width 0.22s cubic-bezier(0.2, 0.8, 0.2, 1);
+      overflow: hidden;
+    }
+    #right-panel.collapsed { width: 0; border-left: none; }
+
+    /* 1. 曝光 HUD (专业三通道直方图 + 2×2 参数) */
+    .exposure-hud-card {
+      background: var(--bg-surface-elevated);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-md);
+      padding: 8px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .hist-container {
+      position: relative;
+      width: 100%;
+      height: 76px;
+      background: #090a0d;
+      border-radius: 4px;
+      overflow: hidden;
+      border: 1px solid rgba(255,255,255,0.04);
+    }
+    .hist-canvas {
+      width: 100%;
+      height: 100%;
+      display: block;
+    }
+    .hist-clip-indicator {
+      position: absolute;
+      top: 4px;
+      width: 10px;
+      height: 10px;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 8px;
+      border-radius: 2px;
+    }
+    .hist-clip-left { left: 4px; background: rgba(59, 130, 246, 0.3); color: #60a5fa; }
+    .hist-clip-left.active { background: #3b82f6; color: #fff; }
+    .hist-clip-right { right: 4px; background: rgba(239, 68, 68, 0.3); color: #f87171; }
+    .hist-clip-right.active { background: #ef4444; color: #fff; }
+
+    .hist-clipping-row {
+      display: flex;
+      justify-content: space-between;
+      font-size: 10px;
+      color: var(--text-dim);
+      font-family: var(--font-mono);
+      padding: 0 2px;
+    }
+    .exposure-quad-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 3px;
+      background: var(--border-subtle);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-sm);
+      overflow: hidden;
+    }
+    .quad-cell {
+      background: var(--bg-surface);
+      padding: 4px 6px;
+      display: flex;
+      flex-direction: column;
+    }
+    .quad-cell .label { font-size: 9px; color: var(--text-dim); text-transform: uppercase; font-weight: 600; }
+    .quad-cell .val { font-size: 12px; font-weight: 600; font-family: var(--font-mono); color: var(--text-main); }
+
+    /* 2. 物种识别 Taxon AI 卡片 */
+    .taxon-card {
+      background: rgba(59, 130, 246, 0.05);
+      border: 1px solid rgba(59, 130, 246, 0.22);
+      border-radius: var(--radius-md);
+      padding: 8px 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+    }
+    .taxon-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+    .taxon-name-cn { font-size: 13px; font-weight: 700; color: #fff; }
+    .taxon-conf {
+      background: rgba(34, 197, 94, 0.15);
+      color: var(--pick-green);
+      font-size: 10px;
+      padding: 1px 6px;
+      border-radius: 3px;
+      font-weight: 600;
+      font-family: var(--font-mono);
+    }
+    .taxon-latin { font-size: 10px; color: var(--text-muted); font-style: italic; }
+    .subject-chips {
+      display: flex;
+      gap: 4px;
+      margin-top: 2px;
+    }
+    .sub-chip {
+      background: var(--bg-surface-elevated);
+      border: 1px solid var(--border-subtle);
+      font-size: 10px;
+      padding: 1px 6px;
+      border-radius: var(--radius-sm);
+      cursor: pointer;
+      color: var(--text-muted);
+    }
+    .sub-chip.active { border-color: var(--accent); color: var(--accent-hover); font-weight: 500; }
+
+    /* 3. 紧凑单行打标区 */
+    .rating-flags-box {
+      background: var(--bg-surface-elevated);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-md);
+      padding: 6px 8px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .flag-btn-row {
+      display: grid;
+      grid-template-columns: 1fr 1fr 1fr;
+      gap: 4px;
+    }
+    .flag-btn {
+      border: 1px solid var(--border-subtle);
+      background: var(--bg-surface);
+      color: var(--text-muted);
+      padding: 4px 6px;
+      border-radius: var(--radius-sm);
+      font-size: 11px;
+      font-weight: 500;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 4px;
+      transition: all 0.12s;
+    }
+    .flag-btn:hover { background: var(--bg-hover); color: var(--text-main); }
+    .flag-btn.pick.active {
+      background: var(--pick-green);
+      color: #fff;
+      border-color: var(--pick-green);
+      box-shadow: 0 0 8px var(--pick-green-glow);
+    }
+    .flag-btn.reject.active {
+      background: var(--reject-red);
+      color: #fff;
+      border-color: var(--reject-red);
+      box-shadow: 0 0 8px var(--reject-red-glow);
+    }
+
+    .star-rating-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 4px;
+    }
+    .star-btn {
+      background: transparent;
+      border: none;
+      color: var(--text-dim);
+      font-size: 16px;
+      cursor: pointer;
+      transition: color 0.1s, transform 0.1s;
+    }
+    .star-btn:hover { transform: scale(1.15); }
+    .star-btn.active { color: var(--rating-amber); }
+
+    .color-label-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 4px;
+    }
+    .color-dot {
+      width: 14px;
+      height: 14px;
+      border-radius: 50%;
+      cursor: pointer;
+      border: 1.5px solid transparent;
+      transition: transform 0.12s;
+    }
+    .color-dot:hover { transform: scale(1.2); }
+    .color-dot.active { border-color: #fff; transform: scale(1.25); box-shadow: 0 0 6px rgba(255,255,255,0.4); }
+    .color-dot.red { background: #ef4444; }
+    .color-dot.yellow { background: #eab308; }
+    .color-dot.green { background: #22c55e; }
+    .color-dot.blue { background: #3b82f6; }
+    .color-dot.purple { background: #a855f7; }
+
+    /* 4. 快速显色调整滑杆 */
+    .slider-row {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      margin-bottom: 6px;
+    }
+    .slider-head {
+      display: flex;
+      justify-content: space-between;
+      font-size: 10px;
+      color: var(--text-muted);
+    }
+    .slider-head .label-clickable { cursor: pointer; }
+    .slider-head .label-clickable:hover { color: var(--text-main); }
+    .slider-head .val { font-family: var(--font-mono); color: var(--accent); }
+    input[type=range] {
+      width: 100%;
+      height: 3px;
+      background: var(--border-medium);
+      border-radius: 2px;
+      outline: none;
+      -webkit-appearance: none;
+    }
+    input[type=range]::-webkit-slider-thumb {
+      -webkit-appearance: none;
+      width: 11px;
+      height: 11px;
+      border-radius: 50%;
+      background: var(--text-main);
+      cursor: pointer;
+      box-shadow: 0 1px 3px rgba(0,0,0,0.5);
+      transition: transform 0.1s;
+    }
+    input[type=range]::-webkit-slider-thumb:hover { transform: scale(1.2); }
+
+    /* ── 底部状态栏 (22px) ── */
+    #status-bar {
+      height: 22px;
+      background: var(--bg-surface);
+      border-top: 1px solid var(--border-subtle);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 10px;
+      font-size: 11px;
+      color: var(--text-dim);
+      flex-shrink: 0;
+    }
+
+    /* 浮动吐司 Toast */
+    #action-toast {
+      position: absolute;
+      bottom: 40px;
+      left: 50%;
+      transform: translateX(-50%) translateY(20px);
+      background: rgba(15, 17, 23, 0.92);
+      backdrop-filter: blur(10px);
+      border: 1px solid var(--border-medium);
+      color: var(--text-main);
+      padding: 6px 14px;
+      border-radius: 20px;
+      font-size: 11px;
+      font-weight: 500;
+      pointer-events: none;
+      opacity: 0;
+      transition: all 0.2s cubic-bezier(0.16, 1, 0.3, 1);
+      box-shadow: 0 6px 20px rgba(0,0,0,0.6);
+      z-index: 100;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    #action-toast.show {
+      transform: translateX(-50%) translateY(0);
+      opacity: 1;
+    }
+
+    /* 模态弹窗统一基类 */
+    .modal-overlay {
+      display: none;
+      position: fixed;
+      inset: 0;
+      background: rgba(0,0,0,0.7);
+      backdrop-filter: blur(6px);
+      z-index: 150;
+      align-items: center;
+      justify-content: center;
+    }
+    .modal-overlay.open { display: flex; }
+
+    .modal-window {
+      background: var(--bg-surface-elevated);
+      border: 1px solid var(--border-medium);
+      border-radius: var(--radius-lg);
+      box-shadow: 0 24px 64px rgba(0,0,0,0.85);
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+      animation: modalPop 0.2s cubic-bezier(0.16, 1, 0.3, 1);
+    }
+    @keyframes modalPop {
+      from { transform: scale(0.95); opacity: 0; }
+      to { transform: scale(1); opacity: 1; }
+    }
+
+    .modal-head {
+      height: 42px;
+      padding: 0 16px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      border-bottom: 1px solid var(--border-subtle);
+      font-size: 13px;
+      font-weight: 600;
+    }
+    .modal-body {
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+      font-size: 12px;
+    }
+    .modal-foot {
+      padding: 12px 16px;
+      background: var(--bg-surface);
+      border-top: 1px solid var(--border-subtle);
+      display: flex;
+      justify-content: flex-end;
+      gap: 8px;
+    }
+
+    /* 相机卡导入弹窗专用样式 */
+    .ingest-form-row {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .ingest-form-row label {
+      font-size: 11px;
+      color: var(--text-muted);
+      font-weight: 600;
+    }
+    .ingest-input-box {
+      background: var(--bg-surface);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-sm);
+      padding: 6px 10px;
+      color: var(--text-main);
+      font-size: 12px;
+      font-family: var(--font-mono);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+    .ingest-radio-group {
+      display: flex;
+      gap: 12px;
+      font-size: 11px;
+    }
+    .ingest-radio-group label {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      color: var(--text-muted);
+      cursor: pointer;
+    }
+    .ingest-progress-bar {
+      width: 100%;
+      height: 6px;
+      background: var(--border-subtle);
+      border-radius: 3px;
+      overflow: hidden;
+      display: none;
+    }
+    .ingest-progress-fill {
+      width: 0%;
+      height: 100%;
+      background: var(--pick-green);
+      transition: width 0.1s linear;
+    }
+
+    /* Lightroom 风格文件重命名面板与表单 */
+    .lr-rename-panel {
+      background: var(--bg-surface-elevated);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-sm);
+      padding: 10px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .lr-rename-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+    .lr-checkbox-label {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--text-main);
+      cursor: pointer;
+      user-select: none;
+    }
+    .lr-rename-body {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      transition: opacity 0.2s;
+    }
+    .lr-rename-body.disabled {
+      opacity: 0.35;
+      pointer-events: none;
+    }
+    .ingest-text-input {
+      background: var(--bg-surface);
+      border: 1px solid var(--border-medium);
+      border-radius: var(--radius-sm);
+      color: var(--text-main);
+      padding: 6px 10px;
+      font-size: 12px;
+      font-family: var(--font-mono);
+      outline: none;
+      transition: border-color 0.15s, box-shadow 0.15s;
+    }
+    .ingest-text-input:focus {
+      border-color: var(--accent);
+      box-shadow: 0 0 0 1px var(--accent-glow);
+    }
+    .lr-row-dual {
+      display: flex;
+      gap: 12px;
+      align-items: flex-start;
+    }
+    .ingest-form-col {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      flex: 1;
+    }
+    .field-inactive {
+      opacity: 0.35;
+      pointer-events: none;
+    }
+
+    /* 标准化重命名下拉框与实时预览卡片 */
+    .ingest-select {
+      background: var(--bg-surface);
+      border: 1px solid var(--border-medium);
+      border-radius: var(--radius-sm);
+      color: var(--text-main);
+      padding: 6px 10px;
+      font-size: 12px;
+      font-family: var(--font-mono);
+      outline: none;
+      width: 100%;
+      cursor: pointer;
+      transition: border-color 0.15s;
+    }
+    .ingest-select:hover, .ingest-select:focus {
+      border-color: var(--accent);
+    }
+    .ingest-select option {
+      background: var(--bg-surface-elevated);
+      color: var(--text-main);
+      padding: 6px;
+    }
+
+    .template-preview-card {
+      background: rgba(59, 130, 246, 0.05);
+      border: 1px dashed rgba(59, 130, 246, 0.35);
+      border-radius: var(--radius-sm);
+      padding: 8px 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .template-preview-label {
+      font-size: 10px;
+      color: var(--accent-hover);
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.5px;
+    }
+    .template-preview-val {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      color: #fff;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .rename-diff-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 11px;
+      font-family: var(--font-mono);
+      margin-top: 6px;
+    }
+    .rename-diff-table th {
+      text-align: left;
+      padding: 4px 6px;
+      color: var(--text-dim);
+      border-bottom: 1px solid var(--border-subtle);
+      font-weight: 600;
+    }
+    .rename-diff-table td {
+      padding: 5px 6px;
+      border-bottom: 1px solid rgba(255,255,255,0.03);
+    }
+    .rename-diff-table .old-name { color: var(--text-muted); }
+    .rename-diff-table .new-name { color: var(--pick-green); font-weight: 600; }
+  </style>
+</head>
+<body>
+
+  <!-- 1. 顶部一体化命令栏 (38px 极致紧凑) -->
+  <header id="top-bar">
+    <div class="top-left">
+      <!-- 目录名面包屑 (点击展开切换与打开菜单) -->
+      <div class="dir-badge" id="btn-dir-badge" title="点击展开目录管理菜单">
+        <span class="icon">📁</span>
+        <span class="name" id="top-dir-name">2026-10-14_云南百花岭候鸟群</span>
+        <span class="count" id="top-photo-count">· 1,248 张</span>
+        <span style="font-size: 9px; color: var(--text-dim);">▾</span>
+      </div>
+
+      <!-- 面包屑下拉菜单 -->
+      <div id="dir-menu-dropdown">
+        <div class="dropdown-item" id="menu-open-folder">
+          <span>📁</span>
+          <span>打开新照片文件夹... (Ctrl+O)</span>
+        </div>
+        <div class="dropdown-item" id="menu-import-files">
+          <span>⚡</span>
+          <span>导入多张照片文件... (Ctrl+I)</span>
+        </div>
+        <div class="dropdown-item" id="menu-card-ingest">
+          <span>📷</span>
+          <span>从相机存储卡导入传输到本地...</span>
+        </div>
+        <div class="dropdown-divider"></div>
+        <div class="dropdown-item" id="menu-rename-folder">
+          <span>✏️</span>
+          <span>重命名当前拍摄文件夹... (F2)</span>
+        </div>
+        <div class="dropdown-item" id="menu-rescan">
+          <span>🔄</span>
+          <span>重新扫描当前目录 (F5)</span>
+        </div>
+        <div class="dropdown-divider"></div>
+        <div style="font-size:10px; color:var(--text-dim); padding:2px 8px;">历史拍摄目录快速切换:</div>
+        <div class="dropdown-item" data-switch="云南百花岭候鸟群">📁 2026-10-14_云南百花岭 (1,248张)</div>
+        <div class="dropdown-item" data-switch="奥森猛禽过境">📁 2026-10-08_奥森猛禽过境 (890张)</div>
+        <div class="dropdown-item" data-switch="江苏盐城丹顶鹤">📁 2026-09-28_盐城滩涂湿地 (2,100张)</div>
+      </div>
+
+      <!-- 可移动设备微标 (点击唤起从卡传输) -->
+      <div class="device-pill" id="top-device-pill" title="检测到相机卡已连接 · 点击立即导入">
+        <span class="dot"></span> SONY CFexpress (128GB) ❯
+      </div>
+    </div>
+
+    <!-- 核心视图切换分段器 -->
+    <div class="view-segmented">
+      <button class="view-btn active" data-view="grid" title="网格初筛视图 (G)">
+        <span>⊞ 网格</span> <kbd>G</kbd>
+      </button>
+      <button class="view-btn" data-view="loupe" title="单图审焦视图 (E)">
+        <span>🗖 审焦</span> <kbd>E</kbd>
+      </button>
+      <button class="view-btn" data-view="compare" title="双图A/B对比视图 (C)">
+        <span>◫ 对比</span> <kbd>C</kbd>
+      </button>
+      <button class="view-btn" data-view="survey" title="多图速筛视图 (N)">
+        <span>☷ 速筛</span> <kbd>N</kbd>
+      </button>
+    </div>
+
+    <div class="top-right">
+      <!-- 暗房观片背景切换 (Darkroom Lighting) -->
+      <div class="bg-mode-dropdown" title="观片背景灰度 (纯黑/暗炭/中灰/18%灰)">
+        <div class="bg-color-dot" style="background: #000000;" data-bg="#000000" title="纯黑"></div>
+        <div class="bg-color-dot active" style="background: #121317;" data-bg="#121317" title="深炭灰 (默认)"></div>
+        <div class="bg-color-dot" style="background: #2a2c33;" data-bg="#2a2c33" title="中灰"></div>
+        <div class="bg-color-dot" style="background: #777777;" data-bg="#777777" title="18%中性灰"></div>
+      </div>
+
+      <div class="ai-status">
+        <div class="ai-spinner"></div>
+        <span>BioCLIP 识别中 42/1248</span>
+      </div>
+
+      <button class="btn-icon" id="btn-toggle-left" title="折叠/展开左侧导航 (Ctrl+[)">◧</button>
+      <button class="btn-icon" id="btn-toggle-right" title="折叠/展开右侧检查器 (Ctrl+])">◨</button>
+      <button class="btn-icon" id="btn-help" title="摄影师快捷键表 (?)">?</button>
+      <button class="btn-icon" id="btn-lights-out" title="熄灯模式 (L)">💡</button>
+      <button class="btn-icon" id="btn-export-top" title="批量导出 (Ctrl+E)">⇪</button>
+    </div>
+  </header>
+
+  <!-- 2. 主体工作区 -->
+  <main id="main-workspace">
+
+    <!-- 全屏拖拽导入悬浮遮罩 (Drag & Drop Overlay) -->
+    <div id="drag-overlay">
+      <div class="drag-icon">📥</div>
+      <div style="font-size:18px; font-weight:700; color:#fff;">释放以打开文件夹或载入图片</div>
+      <div style="font-size:12px; color:var(--text-muted);">支持 RAW (NEF/CR3/ARW)、JPEG、PNG 格式无缝瞬时载入</div>
+    </div>
+
+    <!-- 左侧导航栏 -->
+    <aside id="left-panel">
+      <div class="panel-header">
+        <span>资源库导航</span>
+        <span class="collapse-btn" id="btn-collapse-left-text" title="收起导航栏">⇥</span>
+      </div>
+      <div class="panel-content">
+
+        <!-- 🌟 核心打开与导入主行动区 -->
+        <div class="primary-action-block">
+          <button class="btn-primary-open" id="btn-main-open-dir" title="选择本地照片目录 (Ctrl+O)">
+            <span>📁</span> 打开文件夹...
+          </button>
+          <button class="btn-secondary-import" id="btn-main-import-files" title="导入选定的照片文件 (Ctrl+I)">
+            <span>⚡</span> 导入多张图片...
+          </button>
+          <!-- 隐藏的原生输入控件，真实唤起系统目录/文件选择对话框 -->
+          <input type="file" id="real-dir-input" webkitdirectory directory multiple style="display:none">
+          <input type="file" id="real-file-input" multiple accept="image/*" style="display:none">
+        </div>
+
+        <!-- 🌟 相机存储卡读卡器卡片 -->
+        <div class="nav-section-title">相机存储卡 / 读卡器</div>
+        <div class="device-card-ingest" id="device-card-ingest">
+          <div class="dev-card-head">
+            <div class="dev-icon">📷</div>
+            <div class="dev-info">
+              <div class="dev-name">SONY CFexpress A</div>
+              <div class="dev-meta">420 张 RAW · 28.4 GB</div>
+            </div>
+          </div>
+          <button class="btn-card-ingest" id="btn-card-ingest-open" title="从存储卡传输复制到电脑">
+            <span>⚡ 从卡导入到电脑...</span>
+          </button>
+        </div>
+
+        <div class="nav-section-title">收藏目录</div>
+        <div class="nav-item">
+          <span>★</span>
+          <span>2026_高光飞版精选</span>
+          <span class="count">86</span>
+        </div>
+        <div class="nav-section-title" style="display:flex; justify-content:space-between; align-items:center;">
+          <span>当前拍摄目录</span>
+          <span id="btn-quick-rename-folder" style="font-size:10px; color:var(--accent-hover); cursor:pointer; font-weight:normal;" title="重命名当前文件夹 (F2)">✏️ 改名 (F2)</span>
+        </div>
+        <div class="nav-item active" data-switch="云南百花岭候鸟群">
+          <span>📁</span>
+          <span id="left-folder-name-text">2026-10-14_云南百花岭</span>
+          <span class="count">1,248</span>
+        </div>
+        <div class="nav-item" data-switch="奥森猛禽过境">
+          <span>📁</span>
+          <span>奥森猛禽过境</span>
+          <span class="count">890</span>
+        </div>
+        <div class="nav-item" data-switch="江苏盐城丹顶鹤">
+          <span>📁</span>
+          <span>江苏盐城丹顶鹤</span>
+          <span class="count">2,100</span>
+        </div>
+
+        <div class="nav-section-title">目录与批处理</div>
+        <div class="nav-item" id="btn-open-rename-folder-nav" title="重命名当前拍摄文件夹 (F2)">
+          <span>📁</span>
+          <span>重命名当前文件夹... (F2)</span>
+        </div>
+        <div class="nav-item" id="btn-open-batch-rename" title="按标准化预设对当前照片安全重命名">
+          <span>⚡</span>
+          <span>批量文件重命名 (可选)...</span>
+        </div>
+        <div class="nav-item">
+          <span>⇪</span>
+          <span>批量多格式导出</span>
+        </div>
+        <div class="nav-item">
+          <span>⧉</span>
+          <span>连拍相似帧去重</span>
+        </div>
+      </div>
+    </aside>
+
+    <!-- 中央核心画布 -->
+    <section id="center-canvas">
+
+      <!-- 空态引导页 (未打开目录或当前目录为空时展示) -->
+      <div id="empty-state-view">
+        <div class="empty-icon-wrap">📁</div>
+        <div class="empty-title">尚未打开照片目录</div>
+        <div class="empty-desc">
+          你可以直接将电脑上的照片文件夹或图片文件拖拽至此窗口，<br>或者点击下方按钮选择本地目录。
+        </div>
+        <div class="empty-actions">
+          <button class="btn-primary-open" id="empty-btn-open-dir" style="width:160px;">
+            <span>📁</span> 打开文件夹...
+          </button>
+          <button class="btn-secondary-import" id="empty-btn-ingest" style="width:160px; height:32px;">
+            <span>📷</span> 从相机卡导入...
+          </button>
+        </div>
+      </div>
+
+      <!-- View 1: 网格视图 -->
+      <div class="view-pane active" id="pane-grid">
+        <div id="grid-scroll-area">
+          <!-- 卡片由 JS 动态生成 -->
+        </div>
+
+        <!-- 网格常驻极简 Culling 筛选条 (30px) -->
+        <div id="bottom-culling-bar">
+          <div class="culling-group">
+            <span style="color: var(--text-dim);">旗标:</span>
+            <div class="filter-chip active" data-flag="all">全部 (1248)</div>
+            <div class="filter-chip" data-flag="pick" style="color: var(--pick-green);">✓ 入选 (142)</div>
+            <div class="filter-chip" data-flag="reject" style="color: var(--reject-red);">✕ 淘汰 (38)</div>
+            <div class="filter-chip" data-flag="unflagged">未标记</div>
+          </div>
+
+          <div class="culling-group">
+            <span style="color: var(--text-dim);">星级:</span>
+            <div class="filter-chip active" data-rating="all">全部</div>
+            <div class="filter-chip" data-rating="3">≥ 3★ (86)</div>
+            <div class="filter-chip" data-rating="5">5★ (12)</div>
+          </div>
+
+          <div class="culling-group">
+            <div class="filter-chip" id="chip-burst-best" title="仅显示每组连拍的最优帧">👑 仅连拍优选</div>
+            <div class="auto-advance-toggle" id="auto-advance-btn" title="标记后光标自动跳向下一张 (Caps Lock)">
+              <span>⚡</span> 自动前进: 开
+            </div>
+            <div class="filter-chip" style="margin-left: 4px;">
+              <span>5列 ▾</span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- View 2: Loupe 单图审焦视图 -->
+      <div class="view-pane" id="pane-loupe">
+        <div class="loupe-viewport" id="loupe-viewport">
+          <div class="image-stage" id="image-stage">
+            <img src="" id="main-loupe-img" alt="大图审焦">
+
+            <!-- 智能对焦点瞄准器 -->
+            <div class="focus-reticle" id="focus-reticle">
+              <div class="focus-reticle-crosshair"></div>
+              <div class="focus-label" id="focus-reticle-label">AI 鸟眼焦点 (0.96)</div>
+            </div>
+
+            <!-- 剪切警告伪色叠加层 (红高光/蓝死黑) -->
+            <canvas class="clipping-mask-overlay" id="clipping-mask-canvas"></canvas>
+          </div>
+
+          <!-- 悬浮 HUD 快速工具带 -->
+          <div class="loupe-hud">
+            <button class="hud-btn" id="btn-zoom-fit">适应 (Fit)</button>
+            <button class="hud-btn" id="btn-zoom-100">1:1 (100%)</button>
+            <button class="hud-btn active" id="btn-smart-focus" title="快捷键 Z 或长按空格">
+              <span>◉ 智能焦点居中</span> <kbd style="font-size:9px; background:rgba(0,0,0,0.3); padding:1px 4px; border-radius:2px;">Z</kbd>
+            </button>
+            <button class="hud-btn" id="btn-toggle-reticle">对焦点 (F)</button>
+            <button class="hud-btn" id="btn-toggle-clipping">剪切溢出 (J/O)</button>
+            <span style="color: var(--text-dim); font-size:10px;">|</span>
+            <span style="font-family: var(--font-mono); font-size: 11px; color: var(--text-main);" id="zoom-level-text">适应窗口</span>
+          </div>
+        </div>
+
+        <!-- 底部胶片条 (72px) -->
+        <div id="filmstrip-bar">
+          <!-- 胶片卡片动态生成 -->
+        </div>
+      </div>
+
+      <!-- View 3: Compare 双图 A/B 对比 -->
+      <div class="view-pane" id="pane-compare">
+        <div class="compare-pane">
+          <div class="compare-header">
+            <span>候选图 (A) · <span id="cmp-name-a">DSC_0015.NEF</span></span>
+            <span style="color: var(--rating-amber);" id="cmp-stars-a">★★★★☆</span>
+          </div>
+          <div class="compare-canvas" id="cmp-canvas-a">
+            <img src="" id="cmp-img-a" alt="候选图">
+          </div>
+          <div style="padding:6px; background:var(--bg-surface); display:flex; justify-content:center; gap:8px;">
+            <button class="flag-btn pick" id="cmp-pick-a" style="width:auto; padding:3px 12px;">保留并切下张 (P)</button>
+            <button class="flag-btn reject" id="cmp-reject-a" style="width:auto; padding:3px 12px;">淘汰候选张 (X)</button>
+          </div>
+        </div>
+        <div class="compare-pane">
+          <div class="compare-header">
+            <span>基准参考图 (B) [👑 锁定基准] · <span id="cmp-name-b">DSC_0016.NEF</span></span>
+            <span style="color: var(--rating-amber);" id="cmp-stars-b">★★★★★</span>
+          </div>
+          <div class="compare-canvas" id="cmp-canvas-b">
+            <img src="" id="cmp-img-b" alt="基准图">
+          </div>
+          <div style="padding:6px; background:var(--bg-surface); display:flex; justify-content:center; gap:8px;">
+            <button class="flag-btn" id="cmp-swap-btn" style="width:auto; padding:3px 12px;">交换 A/B 基准 (S)</button>
+            <button class="flag-btn" style="width:auto; padding:3px 12px; border-color:var(--accent); color:var(--accent-hover);">🔗 联动缩放平移: 开启</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- View 4: Survey 多图速筛 -->
+      <div class="view-pane" id="pane-survey">
+        <div id="survey-grid-container" style="display:grid; grid-template-columns:1fr 1fr; grid-template-rows:1fr 1fr; gap:12px; width:100%; height:100%;">
+          <!-- 动态生成 4 张平铺卡片 -->
+        </div>
+      </div>
+
+    </section>
+
+    <!-- 右侧 Inspector 检查器 -->
+    <aside id="right-panel">
+      <div class="panel-header">
+        <span>数字暗房检查器</span>
+        <span class="collapse-btn" id="btn-collapse-right-text" title="收起检查器">⇥</span>
+      </div>
+      <div class="panel-content">
+
+        <!-- 1. 曝光 HUD (专业三通道直方图 + 2×2 参数) -->
+        <div class="exposure-hud-card">
+          <div class="hist-container">
+            <canvas class="hist-canvas" id="hist-canvas"></canvas>
+            <div class="hist-clip-indicator hist-clip-left" id="hist-clip-left" title="暗部死黑溢出警告 (快捷键 J)">◀</div>
+            <div class="hist-clip-indicator hist-clip-right" id="hist-clip-right" title="高光过曝溢出警告 (快捷键 J)">▶</div>
+          </div>
+          <div class="hist-clipping-row">
+            <span id="hist-shadow-clip">死黑: 0.0%</span>
+            <span id="hist-highlight-clip">高光: 0.2%</span>
+          </div>
+          <div class="exposure-quad-grid">
+            <div class="quad-cell">
+              <span class="label">ISO 感光度</span>
+              <span class="val" id="hud-iso">800</span>
+            </div>
+            <div class="quad-cell">
+              <span class="label">快门速度</span>
+              <span class="val" id="hud-shutter">1/2000s</span>
+            </div>
+            <div class="quad-cell">
+              <span class="label">镜头光圈</span>
+              <span class="val" id="hud-aperture">f/5.6</span>
+            </div>
+            <div class="quad-cell">
+              <span class="label">等效焦距</span>
+              <span class="val" id="hud-focal">600mm</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- 2. 物种识别 Taxon AI 卡片 -->
+        <div class="taxon-card">
+          <div class="taxon-header">
+            <span class="taxon-name-cn" id="taxon-name">白头鹎</span>
+            <span class="taxon-conf" id="taxon-conf">98.2%</span>
+          </div>
+          <div class="taxon-latin" id="taxon-latin">Pycnonotus sinensis · 鹎科</div>
+          <div class="subject-chips">
+            <div class="sub-chip active" id="chip-sub-1">主体1: 头部 98.2% ◉</div>
+            <div class="sub-chip" id="chip-sub-2">主体2: 飞羽 91.5%</div>
+          </div>
+          <div style="display:flex; justify-content:space-between; margin-top:4px; font-size:10px;">
+            <a href="#" style="color:var(--accent); text-decoration:none;">手动纠错/重测...</a>
+            <span style="color:var(--text-dim);">Shift+拖拽增补主体</span>
+          </div>
+        </div>
+
+        <!-- 3. 紧凑单行打标区 -->
+        <div class="rating-flags-box">
+          <div class="flag-btn-row">
+            <button class="flag-btn pick" id="btn-flag-pick" title="标为入选 (P)">
+              <span>✓</span> 入选 (P)
+            </button>
+            <button class="flag-btn reject" id="btn-flag-reject" title="标为淘汰 (X)">
+              <span>✕</span> 淘汰 (X)
+            </button>
+            <button class="flag-btn" id="btn-flag-clear" title="清除旗标 (U)">
+              <span>○</span> 清除 (U)
+            </button>
+          </div>
+
+          <div class="star-rating-row">
+            <button class="star-btn" data-star="1">★</button>
+            <button class="star-btn" data-star="2">★</button>
+            <button class="star-btn" data-star="3">★</button>
+            <button class="star-btn" data-star="4">★</button>
+            <button class="star-btn" data-star="5">★</button>
+            <span style="font-size:11px; color:var(--text-dim); margin-left:4px; cursor:pointer;" id="clear-star-btn">清空</span>
+          </div>
+
+          <div class="color-label-row">
+            <div class="color-dot red" data-color="red" title="色标红 (6)"></div>
+            <div class="color-dot yellow" data-color="yellow" title="色标黄 (7)"></div>
+            <div class="color-dot green" data-color="green" title="色标绿 (8)"></div>
+            <div class="color-dot blue" data-color="blue" title="色标蓝 (9)"></div>
+            <div class="color-dot purple" data-color="purple" title="色标紫"></div>
+          </div>
+        </div>
+
+        <!-- 4. 快速显色调整 (Quick Tone - 联动直方图) -->
+        <div style="background:var(--bg-surface-elevated); border:1px solid var(--border-subtle); border-radius:var(--radius-md); padding:8px;">
+          <div style="display:flex; justify-content:space-between; font-size:11px; font-weight:600; margin-bottom:8px;">
+            <span>快速显色微调</span>
+            <span style="color:var(--text-dim); cursor:pointer; font-size:10px;" id="reset-tone-btn">双击标签归零</span>
+          </div>
+          <div class="slider-row">
+            <div class="slider-head">
+              <span class="label-clickable" data-reset="exp">曝光补偿</span>
+              <span class="val" id="val-exp">+0.3 EV</span>
+            </div>
+            <input type="range" min="-3" max="3" step="0.1" value="0.3" id="slider-exp">
+          </div>
+          <div class="slider-row">
+            <div class="slider-head">
+              <span class="label-clickable" data-reset="high">高光保护</span>
+              <span class="val" id="val-high">-15</span>
+            </div>
+            <input type="range" min="-100" max="100" value="-15" id="slider-high">
+          </div>
+          <div class="slider-row">
+            <div class="slider-head">
+              <span class="label-clickable" data-reset="shad">阴影提亮</span>
+              <span class="val" id="val-shad">+25</span>
+            </div>
+            <input type="range" min="-100" max="100" value="25" id="slider-shad">
+          </div>
+          <div class="slider-row">
+            <div class="slider-head">
+              <span class="label-clickable" data-reset="cont">对比度</span>
+              <span class="val" id="val-cont">0</span>
+            </div>
+            <input type="range" min="-100" max="100" value="0" id="slider-cont">
+          </div>
+        </div>
+
+        <!-- 5. 更多 EXIF 物理机身数据折叠抽屉 -->
+        <div style="font-size:10px; color:var(--text-dim); display:flex; flex-direction:column; gap:4px; padding:4px;">
+          <div>机身: SONY ILCE-1 (Alpha 1) · 固件 2.01</div>
+          <div>对焦模式: AF-C · 实时鸟类眼部识别跟踪</div>
+          <div>测光: 多重测光 · 白平衡: 日光 5500K</div>
+        </div>
+
+      </div>
+    </aside>
+
+  </main>
+
+  <!-- 3. 底部状态栏 (22px) -->
+  <footer id="status-bar">
+    <div>
+      <span id="sb-status">就绪 · 选中第 4/1248 项 (DSC_0015.NEF)</span>
+    </div>
+    <div style="display:flex; gap:16px;">
+      <span>焦平面坐标: (61%, 38%) · 眼睛锐度: 0.96 👑</span>
+      <span>母版缓存: 2560px (命中)</span>
+      <span>按 <kbd style="background:#090a0d; padding:1px 4px; border-radius:2px; font-size:10px;">?</kbd> 快捷键速查</span>
+    </div>
+  </footer>
+
+  <!-- 4. 模态弹窗族 -->
+
+  <!-- 相机存储卡导入传输对话框 (Ingest Modal) -->
+  <div class="modal-overlay" id="ingest-modal-overlay">
+    <div class="modal-window" style="width: 520px;">
+      <div class="modal-head">
+        <span>📷 从相机存储卡导入传输 (Ingest)</span>
+        <span style="cursor:pointer;" id="close-ingest-modal">✕</span>
+      </div>
+      <div class="modal-body">
+        <div class="ingest-form-row">
+          <label>来源设备 (Source Card):</label>
+          <div class="ingest-input-box">
+            <span>/Volumes/SONY_CFX/DCIM/100MSDCF (420 张 RAW · 28.4 GB)</span>
+            <span style="color:var(--pick-green);">已就绪</span>
+          </div>
+        </div>
+
+        <div class="ingest-form-row">
+          <label>目标存储目录 (Target Folder):</label>
+          <div class="ingest-input-box">
+            <span id="ingest-target-path">~/Pictures/2026/10-14_云南百花岭/</span>
+            <button style="background:var(--bg-hover); border:1px solid var(--border-subtle); color:var(--text-main); font-size:10px; padding:2px 8px; border-radius:2px; cursor:pointer;" id="btn-browse-target">更改目录...</button>
+          </div>
+        </div>
+
+        <div class="ingest-form-row">
+          <label>传输过滤策略:</label>
+          <div class="ingest-radio-group">
+            <label><input type="radio" name="ingest-filter" checked> 仅复制 RAW 原片</label>
+            <label><input type="radio" name="ingest-filter"> 复制 RAW + JPG</label>
+            <label><input type="radio" name="ingest-filter"> 全部文件</label>
+          </div>
+        </div>
+
+        <!-- 核心：目标位置与按时间自动建立文件夹 (Organize by Date & Shoot Theme) -->
+        <div class="lr-rename-panel">
+          <div class="lr-rename-header">
+            <span style="font-weight:600; color:var(--text-main); font-size:12px;">📁 目标存储位置与按时间自动建夹</span>
+            <span style="font-size:10px; color:var(--accent);">对齐 Lightroom 目录归档规范</span>
+          </div>
+
+          <!-- 根目录 -->
+          <div class="ingest-form-row">
+            <label>主存储根目录 (Destination Root):</label>
+            <div class="ingest-input-box">
+              <span id="ingest-target-root">~/Pictures/</span>
+              <button style="background:var(--bg-hover); border:1px solid var(--border-subtle); color:var(--text-main); font-size:10px; padding:2px 8px; border-radius:2px; cursor:pointer;" id="btn-browse-target">更改根目录...</button>
+            </div>
+          </div>
+
+          <!-- 自动建夹策略 -->
+          <div class="ingest-form-row">
+            <label>文件夹命名与归档策略 (按日期自动组织):</label>
+            <select class="ingest-select" id="select-ingest-folder-strategy">
+              <option value="date_topic" selected>拍摄日期 + 项目主题 (如: 2026-10-14_云南百花岭) [推荐]</option>
+              <option value="year_month_topic">年/月-日 + 项目主题 (如: 2026/10-14_云南百花岭)</option>
+              <option value="date_only">仅拍摄日期 (如: 2026-10-14)</option>
+              <option value="topic_only">仅项目主题 (如: 云南百花岭)</option>
+            </select>
+          </div>
+
+          <!-- 项目主题输入框 -->
+          <div class="ingest-form-row" id="row-ingest-topic">
+            <label>本次拍摄主题/地名 (Folder Topic):</label>
+            <input type="text" class="ingest-text-input" id="input-ingest-folder-topic" value="云南百花岭" placeholder="例如: 云南百花岭 / 奥森观鸟 / 商业活动">
+          </div>
+
+          <!-- 智能选项 -->
+          <div style="font-size:11px; color:var(--text-muted); display:flex; flex-direction:column; gap:5px; margin-top:2px;">
+            <label style="display:flex; align-items:center; gap:6px; cursor:pointer;">
+              <input type="checkbox" id="chk-ingest-split-multiday" checked>
+              <span>检测到跨天拍摄时自动拆分日期文件夹 (如 10-13_百花岭 与 10-14_百花岭)</span>
+            </label>
+            <label style="display:flex; align-items:center; gap:6px; cursor:pointer;">
+              <input type="checkbox" id="chk-ingest-keep-filename" checked>
+              <span>照片保持相机原名 (如 DSC_0012.NEF · 保留机身连拍序列与对焦元数据)</span>
+            </label>
+          </div>
+
+          <!-- 即时文件夹生成预览 -->
+          <div class="template-preview-card" style="background: rgba(34, 197, 94, 0.05); border-color: rgba(34, 197, 94, 0.35);">
+            <div class="template-preview-label" style="color:var(--pick-green);">📁 自动生成目标文件夹与归档路径预览:</div>
+            <div style="font-family:var(--font-mono); font-size:12px; color:#fff; display:flex; flex-direction:column; gap:2px;">
+              <div id="ingest-preview-folder-path" style="color:var(--pick-green); font-weight:600;">~/Pictures/2026-10-14_云南百花岭/</div>
+              <div style="color:var(--text-dim); font-size:10px;">包含 420 张 RAW 原片 · 传输完成后自动切换至该文件夹开始初筛</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="ingest-form-row" style="margin-top:2px;">
+          <label style="display:flex; align-items:center; gap:6px; font-weight:normal; cursor:pointer;">
+            <input type="checkbox" checked> 传输完成后自动弹出相机存储卡 (安全防损坏)
+          </label>
+          <label style="display:flex; align-items:center; gap:6px; font-weight:normal; cursor:pointer;">
+            <input type="checkbox" checked> 自动查重 (跳过目标目录已存在的同尺寸文件)
+          </label>
+        </div>
+
+        <!-- 传输进度条 -->
+        <div class="ingest-progress-bar" id="ingest-progress-bar">
+          <div class="ingest-progress-fill" id="ingest-progress-fill"></div>
+        </div>
+        <div id="ingest-status-text" style="font-size:11px; color:var(--text-muted); font-family:var(--font-mono); display:none;">
+          正在极速传输... (620 MB/s · 剩余 12 秒)
+        </div>
+      </div>
+      <div class="modal-foot">
+        <button class="flag-btn" style="width:auto; padding:5px 14px;" id="cancel-ingest-btn">取消</button>
+        <button class="btn-primary-open" style="width:auto; padding:5px 18px;" id="start-ingest-btn">开始导入传输</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 📁 重命名当前拍摄文件夹对话框 (Rename Folder Modal) -->
+  <div class="modal-overlay" id="rename-folder-modal-overlay">
+    <div class="modal-window" style="width: 520px;">
+      <div class="modal-head">
+        <span>📁 重命名拍摄文件夹 (Rename Folder)</span>
+        <span style="cursor:pointer;" id="close-rename-folder-modal">✕</span>
+      </div>
+      <div class="modal-body">
+        <div style="font-size:11px; color:var(--text-muted);">
+          修改当前照片集合所在的本地文件夹名称。软件将同步更新库索引与面包屑，不破坏磁盘文件。
+        </div>
+
+        <div class="lr-rename-panel">
+          <div class="ingest-form-row">
+            <label>文件夹命名规范 (Folder Naming Preset):</label>
+            <select class="ingest-select" id="select-folder-naming-preset">
+              <option value="date_topic" selected>拍摄日期 + 主题名称 (YYYY-MM-DD_主题名) [推荐]</option>
+              <option value="topic_only">仅主题名称 (主题名)</option>
+              <option value="date_camera_topic">拍摄日期 + 机型 + 主题 (YYYY-MM-DD_机型_主题名)</option>
+            </select>
+          </div>
+
+          <div class="lr-row-dual">
+            <div class="ingest-form-col" id="col-folder-date" style="max-width: 140px;">
+              <label style="font-size:11px; color:var(--text-muted); font-weight:600;">拍摄日期:</label>
+              <input type="text" class="ingest-text-input" id="input-folder-date" value="2026-10-14">
+            </div>
+            <div class="ingest-form-col">
+              <label style="font-size:11px; color:var(--text-muted); font-weight:600;">拍摄主题/地名描述:</label>
+              <input type="text" class="ingest-text-input" id="input-folder-topic" value="云南百花岭候鸟群" placeholder="例如: 百花岭候鸟群">
+            </div>
+          </div>
+
+          <div class="template-preview-card">
+            <div class="template-preview-label">文件夹重命名实时映射预览:</div>
+            <table class="rename-diff-table">
+              <thead>
+                <tr><th>原文件夹名称</th><th></th><th>新文件夹名称</th></tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td class="old-name" id="diff-old-folder-name">2026-10-14_云南百花岭</td>
+                  <td style="color:var(--text-dim);">➔</td>
+                  <td class="new-name" id="diff-new-folder-name">2026-10-14_云南百花岭候鸟群</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div style="font-size:11px; color:var(--text-dim); display:flex; align-items:center; gap:6px;">
+          <span>🛡️</span>
+          <span>安全保障：改名后按 <kbd style="background:#090a0d; padding:1px 4px; border-radius:2px;">Ctrl+Z</kbd> 可一键还原原始文件夹名称。</span>
+        </div>
+      </div>
+      <div class="modal-foot">
+        <button class="flag-btn" style="width:auto; padding:5px 14px;" id="cancel-rename-folder-btn">取消</button>
+        <button class="btn-primary-open" style="width:auto; padding:5px 18px;" id="confirm-rename-folder-btn">确认重命名文件夹</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 批量安全重命名对话框 (Batch Rename Modal) -->
+  <div class="modal-overlay" id="rename-modal-overlay">
+    <div class="modal-window" style="width: 580px;">
+      <div class="modal-head">
+        <span>⚡ 批量重命名照片 (对齐 Lightroom F2)</span>
+        <span style="cursor:pointer;" id="close-rename-modal">✕</span>
+      </div>
+      <div class="modal-body">
+        <div class="ingest-form-row">
+          <label>重命名对象范围:</label>
+          <div class="ingest-input-box">
+            <span>当前筛选结果 (共 10 张照片)</span>
+            <span style="color:var(--accent-hover); font-size:10px;">安全边界: 已设防误操作</span>
+          </div>
+        </div>
+
+        <!-- Lightroom 风格批量重命名面板 -->
+        <div class="lr-rename-panel">
+          <div class="ingest-form-row">
+            <label>模板 (Template):</label>
+            <select class="ingest-select" id="select-batch-naming">
+              <option value="date_custom_seq" selected>拍摄日期 - 自定名称 - 序列号 (YYYYMMDD_自定名称_0001)</option>
+              <option value="date_species_seq">拍摄日期 - 物种中文名 - 序列号 (YYYYMMDD_物种_0001 · 生态特色)</option>
+              <option value="custom_original">自定名称 - 原始文件名 (自定名称_DSC_0012)</option>
+              <option value="species_original">物种中文名 - 原始文件名 (物种_DSC_0012)</option>
+              <option value="date_original">拍摄日期 - 原始文件名 (YYYYMMDD_DSC_0012)</option>
+              <option value="custom_seq">自定名称 - 序列号 (自定名称_0001)</option>
+              <option value="original">保持相机原名 (复原原始文件名)</option>
+            </select>
+          </div>
+
+          <!-- 自定文本 (Custom Text) -->
+          <div class="ingest-form-row" id="row-batch-custom-text">
+            <label>自定文本 (Custom Text):</label>
+            <input type="text" class="ingest-text-input" id="input-batch-custom-text" value="百花岭" placeholder="输入本次项目/活动名称">
+          </div>
+
+          <!-- 起始编号与扩展名 -->
+          <div class="lr-row-dual">
+            <div class="ingest-form-col" id="col-batch-start-num">
+              <label style="font-size:11px; color:var(--text-muted); font-weight:600;">起始编号 (Start #):</label>
+              <input type="number" class="ingest-text-input" id="input-batch-start-num" value="1" min="1" max="99999" style="width: 100%;">
+            </div>
+            <div class="ingest-form-col">
+              <label style="font-size:11px; color:var(--text-muted); font-weight:600;">扩展名 (Extensions):</label>
+              <select class="ingest-select" id="select-batch-ext-case">
+                <option value="lower" selected>小写 (.nef / .jpg)</option>
+                <option value="preserve">保留原样 (.NEF)</option>
+                <option value="upper">大写 (.NEF / .JPG)</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="template-preview-card">
+            <div class="template-preview-label">前 3 张照片重命名效果对比清单 (Diff Preview):</div>
+            <table class="rename-diff-table">
+              <thead>
+                <tr><th>原文件名</th><th></th><th>新文件名预览</th></tr>
+              </thead>
+              <tbody id="rename-preview-tbody">
+                <!-- 动态更新 -->
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div style="font-size:11px; color:var(--text-dim); display:flex; align-items:center; gap:6px;">
+          <span>🛡️</span>
+          <span>安全日志保障：执行后随时可按 <kbd style="background:#090a0d; padding:1px 4px; border-radius:2px;">Ctrl+Z</kbd> 一键撤销并恢复原文件名。</span>
+        </div>
+      </div>
+      <div class="modal-foot">
+        <button class="flag-btn" style="width:auto; padding:5px 14px;" id="cancel-rename-btn">取消</button>
+        <button class="btn-primary-open" style="width:auto; padding:5px 18px;" id="confirm-rename-btn">执行批量重命名</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 浮动吐司 Toast -->
+  <div id="action-toast">
+    <span id="toast-icon">⚡</span>
+    <span id="toast-text">已标为入选 (Pick) ❯ 自动前进</span>
+  </div>
+
+  <!-- 快捷键指引模态框 -->
+  <div id="shortcuts-modal">
+    <div class="modal-head">
+      <span>摄影师高频肌肉记忆键位</span>
+      <span style="cursor:pointer; color:var(--text-dim);" id="close-modal-btn">✕</span>
+    </div>
+    <table class="shortcut-table">
+      <tr><td><kbd>Ctrl+O</kbd></td><td><strong>打开文件夹</strong> (原生文件夹选择对话框)</td></tr>
+      <tr><td><kbd>Ctrl+I</kbd></td><td>导入多张照片文件</td></tr>
+      <tr><td><kbd>1</kbd> ~ <kbd>5</kbd></td><td>评定星级 (再次按下清除)</td></tr>
+      <tr><td><kbd>P</kbd> / <kbd>X</kbd> / <kbd>U</kbd></td><td>旗标: 入选 (Pick) / 淘汰 (Reject) / 清除</td></tr>
+      <tr><td><kbd>Z</kbd> / <kbd>Space</kbd></td><td><strong>Smart Focus 智能审焦</strong> (一键平移直达鸟眼)</td></tr>
+      <tr><td><kbd>G</kbd> / <kbd>E</kbd> / <kbd>C</kbd> / <kbd>N</kbd></td><td>切换: 网格 / 单图 / 双图对比 / 多图速筛</td></tr>
+      <tr><td><kbd>Tab</kbd></td><td><strong>全屏暗房沉浸模式</strong> (一键折叠/还原左右侧栏)</td></tr>
+      <tr><td><kbd>L</kbd></td><td><strong>熄灯模式 (Lights Out)</strong> 渐暗周围 UI 聚焦照片</td></tr>
+      <tr><td><kbd>J</kbd> / <kbd>O</kbd></td><td>切换高光过曝/暗部死黑剪切警告</td></tr>
+      <tr><td><kbd>→</kbd> / <kbd>←</kbd></td><td>前后切图 (切图时审焦锁定同一对焦视口)</td></tr>
+      <tr><td><kbd>[</kbd> / <kbd>]</kbd></td><td>曝光微调 ±0.3 EV</td></tr>
+    </table>
+  </div>
+
+  <script>
+    // ── 高保真真实鸟类摄影素材库 ──
+    let photos = [
+      {
+        id: "DSC_0012", ext: "NEF", rating: 5, flag: "pick", burst: "👑", species: "白头鹎 (雄)", conf: "98.2%",
+        iso: 800, shutter: "1/2000s", f: "f/5.6", focal: "600mm",
+        eyeX: 58, eyeY: 36, sharpness: "0.96 (极锐)",
+        img: "https://images.unsplash.com/photo-1555169062-013468b47731?auto=format&fit=crop&w=1200&q=80"
+      },
+      {
+        id: "DSC_0013", ext: "NEF", rating: 4, flag: "pick", burst: "", species: "红胁蓝尾鸲", conf: "96.5%",
+        iso: 1000, shutter: "1/1600s", f: "f/5.6", focal: "600mm",
+        eyeX: 52, eyeY: 40, sharpness: "0.92 (清晰)",
+        img: "https://images.unsplash.com/photo-1549608276-5786777e6587?auto=format&fit=crop&w=1200&q=80"
+      },
+      {
+        id: "DSC_0014", ext: "JPG", rating: 0, flag: "reject", burst: "", species: "红嘴相思鸟", conf: "94.1%",
+        iso: 400, shutter: "1/1000s", f: "f/6.3", focal: "400mm",
+        eyeX: 48, eyeY: 35, sharpness: "0.55 (微抖)",
+        img: "https://images.unsplash.com/photo-1606567595334-d39972c85dbe?auto=format&fit=crop&w=1200&q=80"
+      },
+      {
+        id: "DSC_0015", ext: "NEF", rating: 4, flag: "pick", burst: "(4)👑", species: "白头鹎 (展开飞版)", conf: "98.2%",
+        iso: 800, shutter: "1/2000s", f: "f/5.6", focal: "600mm",
+        eyeX: 61, eyeY: 38, sharpness: "0.96 (极锐👑)",
+        img: "https://images.unsplash.com/photo-1552728089-57bdde30beb3?auto=format&fit=crop&w=1200&q=80"
+      },
+      {
+        id: "DSC_0016", ext: "NEF", rating: 3, flag: "", burst: "(4)", species: "白头鹎 (微脱焦)", conf: "97.4%",
+        iso: 800, shutter: "1/2000s", f: "f/5.6", focal: "600mm",
+        eyeX: 62, eyeY: 39, sharpness: "0.71 (脱焦)",
+        img: "https://images.unsplash.com/photo-1522926193341-e9ffd686c60f?auto=format&fit=crop&w=1200&q=80"
+      },
+      {
+        id: "DSC_0017", ext: "NEF", rating: 0, flag: "reject", burst: "(4)", species: "白头鹎 (翅出画)", conf: "89.0%",
+        iso: 800, shutter: "1/2000s", f: "f/5.6", focal: "600mm",
+        eyeX: 70, eyeY: 42, sharpness: "0.85 (出画)",
+        img: "https://images.unsplash.com/photo-1555169062-013468b47731?auto=format&fit=crop&w=1200&q=80"
+      },
+      {
+        id: "DSC_0018", ext: "NEF", rating: 3, flag: "", burst: "", species: "普通翠鸟 (俯冲)", conf: "99.1%",
+        iso: 640, shutter: "1/2500s", f: "f/4.0", focal: "500mm",
+        eyeX: 55, eyeY: 35, sharpness: "0.98 (极锐)",
+        img: "https://images.unsplash.com/photo-1444464666168-49d633b86797?auto=format&fit=crop&w=1200&q=80"
+      },
+      {
+        id: "DSC_0019", ext: "NEF", rating: 5, flag: "pick", burst: "", species: "红头长尾山雀", conf: "95.8%",
+        iso: 1250, shutter: "1/1250s", f: "f/5.6", focal: "600mm",
+        eyeX: 50, eyeY: 42, sharpness: "0.94 (清晰)",
+        img: "https://images.unsplash.com/photo-1549608276-5786777e6587?auto=format&fit=crop&w=1200&q=80"
+      },
+      {
+        id: "DSC_0020", ext: "JPG", rating: 2, flag: "", burst: "", species: "北红尾鸲 (枝头)", conf: "93.4%",
+        iso: 500, shutter: "1/1600s", f: "f/5.6", focal: "500mm",
+        eyeX: 54, eyeY: 36, sharpness: "0.88 (良好)",
+        img: "https://images.unsplash.com/photo-1606567595334-d39972c85dbe?auto=format&fit=crop&w=1200&q=80"
+      },
+      {
+        id: "DSC_0021", ext: "NEF", rating: 4, flag: "pick", burst: "", species: "黄腹山雀", conf: "97.0%",
+        iso: 800, shutter: "1/2000s", f: "f/5.6", focal: "600mm",
+        eyeX: 56, eyeY: 38, sharpness: "0.95 (极锐)",
+        img: "https://images.unsplash.com/photo-1552728089-57bdde30beb3?auto=format&fit=crop&w=1200&q=80"
+      }
+    ];
+
+    let currentPhotoIdx = 3; // DSC_0015
+    let currentView = "grid";
+    let isSmartFocused = false;
+    let autoAdvance = true;
+    let currentFilterFlag = "all";
+    let currentFilterRating = "all";
+    let filterBestOnly = false;
+    let isLightsOut = false;
+
+    // 缩放平移交互状态
+    let zoomScale = 1;
+    let panX = 0;
+    let panY = 0;
+    let isDragging = false;
+    let dragStartX = 0;
+    let dragStartY = 0;
+
+    const gridArea = document.getElementById("grid-scroll-area");
+    const filmstripBar = document.getElementById("filmstrip-bar");
+    const mainLoupeImg = document.getElementById("main-loupe-img");
+    const focusReticle = document.getElementById("focus-reticle");
+    const imageStage = document.getElementById("image-stage");
+    const loupeViewport = document.getElementById("loupe-viewport");
+    const zoomText = document.getElementById("zoom-level-text");
+
+    // ── 渲染网格 ──
+    function renderGrid() {
+      if (photos.length === 0) {
+        document.getElementById("empty-state-view").classList.add("active");
+        document.getElementById("pane-grid").classList.remove("active");
+        return;
+      }
+      document.getElementById("empty-state-view").classList.remove("active");
+      if (currentView === "grid") {
+        document.getElementById("pane-grid").classList.add("active");
+      }
+
+      gridArea.innerHTML = "";
+      photos.forEach((p, idx) => {
+        // 筛选逻辑
+        if (currentFilterFlag === "pick" && p.flag !== "pick") return;
+        if (currentFilterFlag === "reject" && p.flag !== "reject") return;
+        if (currentFilterFlag === "unflagged" && p.flag !== "") return;
+        if (currentFilterRating === "3" && p.rating < 3) return;
+        if (currentFilterRating === "5" && p.rating < 5) return;
+        if (filterBestOnly && !p.burst.includes("👑")) return;
+
+        const card = document.createElement("div");
+        card.className = `photo-card ${idx === currentPhotoIdx ? "selected" : ""}`;
+        card.innerHTML = `
+          <div class="thumb-wrap">
+            <img src="${p.img}" alt="${p.id}" loading="lazy">
+            <div class="thumb-badge-format">${p.ext}</div>
+            ${p.flag ? `<div class="thumb-badge-flag ${p.flag}">${p.flag==='pick'?'✓':'✕'}</div>` : ""}
+            ${p.burst ? `<div class="thumb-badge-burst">${p.burst}</div>` : ""}
+            ${p.burst.includes("👑") ? `<div class="thumb-badge-best">最佳帧</div>` : ""}
+          </div>
+          <div class="meta-bar">
+            <div class="meta-row-1">
+              <span class="meta-name">${p.id}</span>
+              <span class="meta-stars">${"★".repeat(p.rating)}${"☆".repeat(5-p.rating)}</span>
+            </div>
+            <div class="meta-row-2">
+              <span class="meta-species">${p.species}</span>
+              <span class="meta-confidence">${p.conf}</span>
+            </div>
+          </div>
+        `;
+        card.addEventListener("click", () => selectPhoto(idx));
+        card.addEventListener("dblclick", () => switchView("loupe"));
+        gridArea.appendChild(card);
+      });
+    }
+
+    // ── 渲染胶片条 ──
+    function renderFilmstrip() {
+      filmstripBar.innerHTML = "";
+      photos.forEach((p, idx) => {
+        const item = document.createElement("div");
+        item.className = `filmstrip-item ${idx === currentPhotoIdx ? "active" : ""}`;
+        item.innerHTML = `
+          <img src="${p.img}" alt="${p.id}" loading="lazy">
+          ${p.rating ? `<div class="fs-badge">${p.rating}★</div>` : ""}
+        `;
+        item.addEventListener("click", () => selectPhoto(idx));
+        filmstripBar.appendChild(item);
+      });
+    }
+
+    // ── 选中照片并刷新关联视图 ──
+    function selectPhoto(idx) {
+      if (!photos[idx]) return;
+      currentPhotoIdx = idx;
+      const p = photos[idx];
+      renderGrid();
+      renderFilmstrip();
+
+      // 更新 Loupe 单图
+      mainLoupeImg.src = p.img;
+      focusReticle.style.left = `${p.eyeX}%`;
+      focusReticle.style.top = `${p.eyeY}%`;
+      document.getElementById("focus-reticle-label").textContent = `AI 鸟眼 (${p.sharpness})`;
+
+      // 更新 Inspector 数据
+      document.getElementById("hud-iso").textContent = p.iso;
+      document.getElementById("hud-shutter").textContent = p.shutter;
+      document.getElementById("hud-aperture").textContent = p.f;
+      document.getElementById("hud-focal").textContent = p.focal;
+      document.getElementById("taxon-name").textContent = p.species;
+      document.getElementById("taxon-conf").textContent = p.conf;
+      document.getElementById("sb-status").textContent = `就绪 · 选中第 ${idx+1}/${photos.length} 项 (${p.id}.${p.ext})`;
+
+      updateInspectorBadges(p);
+      drawHistogram();
+      updateCompareViews();
+
+      if (isSmartFocused) {
+        applySmartFocusTransform();
+      }
+    }
+
+    function updateInspectorBadges(p) {
+      document.querySelectorAll(".star-btn").forEach((btn, sIdx) => {
+        btn.classList.toggle("active", sIdx < p.rating);
+      });
+      document.getElementById("btn-flag-pick").classList.toggle("active", p.flag === "pick");
+      document.getElementById("btn-flag-reject").classList.toggle("active", p.flag === "reject");
+    }
+
+    // ── 专业三通道直方图绘制 (RGB + Luma) ──
+    function drawHistogram() {
+      const cvs = document.getElementById("hist-canvas");
+      const ctx = cvs.getContext("2d");
+      const w = cvs.width = cvs.clientWidth;
+      const h = cvs.height = cvs.clientHeight;
+
+      ctx.clearRect(0, 0, w, h);
+
+      const expVal = parseFloat(document.getElementById("slider-exp").value) || 0;
+      const shift = expVal * 18;
+
+      function drawCurve(color, offset, peakX, peakY) {
+        ctx.beginPath();
+        ctx.moveTo(0, h);
+        const pX = Math.min(Math.max(peakX + shift + offset, 20), w - 20);
+        ctx.bezierCurveTo(pX * 0.4, h * 0.9, pX * 0.7, peakY, pX, peakY);
+        ctx.bezierCurveTo(pX * 1.3, peakY * 1.1, w * 0.85, h * 0.8, w, h);
+        ctx.fillStyle = color;
+        ctx.fill();
+      }
+
+      ctx.globalCompositeOperation = "screen";
+      drawCurve("rgba(239, 68, 68, 0.35)", -8, w * 0.52, h * 0.18);
+      drawCurve("rgba(34, 197, 94, 0.35)", 0, w * 0.48, h * 0.22);
+      drawCurve("rgba(59, 130, 246, 0.4)", 8, w * 0.45, h * 0.25);
+
+      ctx.globalCompositeOperation = "source-over";
+      ctx.beginPath();
+      ctx.moveTo(0, h);
+      const lumaPeak = Math.min(Math.max(w * 0.49 + shift, 10), w - 10);
+      ctx.bezierCurveTo(lumaPeak * 0.4, h * 0.85, lumaPeak * 0.7, h * 0.15, lumaPeak, h * 0.15);
+      ctx.bezierCurveTo(lumaPeak * 1.25, h * 0.2, w * 0.85, h * 0.85, w, h);
+      ctx.strokeStyle = "rgba(255, 255, 255, 0.75)";
+      ctx.lineWidth = 1.2;
+      ctx.stroke();
+    }
+
+    // ── Smart Focus 智能审焦 ──
+    function triggerSmartFocus() {
+      isSmartFocused = !isSmartFocused;
+      if (isSmartFocused) {
+        applySmartFocusTransform();
+        showToast("◉ 智能审焦: 锁定鸟眼 100%");
+      } else {
+        resetLoupeZoom();
+      }
+    }
+
+    function applySmartFocusTransform() {
+      const p = photos[currentPhotoIdx];
+      zoomScale = 2.4;
+      panX = (50 - p.eyeX) * 9.5;
+      panY = (50 - p.eyeY) * 6.5;
+
+      imageStage.style.transform = `translate(${panX}px, ${panY}px) scale(${zoomScale})`;
+      zoomText.textContent = "240% (鸟眼锁定)";
+      document.getElementById("btn-smart-focus").classList.add("active");
+    }
+
+    function resetLoupeZoom() {
+      isSmartFocused = false;
+      zoomScale = 1;
+      panX = 0;
+      panY = 0;
+      imageStage.style.transform = `translate(0, 0) scale(1)`;
+      zoomText.textContent = "适应窗口 (Fit)";
+      document.getElementById("btn-smart-focus").classList.remove("active");
+    }
+
+    document.getElementById("btn-smart-focus").addEventListener("click", triggerSmartFocus);
+    document.getElementById("btn-zoom-fit").addEventListener("click", resetLoupeZoom);
+    document.getElementById("btn-zoom-100").addEventListener("click", () => {
+      isSmartFocused = false;
+      zoomScale = 1.8;
+      panX = 0;
+      panY = 0;
+      imageStage.style.transform = `translate(0, 0) scale(1.8)`;
+      zoomText.textContent = "100% (1:1)";
+      document.getElementById("btn-smart-focus").classList.remove("active");
+    });
+
+    // ── 抓手平移与滚轮缩放 ──
+    loupeViewport.addEventListener("mousedown", (e) => {
+      if (e.button !== 0) return;
+      isDragging = true;
+      dragStartX = e.clientX - panX;
+      dragStartY = e.clientY - panY;
+      imageStage.style.transition = "none";
+    });
+
+    window.addEventListener("mousemove", (e) => {
+      if (!isDragging) return;
+      panX = e.clientX - dragStartX;
+      panY = e.clientY - dragStartY;
+      imageStage.style.transform = `translate(${panX}px, ${panY}px) scale(${zoomScale})`;
+    });
+
+    window.addEventListener("mouseup", () => {
+      if (isDragging) {
+        isDragging = false;
+        imageStage.style.transition = "transform 0.28s cubic-bezier(0.16, 1, 0.3, 1)";
+      }
+    });
+
+    loupeViewport.addEventListener("wheel", (e) => {
+      e.preventDefault();
+      const zoomDelta = e.deltaY < 0 ? 0.2 : -0.2;
+      zoomScale = Math.min(Math.max(zoomScale + zoomDelta, 0.8), 4.5);
+      imageStage.style.transform = `translate(${panX}px, ${panY}px) scale(${zoomScale})`;
+      zoomText.textContent = `${Math.round(zoomScale * 100)}%`;
+      isSmartFocused = false;
+      document.getElementById("btn-smart-focus").classList.remove("active");
+    });
+
+    // ── 切换主视图 ──
+    function switchView(viewName) {
+      currentView = viewName;
+      document.querySelectorAll(".view-btn").forEach(btn => {
+        btn.classList.toggle("active", btn.dataset.view === viewName);
+      });
+      document.querySelectorAll(".view-pane").forEach(pane => {
+        pane.classList.toggle("active", pane.id === `pane-${viewName}`);
+      });
+      if (viewName === "loupe") {
+        selectPhoto(currentPhotoIdx);
+      } else if (viewName === "compare") {
+        updateCompareViews();
+      } else if (viewName === "survey") {
+        renderSurveyView();
+      }
+    }
+
+    document.querySelectorAll(".view-btn").forEach(btn => {
+      btn.addEventListener("click", () => switchView(btn.dataset.view));
+    });
+
+    // ── 双图对比 ──
+    function updateCompareViews() {
+      const pA = photos[currentPhotoIdx];
+      const pB = photos[currentPhotoIdx === photos.length - 1 ? 0 : currentPhotoIdx + 1];
+      if (!pA || !pB) return;
+
+      document.getElementById("cmp-img-a").src = pA.img;
+      document.getElementById("cmp-name-a").textContent = `${pA.id}.${pA.ext}`;
+      document.getElementById("cmp-stars-a").textContent = "★".repeat(pA.rating) + "☆".repeat(5-pA.rating);
+
+      document.getElementById("cmp-img-b").src = pB.img;
+      document.getElementById("cmp-name-b").textContent = `${pB.id}.${pB.ext}`;
+      document.getElementById("cmp-stars-b").textContent = "★".repeat(pB.rating) + "☆".repeat(5-pB.rating);
+    }
+
+    document.getElementById("cmp-pick-a").addEventListener("click", () => {
+      setFlag("pick");
+      showToast("✓ 候选张已保留 ❯ 载入下组对比");
+    });
+    document.getElementById("cmp-reject-a").addEventListener("click", () => {
+      setFlag("reject");
+      showToast("✕ 候选张已淘汰 ❯ 载入下组对比");
+    });
+
+    // ── 多图速筛 ──
+    function renderSurveyView() {
+      const container = document.getElementById("survey-grid-container");
+      container.innerHTML = "";
+      photos.slice(0, 4).forEach((p, idx) => {
+        const card = document.createElement("div");
+        card.className = "survey-card";
+        card.innerHTML = `
+          <button class="kick-btn" title="淘汰移出候选 (按 ${idx+1})">✕</button>
+          <img src="${p.img}" alt="${p.id}">
+          <div class="survey-label">[${idx+1}] ${p.id} · ${p.species}</div>
+        `;
+        card.querySelector(".kick-btn").addEventListener("click", (e) => {
+          e.stopPropagation();
+          card.style.transform = "scale(0.8)";
+          card.style.opacity = "0";
+          setTimeout(() => {
+            card.remove();
+            showToast(`已踢出候选: ${p.id}`);
+          }, 200);
+        });
+        container.appendChild(card);
+      });
+    }
+
+    // ── 打标与自动前进 ──
+    function setRating(r) {
+      if (!photos[currentPhotoIdx]) return;
+      photos[currentPhotoIdx].rating = photos[currentPhotoIdx].rating === r ? 0 : r;
+      updateInspectorBadges(photos[currentPhotoIdx]);
+      renderGrid();
+      renderFilmstrip();
+      showToast(`${photos[currentPhotoIdx].id} 评分: ${r}★`);
+      if (autoAdvance) advanceNext();
+    }
+
+    function setFlag(f) {
+      if (!photos[currentPhotoIdx]) return;
+      photos[currentPhotoIdx].flag = photos[currentPhotoIdx].flag === f ? "" : f;
+      updateInspectorBadges(photos[currentPhotoIdx]);
+      renderGrid();
+      renderFilmstrip();
+      showToast(`${photos[currentPhotoIdx].id} 旗标: ${f==='pick'?'✓ 入选':(f==='reject'?'✕ 淘汰':'已清除')}`);
+      if (autoAdvance) advanceNext();
+    }
+
+    function advanceNext() {
+      if (currentPhotoIdx < photos.length - 1) {
+        setTimeout(() => selectPhoto(currentPhotoIdx + 1), 80);
+      }
+    }
+
+    document.querySelectorAll(".star-btn").forEach((btn, idx) => {
+      btn.addEventListener("click", () => setRating(idx + 1));
+    });
+    document.getElementById("clear-star-btn").addEventListener("click", () => setRating(0));
+    document.getElementById("btn-flag-pick").addEventListener("click", () => setFlag("pick"));
+    document.getElementById("btn-flag-reject").addEventListener("click", () => setFlag("reject"));
+    document.getElementById("btn-flag-clear").addEventListener("click", () => setFlag(""));
+
+    // ── 自动前进微开关 ──
+    const autoAdvanceBtn = document.getElementById("auto-advance-btn");
+    autoAdvanceBtn.addEventListener("click", () => {
+      autoAdvance = !autoAdvance;
+      autoAdvanceBtn.classList.toggle("off", !autoAdvance);
+      autoAdvanceBtn.innerHTML = `<span>⚡</span> 自动前进: ${autoAdvance ? '开' : '关'}`;
+      showToast(`自动前进 (Auto-Advance): ${autoAdvance ? '已开启' : '已关闭'}`);
+    });
+
+    // ── 侧栏折叠 ──
+    const leftPanel = document.getElementById("left-panel");
+    const rightPanel = document.getElementById("right-panel");
+    document.getElementById("btn-toggle-left").addEventListener("click", () => leftPanel.classList.toggle("collapsed"));
+    document.getElementById("btn-collapse-left-text").addEventListener("click", () => leftPanel.classList.add("collapsed"));
+    document.getElementById("btn-toggle-right").addEventListener("click", () => rightPanel.classList.toggle("collapsed"));
+    document.getElementById("btn-collapse-right-text").addEventListener("click", () => rightPanel.classList.add("collapsed"));
+
+    // ── 暗房观片背景切换 ──
+    document.querySelectorAll(".bg-color-dot").forEach(dot => {
+      dot.addEventListener("click", () => {
+        document.querySelectorAll(".bg-color-dot").forEach(d => d.classList.remove("active"));
+        dot.classList.add("active");
+        document.getElementById("center-canvas").style.background = dot.dataset.bg;
+      });
+    });
+
+    // 熄灯模式 (Lights Out)
+    document.getElementById("btn-lights-out").addEventListener("click", toggleLightsOut);
+    function toggleLightsOut() {
+      isLightsOut = !isLightsOut;
+      const opacity = isLightsOut ? "0.1" : "1";
+      document.getElementById("top-bar").style.opacity = opacity;
+      document.getElementById("left-panel").style.opacity = opacity;
+      document.getElementById("right-panel").style.opacity = opacity;
+      document.getElementById("status-bar").style.opacity = opacity;
+      document.getElementById("bottom-culling-bar").style.opacity = opacity;
+      showToast(isLightsOut ? "💡 熄灯模式开启 (按 L 恢复)" : "💡 熄灯模式退出");
+    }
+
+    // ── 吐司浮动提示 ──
+    const toast = document.getElementById("action-toast");
+    let toastTimer = null;
+    function showToast(text) {
+      document.getElementById("toast-text").textContent = text;
+      toast.classList.add("show");
+      clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => toast.classList.remove("show"), 1800);
+    }
+
+    // ── 快速显色滑杆微调与直方图联动 ──
+    const sliderExp = document.getElementById("slider-exp");
+    sliderExp.addEventListener("input", (e) => {
+      document.getElementById("val-exp").textContent = `${e.target.value > 0 ? '+' : ''}${e.target.value} EV`;
+      drawHistogram();
+    });
+
+    document.querySelectorAll(".label-clickable").forEach(lbl => {
+      lbl.addEventListener("dblclick", () => {
+        const target = lbl.dataset.reset;
+        if (target === "exp") {
+          sliderExp.value = 0;
+          document.getElementById("val-exp").textContent = "0.0 EV";
+        } else if (target === "high") {
+          document.getElementById("slider-high").value = 0;
+          document.getElementById("val-high").textContent = "0";
+        } else if (target === "shad") {
+          document.getElementById("slider-shad").value = 0;
+          document.getElementById("val-shad").textContent = "0";
+        } else if (target === "cont") {
+          document.getElementById("slider-cont").value = 0;
+          document.getElementById("val-cont").textContent = "0";
+        }
+        drawHistogram();
+        showToast("已将参数归零复位");
+      });
+    });
+
+    // ── 🌟 打开与导入真实文件及交互实现 ──
+
+    const realDirInput = document.getElementById("real-dir-input");
+    const realFileInput = document.getElementById("real-file-input");
+
+    // 触发系统文件夹选择器
+    function triggerOpenDirectory() {
+      realDirInput.click();
+    }
+    document.getElementById("btn-main-open-dir").addEventListener("click", triggerOpenDirectory);
+    document.getElementById("empty-btn-open-dir").addEventListener("click", triggerOpenDirectory);
+    document.getElementById("menu-open-folder").addEventListener("click", () => {
+      closeDirMenu();
+      triggerOpenDirectory();
+    });
+
+    // 触发系统单图/多图导入选择器
+    function triggerImportFiles() {
+      realFileInput.click();
+    }
+    document.getElementById("btn-main-import-files").addEventListener("click", triggerImportFiles);
+    document.getElementById("menu-import-files").addEventListener("click", () => {
+      closeDirMenu();
+      triggerImportFiles();
+    });
+
+    // 处理用户选定的真实文件夹
+    realDirInput.addEventListener("change", (e) => {
+      const files = Array.from(e.target.files).filter(f => f.type.startsWith("image/") || /\.(nef|cr3|arw|dng|raw|jpg|jpeg|png)$/i.test(f.name));
+      if (files.length === 0) {
+        showToast("选定文件夹中没有发现图片文件");
+        return;
+      }
+      const dirName = files[0].webkitRelativePath ? files[0].webkitRelativePath.split("/")[0] : "本地导入照片";
+      loadRealFilesIntoPhotos(files, dirName);
+    });
+
+    // 处理用户选定的多张真实图片文件
+    realFileInput.addEventListener("change", (e) => {
+      const files = Array.from(e.target.files);
+      if (files.length === 0) return;
+      loadRealFilesIntoPhotos(files, "手动导入照片集");
+    });
+
+    // 将用户选定的文件转化为照片数据并刷新
+    function loadRealFilesIntoPhotos(fileList, collectionName) {
+      const newPhotos = fileList.map((file, i) => {
+        const ext = file.name.split(".").pop().toUpperCase();
+        const blobUrl = URL.createObjectURL(file);
+        return {
+          id: file.name.replace(/\.[^/.]+$/, ""),
+          ext: ext,
+          rating: 0,
+          flag: "",
+          burst: "",
+          species: "未识别物种 (待检测)",
+          conf: "--",
+          iso: 800,
+          shutter: "1/1000s",
+          f: "f/5.6",
+          focal: "400mm",
+          eyeX: 50,
+          eyeY: 50,
+          sharpness: "0.90",
+          img: blobUrl
+        };
+      });
+
+      photos = newPhotos;
+      currentPhotoIdx = 0;
+      document.getElementById("top-dir-name").textContent = collectionName;
+      document.getElementById("top-photo-count").textContent = `· ${photos.length} 张`;
+      switchView("grid");
+      renderGrid();
+      renderFilmstrip();
+      selectPhoto(0);
+      showToast(`已成功打开目录: ${collectionName} (${photos.length} 张图片)`);
+    }
+
+    // ── 🌟 全局拖拽文件/文件夹导入 (Drag and Drop) ──
+    const dragOverlay = document.getElementById("drag-overlay");
+    let dragCounter = 0;
+
+    window.addEventListener("dragenter", (e) => {
+      e.preventDefault();
+      dragCounter++;
+      dragOverlay.classList.add("active");
+    });
+
+    window.addEventListener("dragover", (e) => {
+      e.preventDefault();
+    });
+
+    window.addEventListener("dragleave", (e) => {
+      e.preventDefault();
+      dragCounter--;
+      if (dragCounter <= 0) {
+        dragCounter = 0;
+        dragOverlay.classList.remove("active");
+      }
+    });
+
+    window.addEventListener("drop", (e) => {
+      e.preventDefault();
+      dragCounter = 0;
+      dragOverlay.classList.remove("active");
+
+      const files = Array.from(e.dataTransfer.files).filter(f => f.type.startsWith("image/") || /\.(nef|cr3|arw|dng|raw|jpg|jpeg|png)$/i.test(f.name));
+      if (files.length > 0) {
+        loadRealFilesIntoPhotos(files, "拖拽导入照片");
+      } else {
+        showToast("拖拽内容中未发现有效的图片文件");
+      }
+    });
+
+    // ── 🌟 面包屑下拉菜单开关 ──
+    const dirBadge = document.getElementById("btn-dir-badge");
+    const dirDropdown = document.getElementById("dir-menu-dropdown");
+
+    dirBadge.addEventListener("click", (e) => {
+      e.stopPropagation();
+      dirDropdown.classList.toggle("open");
+    });
+
+    function closeDirMenu() {
+      dirDropdown.classList.remove("open");
+    }
+    window.addEventListener("click", closeDirMenu);
+
+    // 快速切换预置历史目录
+    document.querySelectorAll("[data-switch]").forEach(item => {
+      item.addEventListener("click", () => {
+        const name = item.dataset.switch;
+        document.getElementById("top-dir-name").textContent = name;
+        showToast(`已切换至拍摄目录: ${name}`);
+        closeDirMenu();
+      });
+    });
+
+    // ── 🌟 相机存储卡从卡导入向导弹窗 (Ingest Modal) ──
+    const ingestModal = document.getElementById("ingest-modal-overlay");
+    function openIngestModal() {
+      ingestModal.classList.add("open");
+      closeDirMenu();
+      updateIngestFolderPreview();
+    }
+    function closeIngestModal() {
+      ingestModal.classList.remove("open");
+      // 重置进度条
+      document.getElementById("ingest-progress-bar").style.display = "none";
+      document.getElementById("ingest-progress-fill").style.width = "0%";
+      document.getElementById("ingest-status-text").style.display = "none";
+      document.getElementById("start-ingest-btn").disabled = false;
+      document.getElementById("start-ingest-btn").textContent = "开始导入传输";
+    }
+
+    document.getElementById("top-device-pill").addEventListener("click", openIngestModal);
+    document.getElementById("btn-card-ingest-open").addEventListener("click", openIngestModal);
+    document.getElementById("menu-card-ingest").addEventListener("click", openIngestModal);
+    document.getElementById("empty-btn-ingest").addEventListener("click", openIngestModal);
+    document.getElementById("close-ingest-modal").addEventListener("click", closeIngestModal);
+    document.getElementById("cancel-ingest-btn").addEventListener("click", closeIngestModal);
+
+    // 模拟从相机卡极速传输到电脑
+    document.getElementById("start-ingest-btn").addEventListener("click", () => {
+      const btn = document.getElementById("start-ingest-btn");
+      btn.disabled = true;
+      btn.textContent = "传输拷贝中...";
+
+      const pBar = document.getElementById("ingest-progress-bar");
+      const pFill = document.getElementById("ingest-progress-fill");
+      const pText = document.getElementById("ingest-status-text");
+
+      pBar.style.display = "block";
+      pText.style.display = "block";
+
+      let progress = 0;
+      const interval = setInterval(() => {
+        progress += 10;
+        pFill.style.width = `${progress}%`;
+        pText.textContent = `正在传输照片: ${Math.round(progress * 4.2)}/420 张 (${(progress * 0.284).toFixed(1)} GB · 620 MB/s)`;
+
+        if (progress >= 100) {
+          clearInterval(interval);
+          setTimeout(() => {
+            closeIngestModal();
+            const topic = sanitizeCustomText(document.getElementById("input-ingest-folder-topic").value) || "百花岭";
+            const targetFolder = `2026-10-14_${topic}`;
+            document.getElementById("top-dir-name").textContent = targetFolder;
+            const leftName = document.getElementById("left-folder-name-text");
+            if (leftName) leftName.textContent = targetFolder;
+            showToast(`⚡ 相机卡传输完成: 420 张 RAW 已自动按时间归档至 ${targetFolder}！设备已安全弹出`);
+          }, 400);
+        }
+      }, 120);
+    });
+
+    // ── Lightroom 标准文件重命名规则计算器 ──
+    function sanitizeCustomText(text) {
+      return (text || "").replace(/[/\\:*?"<>|]/g, "").trim();
+    }
+
+    function formatExtension(ext, extCase) {
+      if (extCase === "lower") return ext.toLowerCase();
+      if (extCase === "upper") return ext.toUpperCase();
+      return ext;
+    }
+
+    function calculateRenamedName(originalId, ext, template, customText, startNum, extCase, seqIndex, species) {
+      const datePrefix = "20261014";
+      const cleanedCustom = sanitizeCustomText(customText) || "未命名";
+      const start = parseInt(startNum) || 1;
+      const currentSeq = start + seqIndex;
+      const seqStr = String(currentSeq).padStart(4, "0");
+      const extStr = formatExtension(ext, extCase);
+
+      switch(template) {
+        case "date_custom_seq":
+          return `${datePrefix}_${cleanedCustom}_${seqStr}.${extStr}`;
+        case "custom_seq":
+          return `${cleanedCustom}_${seqStr}.${extStr}`;
+        case "custom_original":
+          return `${cleanedCustom}_${originalId}.${extStr}`;
+        case "date_original":
+          return `${datePrefix}_${originalId}.${extStr}`;
+        case "original_seq":
+          return `${originalId}_${seqStr}.${extStr}`;
+        case "date_species_seq":
+          return `${datePrefix}_${species || "鸟类"}_${seqStr}.${extStr}`;
+        case "species_original":
+          return `${species || "鸟类"}_${originalId}.${extStr}`;
+        case "original":
+          return `${originalId}.${extStr}`;
+        default:
+          return `${datePrefix}_${cleanedCustom}_${seqStr}.${extStr}`;
+      }
+    }
+
+    // ── 相机存储卡导入：目标位置与按时间自动建夹实时预览 ──
+    const selectIngestFolderStrategy = document.getElementById("select-ingest-folder-strategy");
+    const inputIngestFolderTopic = document.getElementById("input-ingest-folder-topic");
+    const chkIngestSplitMultiday = document.getElementById("chk-ingest-split-multiday");
+    const ingestPreviewFolderPath = document.getElementById("ingest-preview-folder-path");
+
+    function updateIngestFolderPreview() {
+      const topic = sanitizeCustomText(inputIngestFolderTopic.value) || "未命名";
+      const strat = selectIngestFolderStrategy.value;
+      const isSplit = chkIngestSplitMultiday.checked;
+
+      let folderStr = "";
+      if (strat === "date_topic") {
+        folderStr = `~/Pictures/2026-10-14_${topic}/`;
+      } else if (strat === "year_month_topic") {
+        folderStr = `~/Pictures/2026/10-14_${topic}/`;
+      } else if (strat === "date_only") {
+        folderStr = `~/Pictures/2026-10-14/`;
+      } else if (strat === "topic_only") {
+        folderStr = `~/Pictures/${topic}/`;
+      }
+
+      if (isSplit && strat.includes("date")) {
+        ingestPreviewFolderPath.innerHTML = `${folderStr} <span style="font-size:10px; color:var(--text-dim); font-weight:normal;">(含主目录 340 张 RAW + 跨天自动分出 2026-10-13_${topic}/ 80 张)</span>`;
+      } else {
+        ingestPreviewFolderPath.textContent = folderStr;
+      }
+    }
+
+    selectIngestFolderStrategy.addEventListener("change", updateIngestFolderPreview);
+    inputIngestFolderTopic.addEventListener("input", updateIngestFolderPreview);
+    chkIngestSplitMultiday.addEventListener("change", updateIngestFolderPreview);
+
+    // ── 📁 重命名当前拍摄文件夹模态框逻辑 (Rename Folder Modal) ──
+    const renameFolderModal = document.getElementById("rename-folder-modal-overlay");
+    const selectFolderNamingPreset = document.getElementById("select-folder-naming-preset");
+    const inputFolderDate = document.getElementById("input-folder-date");
+    const inputFolderTopic = document.getElementById("input-folder-topic");
+    const diffOldFolderName = document.getElementById("diff-old-folder-name");
+    const diffNewFolderName = document.getElementById("diff-new-folder-name");
+    let prevFolderNameBackup = null;
+
+    function openRenameFolderModal() {
+      const currentName = document.getElementById("top-dir-name").textContent.trim();
+      diffOldFolderName.textContent = currentName;
+
+      // 智能提取已有的日期与主题
+      const dateMatch = currentName.match(/^(\d{4}[-_]\d{2}[-_]\d{2})/);
+      if (dateMatch) {
+        inputFolderDate.value = dateMatch[1];
+        inputFolderTopic.value = currentName.slice(dateMatch[1].length).replace(/^[-_]/, "");
+      } else {
+        inputFolderDate.value = "2026-10-14";
+        inputFolderTopic.value = currentName;
+      }
+
+      updateFolderRenameDiff();
+      renameFolderModal.classList.add("open");
+      closeDirMenu();
+    }
+
+    function closeRenameFolderModal() {
+      renameFolderModal.classList.remove("open");
+    }
+
+    function updateFolderRenameDiff() {
+      const preset = selectFolderNamingPreset.value;
+      const date = sanitizeCustomText(inputFolderDate.value) || "2026-10-14";
+      const topic = sanitizeCustomText(inputFolderTopic.value) || "拍摄";
+
+      let newName = "";
+      if (preset === "date_topic") {
+        newName = `${date}_${topic}`;
+      } else if (preset === "topic_only") {
+        newName = topic;
+      } else if (preset === "date_camera_topic") {
+        newName = `${date}_A1_${topic}`;
+      }
+      diffNewFolderName.textContent = newName;
+      return newName;
+    }
+
+    selectFolderNamingPreset.addEventListener("change", updateFolderRenameDiff);
+    inputFolderDate.addEventListener("input", updateFolderRenameDiff);
+    inputFolderTopic.addEventListener("input", updateFolderRenameDiff);
+
+    document.getElementById("close-rename-folder-modal").addEventListener("click", closeRenameFolderModal);
+    document.getElementById("cancel-rename-folder-btn").addEventListener("click", closeRenameFolderModal);
+
+    // 绑定唤起事件
+    const btnMenuRenameFolder = document.getElementById("menu-rename-folder");
+    if (btnMenuRenameFolder) btnMenuRenameFolder.addEventListener("click", openRenameFolderModal);
+
+    const btnQuickRenameFolder = document.getElementById("btn-quick-rename-folder");
+    if (btnQuickRenameFolder) btnQuickRenameFolder.addEventListener("click", openRenameFolderModal);
+
+    const btnOpenRenameFolderNav = document.getElementById("btn-open-rename-folder-nav");
+    if (btnOpenRenameFolderNav) btnOpenRenameFolderNav.addEventListener("click", openRenameFolderModal);
+
+    // 确认执行文件夹重命名
+    document.getElementById("confirm-rename-folder-btn").addEventListener("click", () => {
+      const newName = updateFolderRenameDiff();
+      const currentName = document.getElementById("top-dir-name").textContent.trim();
+      prevFolderNameBackup = currentName; // 记录备份用于撤销
+
+      document.getElementById("top-dir-name").textContent = newName;
+      const leftName = document.getElementById("left-folder-name-text");
+      if (leftName) leftName.textContent = newName;
+
+      closeRenameFolderModal();
+      showToast(`⚡ 拍摄文件夹已成功重命名为: ${newName}！按 Ctrl+Z 可一键还原`);
+    });
+
+    // ── 库中批量重命名模态框逻辑 (对齐 Lightroom F2) ──
+    const renameModal = document.getElementById("rename-modal-overlay");
+    const selectBatchNaming = document.getElementById("select-batch-naming");
+    const rowBatchCustomText = document.getElementById("row-batch-custom-text");
+    const inputBatchCustomText = document.getElementById("input-batch-custom-text");
+    const colBatchStartNum = document.getElementById("col-batch-start-num");
+    const inputBatchStartNum = document.getElementById("input-batch-start-num");
+    const selectBatchExtCase = document.getElementById("select-batch-ext-case");
+    const renamePreviewTbody = document.getElementById("rename-preview-tbody");
+    let prevPhotoNamesBackup = null;
+
+    function openBatchRenameModal() {
+      renameModal.classList.add("open");
+      updateBatchRenamePreview();
+    }
+    function closeBatchRenameModal() {
+      renameModal.classList.remove("open");
+    }
+
+    function updateBatchRenamePreview() {
+      const template = selectBatchNaming.value;
+      const hasCustom = template.includes("custom");
+      const hasSeq = template.includes("seq");
+
+      rowBatchCustomText.classList.toggle("field-inactive", !hasCustom);
+      colBatchStartNum.classList.toggle("field-inactive", !hasSeq);
+
+      renamePreviewTbody.innerHTML = "";
+      photos.slice(0, 3).forEach((p, idx) => {
+        const newName = calculateRenamedName(
+          p.id,
+          p.ext,
+          template,
+          inputBatchCustomText.value,
+          inputBatchStartNum.value,
+          selectBatchExtCase.value,
+          idx,
+          p.species.split(" ")[0]
+        );
+        const tr = document.createElement("tr");
+        tr.innerHTML = `
+          <td class="old-name">${p.id}.${p.ext}</td>
+          <td style="color:var(--text-dim);">➔</td>
+          <td class="new-name">${newName}</td>
+        `;
+        renamePreviewTbody.appendChild(tr);
+      });
+    }
+
+    document.getElementById("btn-open-batch-rename").addEventListener("click", openBatchRenameModal);
+    document.getElementById("close-rename-modal").addEventListener("click", closeBatchRenameModal);
+    document.getElementById("cancel-rename-btn").addEventListener("click", closeBatchRenameModal);
+    selectBatchNaming.addEventListener("change", updateBatchRenamePreview);
+    inputBatchCustomText.addEventListener("input", updateBatchRenamePreview);
+    inputBatchStartNum.addEventListener("input", updateBatchRenamePreview);
+    selectBatchExtCase.addEventListener("change", updateBatchRenamePreview);
+
+    // 确认执行批量重命名
+    document.getElementById("confirm-rename-btn").addEventListener("click", () => {
+      const template = selectBatchNaming.value;
+      prevPhotoNamesBackup = photos.map(p => ({ id: p.id, ext: p.ext })); // 备份支持 Ctrl+Z 撤销
+
+      photos.forEach((p, idx) => {
+        const fullNewName = calculateRenamedName(
+          p.id,
+          p.ext,
+          template,
+          inputBatchCustomText.value,
+          inputBatchStartNum.value,
+          selectBatchExtCase.value,
+          idx,
+          p.species.split(" ")[0]
+        );
+        const dotIdx = fullNewName.lastIndexOf(".");
+        if (dotIdx !== -1) {
+          p.id = fullNewName.slice(0, dotIdx);
+          p.ext = fullNewName.slice(dotIdx + 1);
+        } else {
+          p.id = fullNewName;
+        }
+      });
+
+      renderGrid();
+      renderFilmstrip();
+      selectPhoto(currentPhotoIdx);
+      closeBatchRenameModal();
+      showToast("⚡ 批量安全重命名成功！按 Ctrl+Z 可一键撤销");
+    });
+
+    // ── 键盘快捷键监听 ──
+    window.addEventListener("keydown", (e) => {
+      if (e.target.tagName === "INPUT") return;
+      const key = e.key.toLowerCase();
+
+      // Ctrl+O 打开文件夹
+      if ((e.ctrlKey || e.metaKey) && key === "o") {
+        e.preventDefault();
+        triggerOpenDirectory();
+        return;
+      }
+      // Ctrl+I 导入多张图片
+      if ((e.ctrlKey || e.metaKey) && key === "i") {
+        e.preventDefault();
+        triggerImportFiles();
+        return;
+      }
+      // F2 重命名当前拍摄文件夹
+      if (key === "f2") {
+        e.preventDefault();
+        openRenameFolderModal();
+        return;
+      }
+
+      // Ctrl+Z 撤销重命名
+      if ((e.ctrlKey || e.metaKey) && key === "z") {
+        if (prevFolderNameBackup) {
+          e.preventDefault();
+          const restored = prevFolderNameBackup;
+          prevFolderNameBackup = null;
+          document.getElementById("top-dir-name").textContent = restored;
+          const leftName = document.getElementById("left-folder-name-text");
+          if (leftName) leftName.textContent = restored;
+          showToast(`↶ 已成功撤销文件夹重命名，恢复为: ${restored}`);
+          return;
+        }
+        if (prevPhotoNamesBackup) {
+          e.preventDefault();
+          photos.forEach((p, idx) => {
+            if (prevPhotoNamesBackup[idx]) {
+              p.id = prevPhotoNamesBackup[idx].id;
+              p.ext = prevPhotoNamesBackup[idx].ext;
+            }
+          });
+          prevPhotoNamesBackup = null;
+          renderGrid();
+          renderFilmstrip();
+          selectPhoto(currentPhotoIdx);
+          showToast("↶ 已成功撤销批量重命名，恢复原文件名！");
+          return;
+        }
+      }
+
+      if (key >= "1" && key <= "5") {
+        setRating(parseInt(key));
+      } else if (key === "0") {
+        setRating(0);
+      } else if (key === "p") {
+        setFlag("pick");
+      } else if (key === "x") {
+        setFlag("reject");
+      } else if (key === "u") {
+        setFlag("");
+      } else if (key === "g") {
+        switchView("grid");
+      } else if (key === "e") {
+        switchView("loupe");
+      } else if (key === "c") {
+        switchView("compare");
+      } else if (key === "n") {
+        switchView("survey");
+      } else if (key === "z" || key === " ") {
+        if (currentView !== "loupe") switchView("loupe");
+        triggerSmartFocus();
+        e.preventDefault();
+      } else if (key === "tab") {
+        const isCollapsed = leftPanel.classList.contains("collapsed") && rightPanel.classList.contains("collapsed");
+        leftPanel.classList.toggle("collapsed", !isCollapsed);
+        rightPanel.classList.toggle("collapsed", !isCollapsed);
+        showToast(isCollapsed ? "侧栏已恢复" : "已进入全屏沉浸暗房模式");
+        e.preventDefault();
+      } else if (key === "l") {
+        toggleLightsOut();
+      } else if (key === "arrowright") {
+        if (currentPhotoIdx < photos.length - 1) selectPhoto(currentPhotoIdx + 1);
+      } else if (key === "arrowleft") {
+        if (currentPhotoIdx > 0) selectPhoto(currentPhotoIdx - 1);
+      } else if (key === "?") {
+        document.getElementById("shortcuts-modal").classList.toggle("open");
+      }
+    });
+
+    // 帮助模态框
+    document.getElementById("btn-help").addEventListener("click", () => {
+      document.getElementById("shortcuts-modal").classList.add("open");
+    });
+    document.getElementById("close-modal-btn").addEventListener("click", () => {
+      document.getElementById("shortcuts-modal").classList.remove("open");
+    });
+
+    // 筛选 Chip 切换
+    document.querySelectorAll(".filter-chip").forEach(chip => {
+      chip.addEventListener("click", () => {
+        if (chip.dataset.flag) {
+          document.querySelectorAll("[data-flag]").forEach(c => c.classList.remove("active"));
+          chip.classList.add("active");
+          currentFilterFlag = chip.dataset.flag;
+          renderGrid();
+        } else if (chip.dataset.rating) {
+          document.querySelectorAll("[data-rating]").forEach(c => c.classList.remove("active"));
+          chip.classList.add("active");
+          currentFilterRating = chip.dataset.rating;
+          renderGrid();
+        } else if (chip.id === "chip-burst-best") {
+          filterBestOnly = !filterBestOnly;
+          chip.classList.toggle("active", filterBestOnly);
+          renderGrid();
+        }
+      });
+    });
+
+    // 初始化运行
+    renderGrid();
+    renderFilmstrip();
+    selectPhoto(currentPhotoIdx);
+    updateIngestFolderPreview();
+  </script>
+</body>
+</html>

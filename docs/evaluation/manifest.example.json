@@ -1,0 +1,54 @@
+{
+  "schemaVersion": 1,
+  "name": "replace-with-your-reviewed-dataset",
+  "kind": "RealPhotographs",
+  "samples": [
+    {
+      "id": "raven-001",
+      "path": "photos/raven.jpg",
+      "group": "birds/species",
+      "annotationSource": "REPLACE: curator, original scientific identification and review method",
+      "license": "REPLACE: original photo license or owner authorization",
+      "negative": false,
+      "expected": [
+        {
+          "rank": "Species",
+          "latinNames": [
+            "Corvus corax"
+          ],
+          "bbox": {
+            "x1": 0.2,
+            "y1": 0.1,
+            "x2": 0.8,
+            "y2": 0.9
+          }
+        }
+      ]
+    },
+    {
+      "id": "plant-genus-001",
+      "path": "photos/plant.jpg",
+      "group": "plants/genus",
+      "annotationSource": "REPLACE: curator and reliable genus-only identification",
+      "license": "REPLACE: owner authorization",
+      "negative": false,
+      "expected": [
+        {
+          "rank": "Genus",
+          "latinNames": [
+            "Rosa"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "background-001",
+      "path": "photos/background.jpg",
+      "group": "negative/background",
+      "annotationSource": "REPLACE: reviewed photo with no biological subject",
+      "license": "REPLACE: owner authorization",
+      "negative": true,
+      "expected": []
+    }
+  ]
+}

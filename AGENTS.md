@@ -5,13 +5,13 @@
 Photo Tool 是一个**照片管理与筛选（culling）**应用，用于浏览、标记、识别和转换照片。Cargo workspace 含 6 个成员：
 
 - `photo-domain` — 纯类型叶子 crate（Capture, ExifMetadata, XmpMetadata, Recognition 类型, 枚举），依赖仅 serde + chrono
-- `photo-engine` — 文件操作引擎（scanner, ops, exif, thumbnail, convert, folder_db, batch_ops, global_db 跨文件夹鸟种索引, histogram 直方图/剪切, phash 近重复检测 dHash/聚类, import SD 卡导入, template 命名模板, undo 批量撤销日志），**全同步**
+- `photo-engine` — 文件操作引擎（scanner, ops, exif, thumbnail, convert, folder_db, batch_ops, global_db 跨文件夹鸟种索引, histogram 直方图/剪切, phash 近重复检测 dHash/聚类, template 命名模板, undo 批量撤销日志, removable 可移动设备检测），**全同步**
 - `photo-recognize` — 物种识别管线（org_det 通用检测 → **BioCLIP 全物种零样本分类** → 名录补充，ONNX Runtime），**全同步**
 - `photo-config` — 配置读写（TOML + SQLite 持久化）
-- `photo-ui` — **GPUI 桌面前端**（gpui-kit 0.6.1：Dock 三栏 + 网格/预览/幻灯片/统计 + 导入/设置，Material You 主题），2026-09 起是唯一前端（原 Tauri v2 + Vue 3 版 `crates/photo-tauri` 已删除）
+- `photo-ui` — **GPUI 桌面前端**（gpui-kit 0.12.0：Dock 三栏 + 网格/预览/幻灯片/统计 + 设置，Material You 主题），2026-09 起是唯一前端（原 Tauri v2 + Vue 3 版 `crates/photo-tauri` 已删除）
 - `rawlib` — LibRaw 的 Rust 封装（第三方 crate，本地 path 依赖）
 
-核心工作流：**目录扫描（单层/递归可配）→ 浏览/标记/筛选 → 物种识别（单张/批量，BioCLIP 全物种）→ 文件操作（删除/移动/复制/重命名，可撤销）→ 格式转换/导出预设**；另含 **SD 卡导入、全局物种统计、幻灯片**。历史迁移（Tauri v2 → GPUI 重写）见 git 历史与 `docs/gui-design-manual.md`（GPUI 版设计手册）。
+核心工作流：**目录扫描（单层/递归可配）→ 浏览/标记/筛选 → 物种识别（单张/批量，BioCLIP 全物种）→ 文件操作（删除/移动/复制/重命名，可撤销）→ 格式转换/导出预设**；另含 **全局物种统计、幻灯片**。历史迁移（Tauri v2 → GPUI 重写）见 git 历史与 `docs/gui-design-manual.md`（GPUI 版设计手册）。
 
 ---
 
@@ -41,22 +41,20 @@ Photo Tool 是一个**照片管理与筛选（culling）**应用，用于浏览�
 ```
 
 - `photo-ui` 依赖其余四者（**同进程直接调库，无 IPC、无绑定层**）；`photo-recognize` 依赖 `photo-domain`（RAW 输入解码调用 `photo_engine::thumbnail::decode_raw_preview`）
-- **前端**（`crates/photo-ui/src/`）：GPUI 单进程应用——`app.rs` 组装 Dock 三栏（左：文件树/批量操作；中：网格/预览/幻灯片/统计；右：信息/调整）、注册键位；`actions.rs` 定义 action；`views/` 出视图；`state/`（`AppState` / `import` / `engine_ops` 引擎桥）；`model/`（筛选/排序/堆叠/连拍/预览数学等纯逻辑）；`image/`（`ImageManager` 进程内解码）
+- **前端**（`crates/photo-ui/src/`）：GPUI 单进程应用——`app.rs` 组装 Dock 三栏（左：文件树/批量操作；中：网格/预览/幻灯片/统计；右：信息/调整/校核/保存，默认激活「信息」）、注册键位；`actions.rs` 定义 action；`views/` 出视图；`state/`（`AppState` / `engine_ops` 引擎桥）；`model/`（筛选/排序/堆叠/连拍/预览数学等纯逻辑）；`image/`（`ImageManager` 进程内解码）
 - **无跨语言绑定**：Rust 类型不再导出 TS；domain/config/recognize 上的 `specta` **可选 feature** 是 Tauri 版遗留，默认构建不启用
 
 ### 核心数据流
 
-1. **scanner** → `Vec<Capture>`：walkdir 单层（`max_depth(1)`）扫描，**每个图片文件一个 Capture**（扫描模型不配对）；网格**显示层**按配置堆叠模式分组（`crates/photo-ui/src/model/stacks.rs`：ByTime 同组照片堆叠按拍摄时间 ≤2s 聚类、ByFileName 同 stem 合并、None 关闭；主格式默认 JPEG 优先，堆叠组底部成员缩略图带点击直达激活格式、语义徽标区分同画面多格式/连拍，方向键在堆叠组间导航、Q/E 组内切换）；扫描期不做任何筛选，识别状态等元数据在扫描后才从 folder_db 读取，全部筛选由 `crates/photo-ui/src/model/filter.rs` 在 CaptureMeta 层面执行
+1. **scanner** → `Vec<Capture>`：walkdir 单层（`max_depth(1)`）扫描，**每个图片文件一个 Capture**（扫描模型不配对）；网格**显示层**按配置堆叠模式分组（`crates/photo-ui/src/model/stacks.rs`：ByTime 同组照片堆叠按拍摄时间 ≤2s 聚类、ByFileName 同 stem 合并、None 关闭；主格式默认 JPEG 优先，堆叠组底部成员缩略图带点击直达激活格式、语义徽标区分同画面多格式/连拍，方向键在堆叠组间导航、Q/E 组内切换）；扫描期不做任何筛选，识别状态等元数据在扫描后才从 folder_db 读取，全部筛选由 `crates/photo-ui/src/model/filter.rs` 在 CaptureMeta 层面执行。**可移动设备（SD / CF / CFexpress / 读卡器）上默认跳过 RAW**（`ScanOptions::skip_raw`）：判据 `photo-engine::removable::drive_of_path` 在 app 层算好传进来，收集阶段就剔除，后面的 EXIF / 缩略图 / folder_db / 识别全不碰；开关 `AppConfig.skip_raw_on_removable`（默认开，设置 → 文件扫描）
 2. **Capture** → **exif**：提取 EXIF（统一走 `ExifProvider` 抽象：**exiftool 主后端**（`-stay_open` 长驻进程 + JSON，覆盖 JPEG/RAW 及厂商私有对焦点），**rawlib 回退后端**（RAW 专用，Fuji FocusPixel / Nikon AFInfo blob 本地解析）；kamadak-exif 已移除）；`CaptureMeta::enrich_with_exif` 回填摘要（类型 `ExifMetadata` 定义在 domain，提取机械在 engine）
 3. **Capture** → **ops**：删除（回收站/永久）/移动（跨设备 copy+delete 回退）/复制/批量重命名
 4. **SourceFile** → **thumbnail**：磁盘缓存 JPEG 字节（缓存键 = `DefaultHasher(path+size)` 的 `{:016x}.jpg`，目录 = 照片目录 `.pt/thumbs`，每文件夹独立）；RAW 完整解码（half_size 预览选项）母版按 `u32::MAX` 键存一份，网格缩略图/预览/全分辨率均从母版 DCT 派生（不落盘）；内嵌 JPEG 长边 ≥2048（RW2/DNG 大内嵌）时直接用作母版省解码；常规图优先 EXIF 内嵌缩略图
 5. **Capture** → **convert**：RAW 内嵌预览→JPEG、常规图缩放（Lanczos3）；`export_adjusted` 全尺寸烘焙（调整参数渲染）
-6. **Capture** → **recognize**：`photo-recognize` 管线（**org_det 通用检测**（YOLOE-26s-seg，开放词表 19 个生物粗词，见 `docs/adr/0010`）→ **BioCLIP 全物种零样本分类** Top-5 → 名录补充）→ `Recognition` 三态（Confirmed/NeedsReview/Unrecognized）→ `folder_db` upsert 到文件夹级 `.pt/data.db`。**多主体**：org_det 每张给多个框，管线每个主体各分类一次，主体列表存 `recognition.subjects` JSON 列，顶层字段恒 = 主主体（见 `docs/adr/0011`）。只有 BioCLIP 一个后端：
-   - `org_det.onnx`：花/虫/菌/鸟都能出框；多框选取 = 去背景（近满幅让位）+ 按置信度贪心 + IoU 去重 + 上限 8 主体；检测无框时**退回整图识别**
+6. **Capture** → **recognize**：`photo-recognize` 管线（**双模型融合检测**：`org_det.onnx` 通用生物检测 YOLOv8s-OIV7 601 类闭集 153 生物白名单 + `bird_det.onnx` 专职鸟/哺乳高召回 YOLO11s COCO，共享 640×640 等比 LetterBox 张量，见 `docs/adr/0010` → 按需 2×2/3×3 切片检测，含 0 框/纯背景/交叉验证清空自动切片救场、OpenImages `IsGroupOf` 群体框抑制与贴缝半框去重 → **BioCLIP 全物种零样本批量分类** Top-5 → 交叉验证 + 伴生植被清理 + 名录补充）→ `Recognition` 三态（Confirmed/NeedsReview/Unrecognized）→ `folder_db` upsert 到文件夹级 `.pt/data.db`。**多主体**：主体列表存 `recognition.subjects` JSON 列，顶层字段恒 = 主主体（见 `docs/adr/0011`）。只有 BioCLIP 一个分类后端：
+   - `org_det.onnx`（必需，YOLOv8s-OIV7 `[1,605,8400]`，向下兼容旧版 YOLOE `[1,N,38]`）+ `bird_det.onnx`（可选随包分发，缺失优雅降级）：等比 LetterBox 114 灰边输入；多框选取 = 剔除近满幅、包住主体的生境背景与包住 ≥2 独立个体的 `IsGroupOf` 群体框 + 未贴缝完整框优先去重 + 贴缝半框/严格包含去重；切片触发后上限放宽至 32；全部检测与切片救场仍无框时才**退回整图识别**
    - `bioclip2_model_int8.onnx` 图像塔 → 与 `data/taxon/` 的文本 embedding 做余弦检索 → **标签本身就是学名**，名录只补中文名与 `taxon_id`
    - 产出 `TaxonMatch`（taxon_id 可选 + 种属科三级中文名回落）；「分类 + 落到物种」收在 `Classifier` trait 里，管线不关心后端实现
-7. **import**：检测可移动设备（Windows GetDriveTypeW FFI；Linux 解析 /proc/mounts + /sys/class/block removable；其余平台退化手动选源）→ 递归扫描源（只 stat 取文件修改时间，不读 EXIF）→ 按文件日期建 YYYY-MM-DD 子目录 → 去重（同名同大小跳过）→ 委托 **ops** 移动/复制；`DriveInfo.path` 跨平台统一为根路径（Windows 盘符根 / Linux 挂载点）
-
 ### 模块依赖关系
 
 - `photo-ui` 依赖其余四者；`photo-engine` 依赖 `photo-domain`（单向 DAG，由 crate 边界强制）；`photo-recognize` 依赖 `photo-domain`；`photo-config` 独立；`domain` 是纯叶子
@@ -67,16 +65,17 @@ Photo Tool 是一个**照片管理与筛选（culling）**应用，用于浏览�
 
 |---|---|
 |`crates/photo-domain/src/domain.rs`|纯类型（Capture, ExifMetadata, XmpMetadata, 枚举），零外部 crate 依赖；`specta::Type` derive 经 feature 门控（`cfg_attr(feature = "specta", ...)`）|
-|`crates/photo-engine/src/`|文件机械：scanner, ops, exif, thumbnail, convert, folder_db, batch_ops, adjustments, phash（全部同步）|
+|`crates/photo-engine/src/`|文件机械：scanner, ops, exif, thumbnail, convert, folder_db, batch_ops, adjustments, phash, removable（全部同步）|
+|`crates/photo-engine/src/removable.rs`|可移动设备检测（Linux：`/proc/mounts` 找**最内层**覆盖挂载点 + `/sys/class/block/<dev>/removable` 或 sysfs 的 `usbN`；Windows：`GetDriveTypeW`；其他平台视为固定盘）。`drive_of_path` 是「要不要跳过 RAW」的唯一判据；`set_removable_override` 给无头冒烟/排查强制覆盖。刻意要求挂载点位于 `/run/media`、`/media`、`/mnt` 下——系统盘本身就是 SD 卡时 `/` 也可移动，不加闸门会把所有目录都判成卡上|
 |`crates/photo-engine/src/folder_db.rs`|文件夹级 SQLite（`.pt/data.db`）：exif_cache / xmp_meta / recognition / adjustments / keywords / **duplicates**（近重复结果，派生可重算）六表，rusqlite_migration 版本化|
 |`crates/photo-recognize/src/`|识别管线：lib.rs(Recognizer 门面+BioCLIP 装配), classifier(后端 trait + Classified), bioclip(BioCLIP 图像塔+余弦检索), detect(org_det 输出解码), catalog(名录查询+按学名查), pipeline|
-|`crates/photo-config/src/lib.rs`|配置读写（TOML + SQLite 持久化）；AppConfig 含 favorite_dirs/recent_directories/theme(默认 Light)/leftPanelWidth/rightPanelWidth/thumbnailSize/detectionSource/stackMode(默认 None 不堆叠)/exportPresets/exportDir(导出目标目录记忆) 等|
+|`crates/photo-config/src/lib.rs`|配置读写（TOML + SQLite 持久化）；AppConfig 含 favorite_dirs/recent_directories/theme(默认 Light)/leftPanelWidth(200–480, 默认 200)/rightPanelWidth(240–480, 默认 268)/thumbnailSize/detectionSource/stackMode(默认 None 不堆叠)/exportPresets/exportDir(导出目标目录记忆) 等|
 |`crates/photo-ui/src/app.rs`|GPUI 应用装配：窗口、键位表（47 个 `KeyBinding`）、action 分发、Dock 工作区创建|
-|`crates/photo-ui/src/views/dock_panels.rs`|gpui-kit Dock 工作区：左右停靠区 + 中央主视图；`DockPanel` 的 `panel_name`/`closable`/`zoomable`/`zoom_control` 语义在这里|
-|`crates/photo-ui/src/views/`|grid / preview / slideshow / stats / filmstrip / info_panel / left_panel / filter_bar / header / status_bar / scroll_area（带滚动条的滚动区）/ dialogs/|
-|`crates/photo-ui/src/state/`|`AppState`（单实体）/ `import.rs`（导入状态机）/ `engine_ops.rs`（调同步引擎的唯一桥）|
+|`crates/photo-ui/src/views/dock_panels.rs`|gpui-kit Dock 工作区：左右停靠区 + 中央主视图（右栏 4 Tab：信息/调整/校核/保存，默认激活「信息」，`active_right_panel` 联动复位校核焦点）；`DockPanel` 的 `panel_name`/`closable`/`zoomable`/`zoom_control` 语义在这里|
+|`crates/photo-ui/src/views/`|grid / preview / slideshow / stats / filmstrip / histogram / left_panel / source_bar / filter_bar / header / status_bar / scroll_area（带滚动条的滚动区）/ right_panel/（`components.rs` 共享 0.5px 原语与 `rp_shell`，以及 `info.rs` / `adjustments.rs` / `subject_review.rs` / `copy.rs` 四面板）/ dialogs/|
+|`crates/photo-ui/src/state/`|`AppState`（单实体）/ `engine_ops.rs`（调同步引擎的唯一桥）|
 |`crates/photo-ui/src/model/`|adjust / duplicates / ebird / export / filter / sort / stacks / burst / preview_math / best_frame（纯逻辑 + 内联单测）|
-|`crates/photo-ui/src/theme/`|Material You 动态取色：`material.rs`（HCT/CAM16）+ `scheme.rs`（seed → 亮/暗语义色）|
+|`crates/photo-ui/src/theme/`|Material You 动态取色：`material.rs`（HCT/CAM16）+ `scheme.rs`（seed → 亮/暗语义色）；另有**观片背景**（`theme::viewing_canvas_style` / `viewing_background_color`，默认跟随明暗主题 + 四档固定中性灰阶）与**熄灯模式**（`theme::lights_out` + `LIGHTS_OUT_OPACITY`）|
 |`docs/todo.md`|**待办总账**（P0–P3，每条带可核实证据与估工）+ 建议顺序与维护约定；与 `docs/open-questions.md`（需拍板项）配套|
 |`docs/exiftool-update.md`|ExifTool 本地运行时更新指引（EXIF 后端依赖，进 git）|
 |`local-lib/`|预编译 Linux `libraw.so`/`libraw_r.so` + `exiftool/`（ExifTool 跨平台运行时：`windows/` perl.exe+exiftool.pl、`linux/` 源码包、VERSION.txt；更新指引 `docs/exiftool-update.md`，均不纳入版本控制）|
@@ -92,7 +91,7 @@ Photo Tool 是一个**照片管理与筛选（culling）**应用，用于浏览�
 |运行核心测试|`cargo test -p photo-engine -p photo-recognize -p photo-domain -p photo-config`|
 |前端单测|`cargo test -p photo-ui`（`src/model/` 纯逻辑 + `theme/` 色彩用例）|
 |开发运行（GPUI 桌面窗口）|`cargo run -p photo-ui`|
-|无头冒烟|`XDG_CONFIG_HOME=/tmp/ptlease-config xvfb-run -a cargo run -p photo-ui --example lease_smoke`（另有 `preview_full_smoke`、`clipboard_smoke`、`adjust_smoke`、`grid_scroll_smoke`、`filter_bar_smoke`、`export_smoke`、`duplicates_smoke`、`batch_ops_smoke`、`context_menu_smoke`、`a11y_smoke`、`recognize_smoke`、`region_smoke`、`rescan_smoke`、`folder_picker_smoke`、`stats_smoke`、`master_bench`）|
+|无头冒烟|`XDG_CONFIG_HOME=/tmp/ptlease-config xvfb-run -a cargo run -p photo-ui --example lease_smoke`（另有 `preview_full_smoke`、`clipboard_smoke`、`adjust_smoke`、`grid_scroll_smoke`、`filter_bar_smoke`、`export_smoke`、`duplicates_smoke`、`batch_ops_smoke`、`context_menu_smoke`、`a11y_smoke`、`recognize_smoke`、`region_smoke`、`rescan_smoke`、`folder_picker_smoke`、`stats_smoke`、`filmstrip_virtual_smoke`、`culling_smoke`、`viewing_smoke`、`right_panel_smoke`、`master_bench`）|
 |EXIF 提取验证|`cargo run -p photo-engine --example focus_check -- <图片>`（打印 ExifMetadata + 对焦点；exiftool 不可用或残留进程时先 `taskkill //F //IM perl.exe`）|
 
 ---
@@ -130,6 +129,17 @@ Photo Tool 是一个**照片管理与筛选（culling）**应用，用于浏览�
 - 前端就是 Rust（GPUI），沿用同一套命名；没有 TS 层
 
 ### 已知陷阱
+
+- **gpui 的 `img` 会把框撑成原图比例，方形容器直接裁掉一部分**（2026-10-15 导入缩略图「宽扁/被裁」）：
+  `img()` 在 `request_layout` 里按图片内在比例设 `aspect_ratio`，于是给定额宽度后**高度会被
+  按比例顶出去**——横图撑宽（373×280 的框变成 498×373）、竖图撑高（373×373 的框变成 373×497），
+  外层 `overflow_hidden` 再把它裁掉一部分（`size_full()` / `.size()` / `.max_h()` / 绝对定位都拦不住，
+  实测四种写法都是 497）。**正解是自己算「按比例适配」的框**：生成缩略图时顺手读一下 JPEG 头的
+  像素尺寸（`image::ImageReader::with_guessed_format().into_dimensions()`，不解码像素），渲染时
+  `fit_thumbnail(edge, size)` 算出 `w/h`（两边都比 `edge` 小或等于，且至少一边相等），
+  再用 `.w(px(fit_w)).h(px(fit_h))` 给死——框比例与原图一致就不会被 taffy 改写，剩下的留白由
+  容器的 `items_center/justify_center` 居中。回归网：`import_smoke` 断言 2/3/5 列下每个
+  「图片层 ≤ 预览区且至少一边填满」，并把素材改成横图/竖图/宽幅三种比例加满画幅黄框，便于像素目检。
 
 - **Linux「复制图片」别再用 arboard 的 `set_image`**（2026-09-25）：它的公开 API 只有 `set_image`
   （RGBA → **同步 PNG 编码**）、`set_file_list`、文本 / HTML，没有「按任意 MIME 塞原始字节」的入口；
@@ -170,6 +180,14 @@ Photo Tool 是一个**照片管理与筛选（culling）**应用，用于浏览�
   存下它的 `bounds`（`(x, y, w, h)`，窗口坐标），按 `(鼠标窗口坐标 - bounds.origin) / bounds.size`
   归一化——布局怎么嵌套/滚动/平移都不用管。**别用**「视口原点 + 图片偏移」两层相减去凑：能凑对，
   但多一个会写错的假设（第一版就这么修的）。相对量（拖拽平移的 dx/dy）不受影响，只有绝对定位需要换算。
+- **GPUI 的点击在 bubble 阶段逐层向上派发，子元素挡不住父行**（2026-09-25）：hit-test 只决定
+  **从哪个元素开始**派发，不决定到哪为止——一个带 `on_click` 的 `div` 里再套一个带 `on_click` 的
+  `div`，**两个都会收到点击**（gpui-pre 的 `dispatch_mouse_event` 在 bubble 阶段对 listener `rev()`
+  遍历，直到 `cx.propagate_event` 变 false）。所以「行尾按钮做成子元素就不会触发整行」是**错的**
+  （用户报「最近打开点击删除直接切换到这个目录了」：点 × 把父行「打开这个目录」也跑了）。
+  子元素的 handler 里必须 **`cx.stop_propagation()`**（gpui-component 的 `Button` 内部自己会调，
+  手写 `div` 不会）。回归网：`folder_picker_smoke` 用**真实鼠标事件**（`TestWindowExt::click`，
+  move + down/up + bubble，与手点同一条路径）点星标 / ×，断言只做那件事、不切目录不起扫描。
 - **examples/tests 会带上 dev-dependencies 的特性，于是 gpui 的 leak-detection 是开的**（2026-09-24）：
   `crates/photo-ui/Cargo.toml` 的 `[dev-dependencies]` 为了读 a11y 语义给 `gpui-kit` 开了 `test-support`，
   而它会把 gpui 的 `leak-detection` 一并打开。于是**冒烟必须在断言完成后 `std::process::exit(0)`**：
@@ -183,36 +201,36 @@ Photo Tool 是一个**照片管理与筛选（culling）**应用，用于浏览�
 
 ## 测试与 QA
 
-- Rust：`#[test]` 分布在 5 个 crate 的源文件内联 `#[cfg(test)] mod tests`（domain 39 / config 23 / engine 211 / recognize 35 / photo-ui 120），另有 1 个 `#[ignore]` 真机冒烟
+- Rust：`#[test]` 分布在 5 个 crate 的源文件内联 `#[cfg(test)] mod tests`（domain 39 / config 22 / engine 191 / recognize 35 / photo-ui 134），另有 1 个 `#[ignore]` 真机冒烟
 - 发布包校验（跨平台，不需要 Windows）：`pwsh scripts/package.ps1 -VerifyOnly`——只做「必需资产 + `data/taxon/VERSION` 字段」校验并打印将要打进去的清单，不构建/不拷贝/不打包。Linux 上没装 pwsh 时可下便携版（GitHub 直连不通就用镜像，如 `https://ghfast.top/https://github.com/PowerShell/PowerShell/releases/download/v7.6.6/powershell-7.6.6-linux-x64.tar.gz`，解压即用）
 - 真机识别冒烟：`cargo test -p photo-recognize -- --ignored`（需 worktree/发布根有 `models/` 与 `data/bird_catalog.db`）；单文件手动识别工具：`cargo run -p photo-recognize --example recognize_file -- <图片路径> [models_dir] [catalog_db]`
-- 无头冒烟：`lease_smoke` 16 项 / `preview_full_smoke` 5 项 / `clipboard_smoke`（派发 CopyImage 动作 → 小 PNG 走原字节路径 → arboard 读回 64×48；大 JPEG 断言 `TARGETS` 含 `image/jpeg` + `text/uri-list`、**`image/jpeg` 与源文件逐字节相同**、uri-list 正确；再强制回退 PNG 路径断言 arboard 读回 3000×2000；**两条路径期间 UI 最大停顿 < 400ms**（「复制图片卡死」的回归网））/ `adjust_smoke` 16 项（自建 1200×800 JPEG：预览装载参数 / 三条滑杆实体 / 面板可渲染 / 滑杆 Change 事件量化 0.37→0.35 / +1 EV 后预览更亮 149.0→202.9 / 350ms 去抖落库 / 原文件字节不变 / 重置回原图并复位）/ `grid_scroll_smoke` 4 项（自建 48 张 JPEG：网格滚动句柄拿到真实视口 / 内容高于视口 / 写句柄偏移跨帧保留；另支持 `PHOTO_SMOKE_HOLD_MS` 保持窗口供 Xvfb 外部截图目检、`PHOTO_SMOKE_HIDE_PANELS=1` 收起左右侧栏、`PHOTO_SMOKE_COLS=N` 指定列数、`PHOTO_SMOKE_WINDOW=WxH` 指定窗口尺寸、`PHOTO_SMOKE_HOLD_STILL=1` 保持画面静止（注入鼠标做交互验证时要逐像素对比，默认会轻推偏移让滚动条 thumb 停在可见态），并打印 `[diag] 窗口宽/列数/实测容器/列表视口宽`）/ `filter_bar_smoke` **17 项**（筛选栏四个下拉；不需素材：排序/列数两个下拉的创建与选中一致 / emit `SelectEvent::Confirm` 走真实订阅改状态 / 列数写回配置 / 设置页改列数后下拉同步；**镜头 / 物种多选（#13.3）**：注入 3 张 items 后**渲染期自动同步候选**（defer_in）/ 单值 Change 生效 2/3 张 / 与物种取交集 1/3 / 多值 = 命中任一即保留（2 值 → 3 张）/ 清空归位 / 计入 `has_active_filters`）/ `export_smoke` 27 项（**不需模型**：顶栏 / Ctrl+E 的 action 真的打开弹窗 / 输入框文本→草稿 / 已选口径只导出 1 张 vs 取消选择导出筛选结果全部 5 张 / `{seq}` 补零渲染 / 同 stem 不同扩展自动 `_1` 去重 / 长边 600 真的生效 / 质量 95 体积大于 85 / 原文件字节不变 / 目标目录写回配置 / 目标目录不可创建时给真实错误 / **eBird CSV（#9）**：造识别记录 → 门控放行 → 落盘 + BOM 表头 + 物种聚合行；配置目录由冒烟自己钉 `PHOTO_CONFIG_DIR` 隔离）/ `recognize_smoke` 6 项（需 models/：扫描素材 / 识别途中能观察到中间进度 / 跑完 done==total 且每张有状态 / 取消 5s 内生效 / **识别地区装配后启用**）/ `region_smoke` **19 项**（需 models/：扫描素材 / 框选模式开关 / **识别器懒装配与常驻**（冷装配→热复用两段计时）/ 首次框选建结论 / 二次框选**追加**为主体 / `folder_db` 持久化同步 / 全局索引落行 / 批量识别复用同一实例 / **回归**：旧 Unrecognized 记录框选后内存摘要显示物种 + 落库顶层同步为 subjects[0] + 存量坏数据（顶层 NULL + subjects 有结论）重扫后仍显示 + 清临时行）/ `folder_picker_smoke` **12 项**（**不需模型、不弹真框**：PATH 前置假的 kdialog/zenity —— KDE 优先 kdialog / kdialog 失败回退 zenity / 取消返回 None 不报错 / **端到端：派发 OpenDirectory 后真的扫描了假选择器返回的目录**（「打开目录失效」的回归网）/ 写进运行时最近列表 / 同步进 AppConfig / **重读配置文件仍在**（「最近打开 / 上次目录」落盘的回归网）/ 星标加入收藏 / 再点取消收藏 / × 移除最近（运行时 + 配置 + 磁盘）/ 移除最近不影响收藏）/ `rescan_smoke` **15 项**（重扫与视图扫描模式：默认单层 / 「仅添加并浏览」式**递归视图被记录**（配置仍是单层）/ F5 保持视图模式 / **删除后重扫仍保持递归**——用户报「多选删除完成后所有图片都不显示了」，bug 重现时列表是 `[]` / 删除后的重扫不把模式降级 / Ctrl+Z 后仍递归 / 按新值重扫回单层 / 失踪文件剔除 + 预览槽位清理 / **打开顶层无照片的目录自动包含子目录**——用户报「点击最近打开后是空的」，红跑是 `[]`，且 F5 之后不再变空）/ `stats_smoke` **17 项**（**不需模型**：扫描+缩略图管线 / 全局索引写行 / 选中物种取记录 / 缩略图按各自目录解析 / 统计视图渲染 / 点击跳转选中 / **滚动条（#4/#3）**：物种榜 max_offset > 0 / 照片网格 1531 / 偏移跨帧保留 / 胶片条横向 862 / **切图后胶片条定位**（选最后一张 → 偏移 -862，当前项进可视区；没换图时不再变动）/ 导入弹窗视口 549（2026-09-25 来源条合并成一行后）/ 清临时行）/ `duplicates_smoke` **25 项**（**不需模型**、自建位模式素材：入口开窗 / 作用域 8 张 / 2 组各 2 张 / 无关照片不误报 / keeper = 路径首张 / 落库阈值 + keeper + 时间 / 标 Rejected 不动文件且同步 xmp / 重开弹窗读回落库结果 / 同 stem 多格式被排除 / **空文件健壮性**（0 字节文件进扫描结果但不卡管线、收尾汇总一次、检测仍能收尾）/ 渲染多帧不 panic；支持 `PHOTO_SMOKE_HOLD_MS` 保持窗口截图目检）/ `batch_ops_smoke` **25 项**（**不需模型**、自建 4 张 JPEG：无筛选时批量操作默认锁住 / 「显式确认」解锁 / 筛选一变自动收回 / Delete 键只弹确认不动文件 / 确认后进回收站且记撤销日志 / **Ctrl+Z 真从回收站恢复** / 批量移动落地 4 个文件并撤销回原位 / 批量复制落地 4 个副本并撤销删副本 / 批量重命名生效并撤销改回 / 空模板被拒有提示 / 确认框与重命名弹窗渲染多帧不 panic；支持 `PHOTO_SMOKE_HOLD_MS`）/ `context_menu_smoke` **31 项**（**不需模型**、自建 3 张 JPEG：右键打开菜单 / 10 项 / 目标正确 / **10 项超过 240px 最大高真的产生滚动范围**（max_offset 50px）/ 上下移动跳过置灰项且到边界不环绕 / 预览态首项置灰 / Esc 关闭 / Pick 写进摘要 / 切预览 / 移至回收站只弹确认框且文件未动 / 目标失效诚实报错不误伤别的照片 / 渲染多帧不 panic / **批量选中 3 张后右键（2026-09-25 回归）**：菜单作用域 = 3、文案说「识别选中的 3 张」「标识为 Pick（3 张）」、Pick 写进整批 3 张、多选不被塌成单选、回收站确认框口径 = 3 张、确认后 3 张一起进回收站、Ctrl+Z 一起恢复）/ `a11y_smoke` **21 项**（**不需模型**、自建 3 张 JPEG：网格容器 role=Grid + 名称报「N 张 / M 列 / 已选 K 张」/ 行 role=Row / 格子 role=GridCell + 名称随状态（选中·N 星·Pick）实时更新 + selected 迁移 / 胶片条 role=List + 项 role=ListItem / 右键菜单 role=Menu + 项 role=MenuItem + 置灰项名称带「（不可用）」+ 键盘高亮项报 selected）/ `master_bench` 计时；17 个 GPUI 冒烟都先调 `app::prepare_headless_smoke()` 把后端钉在 Xvfb 的 X11 上（否则 Wayland 会话下窗口落到真实桌面、渲染帧不可控），`xvfb-run` 下无需真实显示器（见开发命令）
+- 无头冒烟：`lease_smoke` 9 项 / `preview_full_smoke` 5 项 / `clipboard_smoke`（派发 CopyImage 动作 → 小 PNG 走原字节路径 → arboard 读回 64×48；大 JPEG 断言 `TARGETS` 含 `image/jpeg` + `text/uri-list`、**`image/jpeg` 与源文件逐字节相同**、uri-list 正确；再强制回退 PNG 路径断言 arboard 读回 3000×2000；**两条路径期间 UI 最大停顿 < 400ms**（「复制图片卡死」的回归网））/ `adjust_smoke` 16 项（自建 1200×800 JPEG：预览装载参数 / 三条滑杆实体 / 面板可渲染 / 滑杆 Change 事件量化 0.37→0.35 / +1 EV 后预览更亮 149.0→202.9 / 350ms 去抖落库 / 原文件字节不变 / 重置回原图并复位）/ `grid_scroll_smoke` 4 项（自建 48 张 JPEG：网格滚动句柄拿到真实视口 / 内容高于视口 / 写句柄偏移跨帧保留；另支持 `PHOTO_SMOKE_HOLD_MS` 保持窗口供 Xvfb 外部截图目检、`PHOTO_SMOKE_HIDE_PANELS=1` 收起左右侧栏、`PHOTO_SMOKE_COLS=N` 指定列数、`PHOTO_SMOKE_WINDOW=WxH` 指定窗口尺寸、`PHOTO_SMOKE_HOLD_STILL=1` 保持画面静止（注入鼠标做交互验证时要逐像素对比，默认会轻推偏移让滚动条 thumb 停在可见态），并打印 `[diag] 窗口宽/列数/实测容器/列表视口宽`）/ `filter_bar_smoke` **17 项**（筛选栏四个下拉；不需素材：排序/列数两个下拉的创建与选中一致 / emit `SelectEvent::Confirm` 走真实订阅改状态 / 列数写回配置 / 设置页改列数后下拉同步；**镜头 / 物种多选（#13.3）**：注入 3 张 items 后**渲染期自动同步候选**（defer_in）/ 单值 Change 生效 2/3 张 / 与物种取交集 1/3 / 多值 = 命中任一即保留（2 值 → 3 张）/ 清空归位 / 计入 `has_active_filters`）/ `export_smoke` 27 项（**不需模型**：顶栏 / Ctrl+E 的 action 真的打开弹窗 / 输入框文本→草稿 / 已选口径只导出 1 张 vs 取消选择导出筛选结果全部 5 张 / `{seq}` 补零渲染 / 同 stem 不同扩展自动 `_1` 去重 / 长边 600 真的生效 / 质量 95 体积大于 85 / 原文件字节不变 / 目标目录写回配置 / 目标目录不可创建时给真实错误 / **eBird CSV（#9）**：造识别记录 → 门控放行 → 落盘 + BOM 表头 + 物种聚合行；配置目录由冒烟自己钉 `PHOTO_CONFIG_DIR` 隔离）/ `recognize_smoke` 6 项（需 models/：扫描素材 / 识别途中能观察到中间进度 / 跑完 done==total 且每张有状态 / 取消 5s 内生效 / **识别地区装配后启用**）/ `region_smoke` **19 项**（需 models/：扫描素材 / 框选模式开关 / **识别器懒装配与常驻**（冷装配→热复用两段计时）/ 首次框选建结论 / 二次框选**追加**为主体 / `folder_db` 持久化同步 / 全局索引落行 / 批量识别复用同一实例 / **回归**：旧 Unrecognized 记录框选后内存摘要显示物种 + 落库顶层同步为 subjects[0] + 存量坏数据（顶层 NULL + subjects 有结论）重扫后仍显示 + 清临时行）/ `folder_picker_smoke` **16 项**（**不需模型、不弹真框**：PATH 前置假的 kdialog/zenity —— KDE 优先 kdialog / kdialog 失败回退 zenity / 取消返回 None 不报错 / **端到端：派发 OpenDirectory 后真的扫描了假选择器返回的目录**（「打开目录失效」的回归网）/ 写进运行时最近列表 / 同步进 AppConfig / **重读配置文件仍在**（「最近打开 / 上次目录」落盘的回归网）/ 星标加入收藏 / 再点取消收藏 / × 移除最近（运行时 + 配置 + 磁盘）/ 移除最近不影响收藏 / **真实鼠标点星标 / × 只做那一件事、不切目录不起扫描**（2026-09-25 用户报「最近打开点击删除直接切换到这个目录了」的回归网：`TestWindowExt::click` 走 hit-test + down/up + bubble，与手点同一条路径））/ `rescan_smoke` **22 项**（重扫与视图扫描模式：默认单层 / **递归视图被记录**（配置仍是单层）/ F5 保持视图模式 / **删除后重扫仍保持递归**——用户报「多选删除完成后所有图片都不显示了」，bug 重现时列表是 `[]` / 删除后的重扫不把模式降级 / Ctrl+Z 后仍递归 / 按新值重扫回单层 / 失踪文件剔除 + 预览槽位清理 / **打开顶层无照片的目录自动包含子目录**——用户报「点击最近打开后是空的」，红跑是 `[]`，且 F5 之后不再变空 / **可移动设备（SD / CFexpress）上默认跳过 RAW**（2026-10-10）——卡上只留 JPG、状态栏说明原因、F5 仍跳过，撤销设备判据后 RAW 立刻回来且标记复位；红跑把 `skip_raw` 强制 false → **4 项精确失败**）/ `stats_smoke` **16 项**（**不需模型**：扫描+缩略图管线 / 全局索引写行 / 选中物种取记录 / 缩略图按各自目录解析 / 统计视图渲染 / 点击跳转选中 / **滚动条（#4/#3）**：物种榜 max_offset > 0 / 照片网格 1531 / 偏移跨帧保留 / 胶片条横向 862 / **切图后胶片条定位**（选最后一张 → 偏移 -862，当前项进可视区；没换图时不再变动）/ 清临时行）/ `duplicates_smoke` **25 项**（**不需模型**、自建位模式素材：入口开窗 / 作用域 8 张 / 2 组各 2 张 / 无关照片不误报 / keeper = 路径首张 / 落库阈值 + keeper + 时间 / 标 Rejected 不动文件且同步 xmp / 重开弹窗读回落库结果 / 同 stem 多格式被排除 / **空文件健壮性**（0 字节文件进扫描结果但不卡管线、收尾汇总一次、检测仍能收尾）/ 渲染多帧不 panic；支持 `PHOTO_SMOKE_HOLD_MS` 保持窗口截图目检）/ `batch_ops_smoke` **25 项**（**不需模型**、自建 4 张 JPEG：无筛选时批量操作默认锁住 / 「显式确认」解锁 / 筛选一变自动收回 / Delete 键只弹确认不动文件 / 确认后进回收站且记撤销日志 / **Ctrl+Z 真从回收站恢复** / 批量移动落地 4 个文件并撤销回原位 / 批量复制落地 4 个副本并撤销删副本 / 批量重命名生效并撤销改回 / 空模板被拒有提示 / 确认框与重命名弹窗渲染多帧不 panic；支持 `PHOTO_SMOKE_HOLD_MS`）/ `context_menu_smoke` **31 项**（**不需模型**、自建 3 张 JPEG：右键打开菜单 / 10 项 / 目标正确 / **10 项超过 240px 最大高真的产生滚动范围**（max_offset 50px）/ 上下移动跳过置灰项且到边界不环绕 / 预览态首项置灰 / Esc 关闭 / Pick 写进摘要 / 切预览 / 移至回收站只弹确认框且文件未动 / 目标失效诚实报错不误伤别的照片 / 渲染多帧不 panic / **批量选中 3 张后右键（2026-09-25 回归）**：菜单作用域 = 3、文案说「识别选中的 3 张」「标识为 Pick（3 张）」、Pick 写进整批 3 张、多选不被塌成单选、回收站确认框口径 = 3 张、确认后 3 张一起进回收站、Ctrl+Z 一起恢复）/ `a11y_smoke` **21 项**（**不需模型**、自建 3 张 JPEG：网格容器 role=Grid + 名称报「N 张 / M 列 / 已选 K 张」/ 行 role=Row / 格子 role=GridCell + 名称随状态（选中·N 星·Pick）实时更新 + selected 迁移 / 胶片条 role=List + 项 role=ListItem / 右键菜单 role=Menu + 项 role=MenuItem + 置灰项名称带「（不可用）」+ 键盘高亮项报 selected）/ `master_bench` 计时；17 个 GPUI 冒烟都先调 `app::prepare_headless_smoke()` 把后端钉在 Xvfb 的 X11 上（否则 Wayland 会话下窗口落到真实桌面、渲染帧不可控），`xvfb-run` 下无需真实显示器（见开发命令）
 
 ### 测试分布
 
 |模块|测试数|覆盖内容|
 |---|---|---|
 |`photo-domain::domain.rs`|38|扩展名解析、RAW 白名单、enrich_with_xmp/recognition、ExifMetadata 摘要、XmpMetadata 枚举转换、BBox/RecognitionStatus/RecognitionFilter 序列化与状态映射、SortBy 序列化、GPS DMS 转换|
-|`photo-config::lib.rs`|23|默认值、TOML 保存/加载往返、配置路径、AppConfig 字段钳制（含 include_subdirectories、export_presets、import_dir/export_dir 记忆、recognition_region）|
-|`photo-engine`|199 + 1 ignore|scanner 单层/递归、ops 移动/复制/重命名/删除（含 sidecar）、识别行同步、thumbnail 缓存键 + **空文件早判**、exif 摘要、convert、folder_db 建表/迁移/upsert/rename 同步/多表清理、adjustments、global_db 索引、histogram 直方图/剪切、**phash dHash/汉明距离/聚类/取消语义与 duplicates 表读写**、import 分组/去重/复制移动、template 占位符渲染、undo 三类逆操作、keywords 表|
+|`photo-config::lib.rs`|22|默认值、TOML 保存/加载往返、配置路径、AppConfig 字段钳制（含 include_subdirectories、export_presets、export_dir 记忆、recognition_region）|
+|`photo-engine`|190 + 1 ignore|scanner 单层/递归、ops 移动/复制/重命名/删除（含 sidecar）、识别行同步、thumbnail 缓存键 + **空文件早判**、exif 摘要、convert、folder_db 建表/迁移/upsert/rename 同步/多表清理、adjustments、global_db 索引、histogram 直方图/剪切、**phash dHash/汉明距离/聚类/取消语义与 duplicates 表读写**、template 占位符渲染、undo 三类逆操作、keywords 表|
 |`photo-recognize`|35 + 1 ignore|阶段→状态映射、输入源解析（JPEG/RAW）、org_det 输出解码（布局/近满幅让位/越界夹紧）、BioCLIP 后端（npy 解析/species_of/中文名三级回落/top-k 检索/**地区过滤子矩阵裁剪**）、按学名查名录、进度回调|
-|`photo-ui`|96|筛选/排序/堆叠/连拍/预览数学/调整参数（量化、chip 文案、相对路径、字段操作）/导出草稿（钳制、预设套用、**预设新建/删除**、目标集口径、输出名去重）/eBird 门控纯逻辑/**近重复检测纯逻辑**（作用域剔除同 stem 多格式、keeper 分组、相对/完整路径互转，`src/model/`）、Material You 色彩（`theme/`）、剪贴板解码、全局索引日期回写（`rewrite_folder_index_dates`）|
+|`photo-ui`|134|筛选/排序/堆叠/连拍/预览数学/调整参数（量化、chip 文案、相对路径、字段操作）/导出草稿（钳制、预设套用、**预设新建/删除**、目标集口径、输出名去重）/eBird 门控纯逻辑/**近重复检测纯逻辑**（作用域剔除同 stem 多格式、keeper 分组、相对/完整路径互转，`src/model/`）、Material You 色彩（`theme/`）、剪贴板解码、全局索引日期回写（`rewrite_folder_index_dates`）、胶片条几何与滚轮映射（`model/filmstrip.rs`）、预览缩放（1:1 哨兵换算 / 滚轮指数折算 / 光标锚点，`model/preview_math.rs`）|
 
 ---
 
 ## GPUI 前端参考
 
-> 技术栈：Rust + GPUI（经 gpui-kit 0.6.1：Dock / 组件库 / Material You 主题）。**单进程、无 WebView、无 IPC、无 TS 绑定**。
+> 技术栈：Rust + GPUI（经 gpui-kit 0.12.0：Dock / 组件库 / Material You 主题）。**单进程、无 WebView、无 IPC、无 TS 绑定**。
 > 逐节设计规范见 `docs/gui-design-manual.md`（GPUI 版手册）。
 
 ### 架构概述
 
 - **状态中心**：`AppState` 是唯一的 GPUI 实体，各视图 `cx.observe(&app)` 后重绘；`state/engine_ops.rs` 是调同步引擎的唯一桥，没有 command/事件/IPC 那一层
 - **工作区**：`views/dock_panels.rs` 用 gpui-kit Dock 组装左右停靠区与中央主视图；面板靠 `panel_name` 持久化，`set_locked(true)` 锁重排不锁拖宽；边缘宽度写回 `AppConfig.leftPanelWidth/rightPanelWidth`
-- **主视图**：`ViewMode` 驱动 grid / preview / slideshow / stats；`views/` 下另有 filmstrip、filter_bar、info_panel、left_panel、header、status_bar、dialogs/
+- **主视图**：`ViewMode` 驱动 grid / preview / slideshow / stats；`views/` 下另有 filmstrip、filter_bar、source_bar、histogram、left_panel、right_panel/（components / info / adjustments / subject_review / copy）、header、status_bar、dialogs/
 - **纯逻辑**：`model/`（adjust / duplicates / filter / sort / stacks / burst / preview_math / best_frame）不依赖 GPUI，内联单测——筛选/排序/堆叠/连拍/预览数学/调整换算都在这里
 - **图片**：`image/`（`ImageManager` 进程内解码 + 缓存：缩略图 → 2560 显示母版 → 1:1 全分辨率）；**复制到剪贴板**（Ctrl+C / 预览工具条「复制」）在 `state/engine_ops.rs`：常规格式走 `state/clipboard_file.rs` 把**源文件原字节**按它自己的 MIME + `text/uri-list`（文件路径）挂上剪贴板（不解码、不重编码；Wayland = `wl-clipboard-rs` 多 MIME，X11 = 自写 selection 服务器），RAW / 平台不支持时回退「解码全尺寸 RGBA → arboard PNG」——**两条路径都在后台线程**（GPUI 自带的剪贴板在 Linux 只写文本，图片项会被静默丢弃）
-- **交互**：`actions.rs` 定义 action，`app.rs` 注册 47 条 `KeyBinding` 并分发（评分/旗标/色标/识别/视图切换/幻灯片/缩放/剪贴板复制等）
+- **交互**：`actions.rs` 定义 action，`app.rs` 注册 56 条 `KeyBinding`（54 条 `PhotoBrowser` 范围） 并分发（评分/旗标/色标/识别/视图切换/幻灯片/缩放/剪贴板复制/主体框居中/熄灯模式等）
 - **主题**：`theme/`（Material You HCT 动态取色，seed 来自配置；`theme_config` → GPUI `ThemeConfig`）
 
 ### 日志（tracing 统一管道）
@@ -224,6 +242,194 @@ Photo Tool 是一个**照片管理与筛选（culling）**应用，用于浏览�
 ---
 
 ## 近期修复记录
+
+- **2026-10-14 feat(photo-config/photo-ui)：观片人机工程三件套 —— 熄灯模式(L) / 观片背景四档 / 主体框居中(Z)**：
+  起因是把 HTML 原型（`prototype/index.html`）的设计落到产品。先做了一轮比对，结论是
+  **原型里大半“新功能”产品早就有**（自动前进 `auto_advance_after_mark`、真实直方图+剪切、
+  色标 6–9、物种/镜头筛选、列数下拉、多选、主体框+Shift 框选、批量撤销、连拍选优徽标、
+  网格色标条），真正的增量只有三块，按用户拍板**只做这三块**（导入与对比视图是产品 2026-09-25 /
+  2026-09-19 刚删掉的，不加回；主题保持 Material You 浅/深不动）。
+  **① 观片背景**：`AppConfig.viewing_background: ViewingBackground`（Black / Charcoal 默认 /
+  MidGray / Gray18，`rgb()` 给出底色），设置页「照片网格与堆叠」加四档分段按钮；
+  作用点是**画布**：`#photo-grid-viewport`、`#photo-preview-viewport`、幻灯片（原来两处硬编码
+  `rgb(0x0a0a0a)`）。**刻意不随明暗反转**——观片底色的意义是“已知亮度的参照”，跟着主题变会让
+  同一张照片观感莫名变化。
+  **② 熄灯模式（L）**：`AppState.lights_out` + `theme::lights_out(el, on)` 助手（关时原样返回、
+  **不包额外容器**，正常路径布局与从前逐字节一致）：顶栏/自绘标题栏/左右活动栏/状态栏 + 
+  **非中央**的停靠面板淡到 `LIGHTS_OUT_OPACITY = 0.12`；顶栏加一个月亮/太阳图标按钮（`selected` 态）。
+  与「隐藏面板」(Ctrl+[ / Ctrl+]) 是两件事：淡出**不重排布局**，照片显示尺寸不变、按下不跳。
+  `DockPanel` 按 `kind != Center` 判断（淡的是侧栏，不是整块 DockArea——后者会把照片一起淡掉）。
+  **③ 主体框居中（Z）**：`preview_math::subject_center_transform(bbox, natural, container, fit)`，
+  纯函数：把归一化检测框放大到视口 `SUBJECT_FILL = 0.7` 并居中，倍率按 `zoom_bounds` 夹紧、
+  pan 按 `clamp_pan_axis` 收边，口径与其余预览函数一致（`encode_zoom` 吸附哨兵值）；
+  `AppState::center_on_subject` 网格态先切单图，三条守卫（未选中 / 无检测框 / 视口未就绪）只给
+  状态栏提示、不动当前缩放；预览工具条加「主体」按钮。
+  **验证（先红后绿 + 像素核对）**：`cargo test` 全绿（photo-config 29→**30**：四档往返+缺键回退+底色互异；
+  photo-ui 148→**149**：主体框居中四条——居中/占位、角落收边、退化输入 None、倍率上限）；
+  新增无头冒烟 **`viewing_smoke` 18 项 ALL PASS**（四档背景写配置+幂等、熄灯翻转+**布局不变**（停靠区
+  宽度与显隐快照对比）、网格态按 Z 先切单图、视口回填 `Some((600.0, 572.0))`、无检测框守卫、
+  **实测检测框中心落在视口中心 300.0,286.0 vs 300.0,286.0**、占位水平 0.700、角落不留白）；
+  回归：`lease_smoke` / `a11y_smoke` / `filter_bar_smoke` / `culling_smoke` 全过，
+  `cargo check --workspace --all-targets` 0 warning。
+  **像素级核对（Xvfb + import + 与渲染无关的强制初始态）**：把 `lights_out` 临时置 true 跑真实二进制
+  （`env -u WAYLAND_DISPLAY xvfb-run -a ./target/debug/ftpt`），与正常态逐像素对比：
+  标题栏 99.4% 像素变化、左右活动栏 ~100%、状态栏 100%、顶栏 28%、**左右停靠区只有 19.2%/17.4%**、
+  中央画面 0.5%（照片与胶片条不动）。停靠区比例低是**预期**：面板表面色与窗口背景色同为
+  `#121416`，淡到 12% 前后同色（变的是面板里的文字/卡片）——在深色主题下“淡出”的可感程度本来就弱于浅色主题，
+  这一条如实记下。观片背景则在画布处直接取到 `#2a2c33`（MidGray）✓。
+  **未验证**：L / Z 的真机键盘手感（Xvfb 无 WM、窗口拿不到输入焦点，合成键鼠事件投递不到应用——
+  这两条键位目前只由 `viewing_smoke` 的 `dispatch_action` 通路覆盖，与真实按键是同一分发入口但
+  少了平台层）；观片背景在浅色主题下的观感同样没目检过。
+- **2026-10-10 feat(photo-engine/photo-config/photo-ui)：可移动设备（SD / CF / CFexpress）上默认跳过 RAW + JPG 放大超过母版即切全分辨率原图**：
+  两件事，用户口径：①「如果打开的文件夹在 SD 卡或者 CFexpress 这种设备的时候，默认跳过 raw，
+  不显示 raw，只预览 jpg」；②「我看你的 jpg 的解码不是全分辨率解码」。
+  **① 设备判据**：把导入功能里那套可移动盘检测（随 import 一起删掉的 `detect_removable_drives`）
+  抽成独立模块 `crates/photo-engine/src/removable.rs`：Linux 解析 `/proc/mounts` 找**最内层**
+  覆盖该路径的挂载点（整段前缀匹配，`/mnt/sdcard2` 不会被 `/mnt/sdcard` 吃掉）+
+  `/sys/class/block/<dev>/removable` 或 sysfs 上的 `usbN`；Windows `GetDriveTypeW`。
+  **刻意保留**「挂载点必须在 `/run/media`、`/media`、`/mnt` 之下」这道闸门：系统盘本身就是
+  SD 卡（树莓派 / Live USB）时 `/` 也是可移动设备，不加闸门会把所有目录都判成卡上。
+  `scanner` 新增 `ScanOptions { skip_raw }`（`scan_directory_with` /
+  `scan_directory_recursive_with`，旧入口保持默认行为），在**收集阶段**就剔除 RAW——后面的
+  EXIF / 缩略图 / folder_db / 识别全都不碰它们。`AppConfig` 加 `skip_raw_on_removable`
+  （默认 true，缺键回退默认；关掉则一律扫 RAW），判定在 `engine_ops::start_scan`：可移动设备 +
+  开关开启 → `state.scan_skip_raw / scan_removable_device`，状态栏说清原因（「<卷标> 上已默认跳过
+  RAW（设置 → 文件扫描 可关闭）」）——不说这句用户会以为卡里的 RAW 丢了。F5 / 删除 / 撤销 /
+  批量操作这些重扫复用同一条判据（批量操作的重扫也带同口径，否则会出现「选中的文件在重扫里找不到」）。
+  设置页加开关，切换即按新值重扫当前视图。冒烟钩子 `removable::set_removable_override(prefix, label)`
+  （无头环境没有真读卡器，覆盖与真机走同一条判据代码路径）。
+  **② JPG 全分辨率**：旧实现只有**正好**落在 1:1 哨兵（`preview_zoom == 0.0`）才把显示源换成原文件；
+  而滚轮是 1.2× 一格的连续缩放，落进哨兵那点容差几乎不可能——于是 2560 母版之上到 100% 之间的每一档
+  看到的都是「放大的母版」（用户报的糊）。判据抽成纯函数
+  `model::preview_math::{wants_original, wants_raw_full}`：**1:1 哨兵 或 显示像素超过母版**就切
+  全分辨率源（常规图 = 原文件，由 gpui 自己解；RAW = 后台全尺寸 AHD 母版）；有调整仍不切（原文件没有
+  烘焙参数，走 `want_full_adjusted` 那条链路）。保留哨兵是因为母版是**重新编码**件：像 1600×1200
+  这种小图母版本来够清晰，但 1:1 仍应给真原文件（`culling_smoke` 原有的「1:1 必须有底座」就是这条）。
+  切换原图时的秒级等待由已有的母版底座 + 「正在载入原图」兜住（2026-10-01 那两条）。
+  **验证（先红后绿）**：新增单测 engine +7（挂载点解析 / 整段前缀 / 最内层挂载点 / 覆盖钩子 / scanner
+  两个入口跳过 RAW）、config +1（默认开 + 缺键回退 + 关掉往返）、photo-ui +2（`wants_original` /
+  `wants_raw_full`）；`cargo test -p photo-engine -p photo-config -p photo-ui` 全过
+  （本次运行 228+1 ignore / 26 / 136），`cargo check --workspace --all-targets` 0 warning。
+  冒烟：`rescan_smoke` 15→**22 项**（卡上只留 JPG / JPG 照常显示 / 记下跳过标记与设备名 / 状态栏说明 /
+  F5 仍跳过 / 撤销设备判据后 RAW 回来且标记复位），`culling_smoke` 加 1 项（zoom=6.0、显示宽 4488 >
+  2560 且非哨兵 → 底座在场）。红跑一（把 `skip_raw` 强制 false = 旧行为）：`rescan_smoke` **4 项
+  精确失败**（「卡上默认不显示 RAW（["card.jpg","card_raw.NEF"]）」等）；红跑二（把 `use_original` 换回
+  「只认哨兵」的旧口径）：`culling_smoke` 新增那条精确失败（`底座 false`），而同时「1:1 必须有底座」
+  仍过——两条判据各自独立。`lease_smoke` / `adjust_smoke` / `stats_smoke` / `a11y_smoke` /
+  `folder_picker_smoke` / `batch_ops_smoke` 回归全过。
+  **未验证**：真机读卡器——本环境没有可移动设备，`is_removable_path` 的真机分支（读 `/proc/mounts` +
+  sysfs）只由纯函数单测与覆盖钩子覆盖，没有在真 SD / CFexpress 卡上跑过；RAW 的 1:1 目检同样缺素材。
+
+- **2026-10-01 feat(photo-ui)：高倍放大/1:1 补「加载中」反馈（两段等待各给各的）**：
+  用户接着上一条问「加个 loading 行不行」。高倍放大要等两截：① 引擎解出全分辨率（RAW 全尺寸 AHD
+  是秒级；调整链路还要等滑杆停手才发起）；② gpui 把字节解成纹理（44MP 同样秒级，期间 `img`
+  什么都不画）。两截此前都只靠「垫着的母版」硬扛，屏幕上没有任何解释。
+  **做法**：① 图片视口居中一个胶囊（`ProgressCircle` 不定量转圈 + 「正在解码原图…」/
+  「正在渲染全分辨率…」，观察点 `preview-loading`），**只在请求真的在飞时显示**
+  （`preview_full_request` / `preview_full_toned_request`；滑杆没停手时调整链路故意不发起渲染，
+  那时挂「正在渲染…」是假进度）——所以判断条件带上在飞标记，不只看「源还没就绪」；
+  ② 显示层统一成一个带 id 的 `img`（分支只决定 `ImageSource`），挂 `with_loading` 占位兜
+  gpui 侧纹理解码那段（200ms 后才出现，不会闪）。颜色显式传进 helper：`with_loading` 闭包是
+  `'static`，拿不到 `cx`/`theme`。
+  **验证（先红后绿）**：`adjust_smoke` 新增 2 条——把状态摆到「请求已发出、帧还没回来」那一帧
+  （真实状态；同 (path, 参数) 在飞时 `request_adjust_full` 会去重，所以不会另发一次）：
+  `OK: 全分辨率帧未就绪时显示加载胶囊（zoom=6.00 viewport=Some((600.0, 572.0)) adjust_active=true
+  toned_ready=false request=true）`，放开在飞标记后真跑一次全分辨率渲染 →
+  `OK: 全分辨率帧就绪后加载胶囊消失（ready=true, pill=false）`（不是永远挂着的假进度）。
+  红跑：把 `busy_label` 恒置 `None`（旧行为）→ 第一条精确失败。
+  `cargo check --workspace --all-targets` 0 warning；`cargo test -p photo-ui` **134**；
+  `culling_smoke`（含母版底座与滚轮那几条）、`a11y_smoke`、`stats_smoke` 全过。
+  **未验证**：②（`with_loading` 占位）没有冒烟覆盖——它在无头环境里窗口只有几十毫秒，抓不稳；
+  真机看的是「放大→转圈→糊图→清晰图」这条链。
+- **2026-10-01 fix(photo-ui)：放大到一定程度白屏 2 秒才出 RAW 解析图（母版底座）**：
+  用户报「放大到一定程度会白屏显示然后过 2 秒显示 raw 的解析图」。**根因**：显示尺寸超过母版
+  （2560）时渲染层换真图源——RAW 是后台 AHD 全尺寸解码出的 `Arc<Image>`，常规图是直接渲染原文件。
+  但 gpui 的 `img` 拿到**字节**之后还要把它解成纹理（`use_asset` → 后台解码，44MP 约秒级），
+  这期间 `img` 的 paint 什么都不画（`img.rs` 的 `use_data() == None` 分支，没有 `loading`/
+  `fallback` 替换元素时完全空画）——露出的是预览容器的底色，浅色主题下就是白屏；解码完
+  `cx.notify` 再重绘，图才出现。**修法**：把**已经就绪的母版**垫在真图源下面（`backdrop_master`：
+  `one_to_one || full || full_toned` 时才画）：解码期间看到的是放大后的母版（糊，但不白），
+  就绪后被不透明的原图盖住；观察点 `preview-image-backdrop`。底座是带 id 的绝对定位叠加层，
+  与「视口上的滚轮 / 拖拽」不冲突（事件照旧冒泡）。
+  **验证（先红后绿）**：`culling_smoke` 新增 2 条——「适应窗口（显示源就是母版）没有底座、
+  1:1（显示源换成原文件）必须有底座」（红跑：把 `backdrop_master` 恒置 `None`，实测
+  `适应 false，1:1 false` 精确失败）；「底座在场时滚轮仍能缩放」（显示宽 1600 → 1333，
+  证明叠加层不吞输入）。`cargo check --workspace --all-targets` 0 warning。
+  **未验证**：真机 RAW 目检——本环境没有 RAW 素材（`preview_full_smoke` 需要含 RAW 的目录，
+  同样跳过）；JPEG 的 1:1 走的是同一条「另一张图源要先解码」的路径，冒烟钉的就是它。
+- **2026-10-01 fix(photo-ui)：单张视图滚轮不能舒畅放大缩小（滚轮 = 光标锚点连续缩放 + 1:1 哨兵换算）**：
+  用户报「放在图片上滚动的时候不能舒畅放大缩小」。**两个根因**：
+  ① `views/preview.rs` 的滚轮口径是「有得滚就让给滚动」——放大一格后图片必然溢出视口，下一格滚轮
+  立刻改去平移，于是**纯滚轮再也缩放不了**（只有 Ctrl/Cmd+滚轮能继续缩）；
+  ② `preview_zoom` 的 `0.0` 是「1:1」**哨兵值**，真实倍率是 `1/fit`，而 `app.rs` 的 `ZoomIn/ZoomOut`
+  按 `1.0` 折算 → 在 1:1 按 `+` 落到 `fit × 1.25`（实测 1600×1200 / 780px 视口 = **0.584 倍原图**，
+  比 1:1 小一半，图反而缩了）。
+  **修法**：① 纵向滚轮 = **以光标为锚点连续缩放**（指数映射 `1.2^(px/150)`：一格 20%、触控板按
+  比例连续；锚点复用已有却没人调用的 `pan_after_cursor_zoom`），横向分量（Shift+滚轮 / 触控板横向）
+  仍是平移；② 哨兵换算收进 `model::preview_math::{effective_zoom, encode_zoom, zoom_step, cursor_zoom}`
+  ——`0.0` → `1/fit`，落在 1:1 / 适应窗口附近吸附回哨兵（渲染层据此切原图），上限改成
+  `max(10, 1/fit)`（超大原图的 1:1 不被 10 封顶）；③ 视口原点不新存：用图片在窗口里的 bounds 减去
+  它在容器里的偏移反推（与「鼠标事件 = 窗口坐标」同一条纪律，少一个会写错的中间量）；④ 渲染侧的
+  `fit` 与状态侧同源（`preview_fit` + `PREVIEW_PAD`），否则 1:1 哨兵与适应窗口会各算一套。
+  **验证（先红后绿）**：`culling_smoke` 新增 6 条断言——普通滚轮放大 1.000→1.200 / 小增量
+  1.200→1.245 / 反向缩回适应窗口 1.000 / **非中心派发滚轮后光标下归一化坐标 0.390,0.394 →
+  0.389,0.395 不动** / 横向分量仍平移且缩放不变 / 1:1 按 `+` 绝对倍率 1.250。
+  红跑一（把旧「有得滚就让给滚动」放回视图）：**3 条精确失败**——`1.200 → 1.200`（放大一格后
+  再也缩不动，正是用户报的现象）、反向滚轮缩不回、光标锚点无变化；
+  红跑二（把旧哨兵换算放回 `ZoomIn`）：`1:1 按 + 绝对倍率 0.584`（旧实现把图缩小了）精确失败。
+  `cargo test -p photo-ui` 131→**134**（哨兵换算 / 滚轮指数折算 / 光标锚点三条纯函数单测）；
+  `cargo check --workspace --all-targets` 0 warning；`adjust_smoke` / `a11y_smoke` / `stats_smoke` /
+  `filmstrip_virtual_smoke` 回归全过。**未验证**：真机手滚（冒烟走真实平台输入路径注入
+  `MouseMove` + `ScrollWheel`，真鼠标 / 触控板的增量形状只能目测）；`preview_full_smoke` 需要
+  含 RAW 的目录，本环境跳过（打印「跳过：未提供含 RAW 的目录」）。
+- **2026-10-01 fix(photo-ui)：单张视图底部胶片条不带 Shift 滚不动（普通滚轮映射到横向）**：
+  用户报「单张视图底部的缩略图列表，我希望能鼠标滚轮滚动，不要加 shift」。**根因**：胶片条是
+  `h_virtual_list`（gpui-base），它的滚动容器内部 `.overflow_scroll().lock_scroll_axis()` 把
+  `restrict_scroll_to_axis` 置 true；`paint_scroll_listener` 里只有「`delta.x` 非零」或
+  「未锁轴且另一轴不是 Scroll」才会动 `offset.x`——**普通滚轮只给 `delta.y`，整条被丢掉**
+  （纵向也没有滚动范围），只有平台层把 Shift+滚轮换成 `delta.x` 时才动（X11 `make_scroll_wheel_event`、
+  Wayland `state.modifiers.shift → HorizontalScroll`）。手册 §9.6 本来就写着「滚轮纵向 → 横向」，
+  是**实现漏了这条**。**修法**：在胶片条**外层容器**上接 `on_scroll_wheel`（`views/filmstrip.rs`，
+  内部列表照旧处理 Shift / 触控板的 `delta.x`，两个分支互不重叠）→ `AppState::scroll_filmstrip_by_wheel`
+  → 纯函数 `model::filmstrip::wheel_scroll_offset` 取**主导分量**映射到横向并钳在 `[-max_offset, 0]`。
+  取主导而不是相加：触控板斜向会同时给两个分量，相加等于一次滚两倍；两端必须自己钳
+  （`ScrollHandle::set_offset` 只写值，钳制发生在下一次布局）。**验证（先红后绿）**：
+  `filmstrip_virtual_smoke` 7→**10 项**——除原有横向 `delta.x` 一条外，新增「不加 Shift 的纵向
+  滚轮滚胶片条」+ 两端钳制两条；把 `.on_scroll_wheel` 整块去掉重跑，实测偏移 `0 → 0`（新增两条
+  精确失败，正是用户看到的现象）；恢复后 10/10 全过（`0 → -300`、右端 `-101230 / -101230`、左端 `0`）。
+  `cargo test -p photo-ui` 128→**131**（`model::filmstrip` 三条滚轮映射单测：Shift/触控板分支、
+  斜向取主导、两端与零增量）；`cargo check --workspace --all-targets` 0 warning；
+  `stats_smoke`（预览胶片条 16 项）、`a11y_smoke` 回归全过。**未验证**：真机鼠标手滚
+  （本环境只能注入 `TestWindowExt::scroll`，与原生滚轮走同一条平台输入路径）。
+
+- **2026-09-25 fix(photo-ui)：点「最近打开」的 × 会把那个目录打开（子元素没掐断点击冒泡）**：
+  用户报「最近打开点击删除直接切换到这个目录了」。**根因**：左栏目录行的行尾星标 / × 只是父行的
+  **子元素**，而 GPUI 的点击在 **bubble 阶段**逐层向上派发（hit-test 只决定从谁开始）——父行
+  「打开这个目录」的 `on_click` 照样会收到这次点击，于是「× 移除记录」和「打开该目录」一起执行
+  （旧注释「GPUI 命中取最上面的元素，所以点星标 / × 不会同时触发整行」是错的）。**修法**：两个子元素
+  的 handler 里先 `cx.stop_propagation()`（星标同病同修），并给两个元素补 `.test_support()` 观察点，
+  注释改成写明 bubble 语义。**验证（先红后绿）**：`folder_picker_smoke` 12→**16 项**——新增两条用
+  **真实鼠标事件**（`gpui_kit::test::TestWindowExt::click`，hit-test + down/up + bubble）点星标 / ×：
+  红跑（去掉两行 `stop_propagation()`）实测 **6 项失败**——`current_dir` 变成被点的那行
+  （`.../other`）、`scan_generation` 1→3、`last_directory` 也跟着变成 other（第 6 段连带失败），
+  正是用户看到的现象；恢复后 **16/16 全过**（扫描世代 1→1）。`cargo check --workspace --all-targets`
+  0 warning；`cargo test -p photo-ui` 119 项；`lease_smoke` / `a11y_smoke` 回归全过。
+
+- **2026-09-25 refactor：整体移除「导入」功能，只保留「打开文件夹…」**：
+  用户拍板「把导入给删除了，只留下一个打开文件夹操作」。**删除面**：`photo-engine` 的 `import.rs`
+  （1692 行）与 `import_history.rs`、`examples/drives_check.rs`；`photo-ui` 的 `state/import.rs`（1395 行）
+  与 `views/dialogs/import_dialog.rs`（1560 行）；`AppState.active_dialog` 的 `Import` 变体与 8 个导入字段
+  （`import` / `import_dest_input` / `import_rename_input` / `import_scroll` / `import_review_scroll` /
+  `import_preview` / `_import_input_subs` / `import_resize_drag`）；`main.rs` 的 `--import <挂载点>`
+  命令行入口；`photo-config` 的 `import_dir` / `import_recipe`（连带 `ImportRecipe`）/
+  `import_dialog_width/height`（旧配置文件里的这些键由 serde 静默忽略，不影响加载）。**留下的**：
+  左栏文件树顶部按钮从「导入照片...」改成「打开文件夹...」（派发 `OpenDirectory`，与 Ctrl+O / 活动栏 /
+  空态按钮同一条通路）。
+  **验证**：`cargo check --workspace --all-targets` 0 warning；`cargo test -p photo-engine -p photo-config`
+  190+1 ignore / 22 全过（engine 少 21 条随 `import.rs` 删除，photo-config 少 1 条 import_dir 往返）；
+  `cargo test -p photo-ui` 119 全过（少 1 条在导入弹窗里）；无头冒烟 `lease_smoke`（16→9 项，删掉导入
+  弹窗与端到端四条）、`stats_smoke`（17→16，删掉导入弹窗滚动区）、`folder_picker_smoke` 12 项、
+  `rescan_smoke` 15 项全过。手册 §10.3 与 todo 的导入条目已同步。
 
 - **2026-09-25 fix(photo-ui)：切到单张后底部胶片条没跟着定位（滚动条停在最左）**：
   用户报「切换到单张的时候底下的滚动条没有同步定位」——单张态底部胶片条一直停在第 0 张，当前那张在
