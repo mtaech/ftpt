@@ -1,4 +1,4 @@
-# 发布打包（GPUI 版）：cargo release → 收集 exe + DLL + 模型 + 名录库 → zip
+﻿# 发布打包（GPUI 版）：cargo release → 收集 exe + DLL + 模型 + 名录库 → zip
 #
 # 用法：pwsh scripts/package.ps1 [-Configuration release] [-Version 0.1.0] [-VerifyOnly]
 #   -Version 缺省时取根 Cargo.toml 的 [workspace.package].version（单一事实源）
@@ -101,6 +101,11 @@ foreach ($key in @("schema", "dim", "labels")) {
     if ($null -eq $taxonVersion.$key) { throw "data/taxon/VERSION 缺少字段：$key" }
 }
 Write-Host "==> 名录子集包：schema $($taxonVersion.schema) / dim $($taxonVersion.dim) / labels $($taxonVersion.labels)"
+if (Test-Path (Join-Path $modelsDir "bird_det.onnx")) {
+    Write-Host "==> 专职鸟类检测模型：models/bird_det.onnx 已就绪（随包分发）"
+} else {
+    Write-Host "==> 专职鸟类检测模型：无 models/bird_det.onnx（可选，缺失 = 仅用 org_det.onnx 通用检测）"
+}
 # bird_regions.json 是**可选**的地区过滤资产（省级鸟种分布，build_bird_regions.py 生成）：
 # 缺失时识别退化为「不过滤」，识别不受影响；存在则随 data/taxon/ 整体打进包。
 if (Test-Path (Join-Path $taxonDir "bird_regions.json")) {
