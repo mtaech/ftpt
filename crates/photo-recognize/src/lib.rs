@@ -6,8 +6,8 @@
 //! ## 实现说明
 //!
 //! - 候选列表中的未映射项 `taxon=None` 也保留（不跳过）
-//! - 输入源解析：RAW 格式使用 `photo_engine::thumbnail::decode_raw_preview`
-//!   提取内嵌 JPEG（通用解码失败时仍尝试 RAW 提取）
+//! - 输入源解析：统一委托 `photo_engine::thumbnail::decode_image_for_recognition` /
+//!   `decode_bytes_for_recognition`（含 JPEG 快路径、RAW 内嵌 ≥640px 优先、EXIF 旋正）
 //! - 预处理/后处理常数与模型元数据一致
 //!
 //! ## 识别库表级边界契约
@@ -27,6 +27,7 @@ mod catalog;
 mod classifier;
 mod detect;
 mod pipeline;
+pub mod evaluation;
 
 use std::path::{Path, PathBuf};
 
@@ -37,13 +38,20 @@ use ort::session::Session;
 use photo_domain::{BBox, Capture, FocusPoint, Recognition};
 
 pub use bioclip::{
-    BioClipAssets, BioClipClassifier, CHINA_PROVINCES, RegionFilter, build_region_filter,
-    MODEL_FILE as BIOCLIP_MODEL_FILE,
+    BioClipAssets, BioClipClassifier, CHINA_PROVINCES, DEFAULT_CONTEXT_PAD_RATIO,
+    DEFAULT_MIN_CROP_SHORT_SIDE, RegionFilter, build_region_filter, crop_pixel_dimensions,
+    expand_bbox_with_context, is_crop_too_small, MODEL_FILE as BIOCLIP_MODEL_FILE,
 };
 pub use catalog::CatalogDb;
 pub use classifier::{Classified, Classifier};
-pub use detect::DetectionResult;
-pub use pipeline::{ProgressCallback, RecognitionProgress};
+pub use detect::{
+    BIRD_MODEL_FILE, DEFAULT_TILE_OVERLAP, DetectionResult, TileDetectionMode, TileRect,
+    TileTriggerInput, choose_tile_grid, choose_tile_grid_for, generate_tile_grid,
+    map_tile_bbox_to_full,
+};
+pub use pipeline::{
+    ProgressCallback, RecognitionProgress, RecognizeInput, RecognizeMode, RecognizeOptions,
+};
 
 // ---------------------------------------------------------------------------
 // RecognizeError
@@ -119,11 +127,18 @@ impl std::fmt::Display for Backend {
 /// ```
 pub struct Recognizer {
     detection_session: Session,
+    /// 可选专职鸟类/哺乳动物高召回检测 Session（`bird_det.onnx` = YOLO11s COCO）；
+    /// 缺失时优雅降级仅用 `org_det.onnx`。
+    bird_detection_session: Option<Session>,
     /// 物种分类后端：分类 + 落到物种（BioCLIP，见 classifier.rs / bioclip.rs）
     classifier: Box<dyn Classifier>,
     catalog: CatalogDb,
-    /// ONNX Runtime 执行提供程序（DirectML / CPU）——与识别后端是两件事
-    backend: Backend,
+    /// 检测模型（org_det）的 ONNX Runtime 执行提供程序（Windows 优先 DirectML，失败回退 CPU）
+    detection_backend: Backend,
+    /// 专职鸟类检测模型（bird_det）的 ONNX Runtime 执行提供程序（未加载时为 None）
+    bird_detection_backend: Option<Backend>,
+    /// 分类模型（bioclip2_model_int8）的 ONNX Runtime 执行提供程序（int8 量化模型固定走 CPU）
+    classifier_execution_backend: Backend,
 }
 
 impl Recognizer {
@@ -148,10 +163,9 @@ impl Recognizer {
     /// 创建识别器并启用地区过滤。
     ///
     /// `region` 为空串 = 全国（不过滤，与 [`Recognizer::new`] 一致）；否则为省级
-    /// 行政区名称（见 [`crate::CHINA_PROVINCES`]）。地区过滤在装配时把 top-k 候选
-    /// 裁剪到「该省有 GBIF 出现记录」的鸟种（非鸟标签与无地区数据的鸟种恒不过滤），
-    /// 只影响检索，不改变资产版本（class_index 仍引用中国包原始列）。
-    /// 改动地区后需重新装配识别器（photo-ui 侧在设置变更时释放常驻识别器）。
+    /// 行政区名称（见 [`crate::CHINA_PROVINCES`]）。地区过滤通过轻量列掩码在 top-k
+    /// 筛选阶段跳过外省鸟种（非鸟标签与无地区数据的鸟种恒不过滤），不拷贝矩阵、
+    /// 不改变 `class_index` 原始列号。后续可通过 [`Recognizer::set_region`] 原地热切换。
     pub fn with_region(
         models_dir: &Path,
         catalog_db: &Path,
@@ -165,7 +179,25 @@ impl Recognizer {
                 detector_path.display()
             )));
         }
-        let (detection_session, backend_ep) = load_model(&detector_path)?;
+        let (detection_session, detection_backend) = load_model(&detector_path)?;
+
+        // 可选专职鸟/哺乳动物检测模型（YOLO11s COCO）：存在则加载与 org_det 融合；缺失时仅用 org_det
+        let bird_detector_path = models_dir.join(detect::BIRD_MODEL_FILE);
+        let (bird_detection_session, bird_detection_backend) = if bird_detector_path.exists() {
+            let (sess, backend) = load_model(&bird_detector_path)?;
+            tracing::info!(
+                "专职鸟类检测模型已启用 ({backend}): {}",
+                bird_detector_path.display()
+            );
+            (Some(sess), Some(backend))
+        } else {
+            tracing::warn!(
+                "未找到专职鸟类检测模型 {}，将仅使用 org_det.onnx 通用检测（群鸟召回可能下降）",
+                bird_detector_path.display()
+            );
+            (None, None)
+        };
+
         let catalog = CatalogDb::open(catalog_db)?;
 
         let model = models_dir.join(bioclip::MODEL_FILE);
@@ -181,27 +213,36 @@ impl Recognizer {
             .map(|d| d.join("taxon"))
             .unwrap_or_else(|| PathBuf::from("taxon"));
         let assets = BioClipAssets::load(&taxon_dir)?;
-        tracing::info!("BioCLIP 名录子集: {} 类（{}）", assets.label_count(), taxon_dir.display());
-        let session = Session::builder()?.commit_from_file(&model).map_err(|e| {
-            RecognizeError::ModelLoad(format!(
-                "BioCLIP session 创建失败 ({}): {e}",
-                model.display()
-            ))
-        })?;
+        tracing::info!(
+            "BioCLIP 名录子集: {} 类（{}）",
+            assets.label_count(),
+            taxon_dir.display()
+        );
+        // bioclip2_model_int8.onnx 为 int8 量化 ViT：刻意运行在 CPU EP 上（DirectML 对
+        // int8 动态量化算子常回退 CPU 并引入频繁宿主/设备拷贝），显式限制 intra_threads
+        // 留出核心给前台 UI 与后台解码。
+        let session = load_cpu_model(&model)?;
+        let classifier_execution_backend = Backend::Cpu;
         let classifier: Box<dyn Classifier> =
             Box::new(BioClipClassifier::with_region(session, assets, region));
 
         tracing::info!(
-            "识别器初始化完成，识别后端: {}，推理后端: {}",
+            "识别器初始化完成，识别后端: {}，检测执行后端: {}，专职鸟检: {:?}，分类执行后端: {}（CPU intra_threads={}）",
             classifier.backend(),
-            backend_ep
+            detection_backend,
+            bird_detection_backend,
+            classifier_execution_backend,
+            cpu_intra_threads()
         );
 
         Ok(Self {
             detection_session,
+            bird_detection_session,
             classifier,
             catalog,
-            backend: backend_ep,
+            detection_backend,
+            bird_detection_backend,
+            classifier_execution_backend,
         })
     }
 
@@ -215,102 +256,105 @@ impl Recognizer {
         self.classifier.region_filter_active()
     }
 
+    /// 原地热切换地区过滤（<1ms），无需卸载重载 ONNX Session 或 npy。
+    ///
+    /// 空串切回全国（关闭过滤）；返回切换后地区过滤是否生效。
+    pub fn set_region(&mut self, region: &str) -> bool {
+        self.classifier.set_region(region)
+    }
+
     /// 当前识别后端的资产版本（class_index 的语义依赖它），无版本信息时为 None。
     pub fn asset_version(&self) -> Option<String> {
         self.classifier.asset_version()
     }
 
-    /// 单张全管线识别。
+    /// 统一识别入口（默认 [`RecognizeOptions`]）：支持 Capture / 缓存派生字节 / 预解码图像与自动 / 焦点 / 手动框选模式。
     ///
     /// 业务失败体现在 `Recognition.status`，`Err` 仅用于模型/库不可用等系统性故障。
+    pub fn recognize_input(
+        &mut self,
+        input: RecognizeInput<'_>,
+        mode: RecognizeMode,
+        on_progress: Option<&ProgressCallback>,
+    ) -> Result<Recognition, RecognizeError> {
+        self.recognize_input_with_options(input, mode, RecognizeOptions::default(), on_progress)
+    }
+
+    /// 带显式 [`RecognizeOptions`] 的统一识别入口：透传切片模式、主体上限与小裁片保护阈值。
+    pub fn recognize_input_with_options(
+        &mut self,
+        input: RecognizeInput<'_>,
+        mode: RecognizeMode,
+        options: RecognizeOptions,
+        on_progress: Option<&ProgressCallback>,
+    ) -> Result<Recognition, RecognizeError> {
+        pipeline::recognize_input_with_options(
+            &mut self.detection_session,
+            self.bird_detection_session.as_mut(),
+            &mut *self.classifier,
+            &self.catalog,
+            input,
+            mode,
+            options,
+            on_progress,
+        )
+    }
+
+    /// 单张全管线识别（[`Recognizer::recognize_input`] 的薄封装）。
     ///
-    /// `focus_override`：相机对焦点（`Some` = 跳过 YOLO 检测，用对焦点 ROI 直接
-    /// 分类，对齐 [`Recognizer::recognize_region`] 的框选语义；`None` = 全图 YOLO）。
+    /// `focus_override`：相机对焦点（`Some` = 跳过检测用对焦点 ROI 直接分类；`None` = 全图检测）。
     pub fn recognize(
         &mut self,
         capture: &Capture,
         focus_override: Option<FocusPoint>,
-        on_progress: Option<&pipeline::ProgressCallback>,
+        on_progress: Option<&ProgressCallback>,
     ) -> Result<Recognition, RecognizeError> {
-        pipeline::recognize_capture(
-            &mut self.detection_session,
-            &mut *self.classifier,
-            &self.catalog,
-            capture,
-            focus_override,
+        self.recognize_input(
+            RecognizeInput::Capture(capture),
+            RecognizeMode::Auto { focus_override },
             on_progress,
         )
     }
 
-    /// 单张全管线识别（缩略图优先输入）。
+    /// 手动框选区域识别（[`Recognizer::recognize_input`] 的薄封装）。
     ///
-    /// `thumb_bytes` 非空时优先从内存解码——跳过全图 `image::open`
-    /// （24MP 全量解码 100-300ms/张；缩略图为 app 侧 `.pt/thumbs` 派生图字节，
-    /// JPEG DCT 快路径毫秒级），解码失败自动回落完整路径；
-    /// `None` 时与 [`Recognizer::recognize`] 行为完全一致。
-    pub fn recognize_with_thumbnail(
-        &mut self,
-        capture: &Capture,
-        thumb_bytes: Option<&[u8]>,
-        focus_override: Option<FocusPoint>,
-        on_progress: Option<&pipeline::ProgressCallback>,
-    ) -> Result<Recognition, RecognizeError> {
-        pipeline::recognize_capture_with_thumbnail(
-            &mut self.detection_session,
-            &mut *self.classifier,
-            &self.catalog,
-            capture,
-            thumb_bytes,
-            focus_override,
-            on_progress,
-        )
-    }
-
-    /// 手动框选区域识别。
-    ///
-    /// 跳过 YOLO 检测，直接对用户给的 `bbox`（归一化 0-1 坐标）分类 + 名录映射。
-    /// 用于预览界面「重新框选」。业务失败体现在 `Recognition.status`，
-    /// `Err` 仅用于模型/库不可用等系统性故障。
+    /// 跳过检测，直接对用户给的 `bbox`（归一化 0–1 坐标）分类 + 名录映射。
     pub fn recognize_region(
         &mut self,
         capture: &Capture,
         bbox: BBox,
-        on_progress: Option<&pipeline::ProgressCallback>,
+        on_progress: Option<&ProgressCallback>,
     ) -> Result<Recognition, RecognizeError> {
-        pipeline::recognize_region(
-            &mut *self.classifier,
-            &self.catalog,
-            capture,
-            bbox,
+        self.recognize_input(
+            RecognizeInput::Capture(capture),
+            RecognizeMode::Region(bbox),
             on_progress,
         )
     }
 
-    /// 手动框选区域识别（缩略图优先输入）。
-    ///
-    /// `thumb_bytes` 语义同 [`Recognizer::recognize_with_thumbnail`]：
-    /// 非空优先内存解码省全图 `image::open`，失败回落完整路径；
-    /// `None` 时与 [`Recognizer::recognize_region`] 行为完全一致。
-    pub fn recognize_region_with_thumbnail(
-        &mut self,
-        capture: &Capture,
-        bbox: BBox,
-        thumb_bytes: Option<&[u8]>,
-        on_progress: Option<&pipeline::ProgressCallback>,
-    ) -> Result<Recognition, RecognizeError> {
-        pipeline::recognize_region_with_thumbnail(
-            &mut *self.classifier,
-            &self.catalog,
-            capture,
-            bbox,
-            thumb_bytes,
-            on_progress,
-        )
-    }
-
-    /// 返回当前使用的推理后端。
+    /// 返回检测模型当前使用的推理执行后端（向后兼容接口，等价于 [`Self::detection_backend`]）。
     pub fn backend(&self) -> Backend {
-        self.backend
+        self.detection_backend
+    }
+
+    /// 返回检测模型（`org_det.onnx`）的推理执行后端。
+    pub fn detection_backend(&self) -> Backend {
+        self.detection_backend
+    }
+
+    /// 专职鸟类/哺乳动物检测模型（`bird_det.onnx`）是否已启用。
+    pub fn bird_detector_active(&self) -> bool {
+        self.bird_detection_session.is_some()
+    }
+
+    /// 返回专职鸟类检测模型（`bird_det.onnx`）的执行后端（未加载时为 `None`）。
+    pub fn bird_detection_backend(&self) -> Option<Backend> {
+        self.bird_detection_backend
+    }
+
+    /// 返回分类模型（`bioclip2_model_int8.onnx`）的推理执行后端。
+    pub fn classifier_execution_backend(&self) -> Backend {
+        self.classifier_execution_backend
     }
 }
 
@@ -318,7 +362,37 @@ impl Recognizer {
 // 模型加载
 // ---------------------------------------------------------------------------
 
-/// 加载 ONNX 模型，返回 session 与实际使用的推理后端。
+/// 计算 CPU ONNX Session 的 intra-op 线程数：留一半核心给前台 UI 与并发解码，范围 `[2, 8]`。
+fn cpu_intra_threads() -> usize {
+    let cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+    (cores / 2).clamp(2, 8)
+}
+
+/// CPU Session 加载：显式配置 `intra_threads`，避免识别期间吃满全部核心导致前台卡顿。
+fn load_cpu_model(path: &Path) -> Result<Session, RecognizeError> {
+    let threads = cpu_intra_threads();
+    let session = Session::builder()?
+        .with_intra_threads(threads)
+        .map_err(|e| {
+            RecognizeError::ModelLoad(format!(
+                "CPU session 线程配置失败 ({}, intra_threads={threads}): {e}",
+                path.display()
+            ))
+        })?
+        .commit_from_file(path)
+        .map_err(|e| {
+            RecognizeError::ModelLoad(format!("CPU session 创建失败 ({}): {e}", path.display()))
+        })?;
+    tracing::info!(
+        "模型加载成功 (CPU, intra_threads={threads}): {}",
+        path.display()
+    );
+    Ok(session)
+}
+
+/// 加载 ONNX 检测模型，返回 session 与实际使用的推理后端。
 fn load_model(path: &Path) -> Result<(Session, Backend), RecognizeError> {
     #[cfg(target_os = "windows")]
     {
@@ -347,32 +421,8 @@ fn load_model(path: &Path) -> Result<(Session, Backend), RecognizeError> {
     }
 
     // CPU 加载（Windows 回退 + 非 Windows 默认）
-    let session = Session::builder()?.commit_from_file(path).map_err(|e| {
-        RecognizeError::ModelLoad(format!("CPU session 创建失败 ({}): {e}", path.display()))
-    })?;
-    tracing::info!("模型加载成功 (CPU): {}", path.display());
+    let session = load_cpu_model(path)?;
     Ok((session, Backend::Cpu))
-}
-
-// ---------------------------------------------------------------------------
-// RAW 预览提取（供 pipeline 模块调用）
-// ---------------------------------------------------------------------------
-
-/// 识别用 RAW 预览提取：优先相机内嵌 JPEG（~50ms）。
-///
-/// 识别输入只需 640/224 分辨率（检测/分类），内嵌预览（相机写入的
-/// 1600×1200 级 JPEG）足够——避免 20MP RAW 完整解码（LibRaw half_size
-/// 约 5-8s，是识别慢的主因）。内嵌缺失/非 JPEG 时回退完整解码。
-fn engine_raw_preview(path: &Path) -> Result<Vec<u8>, RecognizeError> {
-    // 快路径：内嵌 JPEG（任意尺寸都收——识别会再缩到 2048/640）
-    if let Ok(bytes) = photo_engine::thumbnail::decode_raw_embedded_thumb(path, u32::MAX) {
-        tracing::info!("识别源: 内嵌 JPEG (快): {}", path.display());
-        return Ok(bytes);
-    }
-    // 回退：完整解码（无内嵌或内嵌非 JPEG 的 RAW）
-    let jpeg = photo_engine::thumbnail::decode_raw_preview(path, u32::MAX)
-        .map_err(|e| RecognizeError::RawPreview(e.to_string()))?;
-    Ok(jpeg)
 }
 
 // ---------------------------------------------------------------------------
@@ -497,8 +547,60 @@ mod tests {
             }],
         };
 
-        let result = super::pipeline::resolve_source_with_thumbnail(&capture, None);
+        let result = super::pipeline::resolve_input(RecognizeInput::Capture(&capture));
         assert!(result.is_ok(), "JPEG 应直接解码成功");
+    }
+
+    /// 输入源解析：CachedBytes 有效字节优先，损坏字节回退源文件，Decoded 零解码透传
+    #[test]
+    fn test_resolve_input_cached_bytes_and_decoded() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let img_path = dir.path().join("fallback.jpg");
+        let img = image::RgbImage::from_pixel(64, 48, image::Rgb([10, 20, 30]));
+        img.save(&img_path).unwrap();
+        let valid_bytes = std::fs::read(&img_path).unwrap();
+
+        let capture = Capture {
+            base_name: "fallback".into(),
+            primary_index: 0,
+            source_files: vec![SourceFile {
+                path: img_path,
+                format: ImageFormat::Jpeg,
+                file_size: None,
+            }],
+        };
+
+        // 有效缓存字节：即使不走磁盘也应成功
+        let decoded_bytes = super::pipeline::resolve_input(RecognizeInput::CachedBytes {
+            capture: &capture,
+            bytes: &valid_bytes,
+        })
+        .expect("有效缓存字节应解码成功");
+        assert_eq!((decoded_bytes.width(), decoded_bytes.height()), (64, 48));
+
+        // 损坏缓存字节：自动回退源文件解码成功
+        let fallback_img = super::pipeline::resolve_input(RecognizeInput::CachedBytes {
+            capture: &capture,
+            bytes: b"corrupted",
+        })
+        .expect("损坏缓存字节应安全回退源文件");
+        assert_eq!((fallback_img.width(), fallback_img.height()), (64, 48));
+
+        // Decoded 直接透传
+        let pre = image::DynamicImage::ImageRgb8(image::RgbImage::new(32, 24));
+        let passthrough = super::pipeline::resolve_input(RecognizeInput::Decoded {
+            base_name: "pre",
+            image: pre,
+        })
+        .expect("Decoded 应直接透传");
+        assert_eq!((passthrough.width(), passthrough.height()), (32, 24));
+    }
+
+    /// CPU intra_threads 在 [2, 8] 合理范围内
+    #[test]
+    fn test_cpu_intra_threads_in_bounds() {
+        let threads = cpu_intra_threads();
+        assert!((2..=8).contains(&threads), "intra_threads={threads} 越界");
     }
 
     /// 输入源解析：不存在的文件 → Assets 失败
@@ -514,7 +616,7 @@ mod tests {
             }],
         };
 
-        let result = super::pipeline::resolve_source_with_thumbnail(&capture, None);
+        let result = super::pipeline::resolve_input(RecognizeInput::Capture(&capture));
         assert!(result.is_err());
         let (stage, _msg) = result.err().unwrap();
         assert_eq!(stage, RecognitionFailureStage::Assets);
@@ -538,7 +640,7 @@ mod tests {
             }],
         };
 
-        let result = super::pipeline::resolve_source_with_thumbnail(&capture, None);
+        let result = super::pipeline::resolve_input(RecognizeInput::Capture(&capture));
         assert!(result.is_err());
         let (stage, _msg) = result.err().unwrap();
         assert_eq!(stage, RecognitionFailureStage::Assets);
@@ -612,11 +714,26 @@ mod tests {
         assert!(assets.label_count() > 70_000, "中国包应有 9 万+ 类，实际 {}", assets.label_count());
         assert!(assets.label_count() < 851_968, "不该是全量包（全量与子集用同一套代码）");
 
-        // 端到端：识别一个自建图（内容无意义，只验证链路不 panic 且给出物种结论）
-        let mut recognizer =
-            Recognizer::new(&models_dir, &catalog_db).unwrap();
+        // 端到端：识别一个自建图（内容无意义，只验证链路不 panic 且给出物种结论 + 地区热切换）
+        let mut recognizer = Recognizer::new(&models_dir, &catalog_db).unwrap();
         assert_eq!(recognizer.classifier_backend(), "bioclip");
+        assert_eq!(
+            recognizer.bird_detector_active(),
+            models_dir.join(BIRD_MODEL_FILE).exists(),
+            "bird_det.onnx 存在时专职鸟类检测器应处于激活状态"
+        );
         assert!(recognizer.asset_version().is_some(), "VERSION 应被读到");
+        assert!(!recognizer.region_filter_active());
+
+        // 原地热切换地区（<1ms），不重建识别器
+        let t_sw = std::time::Instant::now();
+        let active = recognizer.set_region("浙江省");
+        let sw_elapsed = t_sw.elapsed();
+        eprintln!("set_region(浙江省) active={active} elapsed={sw_elapsed:?}");
+        assert!(active, "有 bird_regions.json 时浙江省应激活地区过滤");
+        assert!(recognizer.region_filter_active());
+        assert!(!recognizer.set_region(""), "空串应切回全国关闭过滤");
+        assert!(!recognizer.region_filter_active());
 
         let dir = tempfile::TempDir::new().unwrap();
         let img_path = dir.path().join("smoke.jpg");

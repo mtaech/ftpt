@@ -56,6 +56,15 @@ fn main() {
         eprintln!("初始化识别器失败: {e}");
         std::process::exit(1);
     });
+    eprintln!(
+        "检测后端: org_det={}，bird_det={}",
+        recognizer.detection_backend(),
+        if recognizer.bird_detector_active() {
+            "启用"
+        } else {
+            "未启用"
+        }
+    );
 
     let started = std::time::Instant::now();
     let progress = |p: photo_recognize::RecognitionProgress| {

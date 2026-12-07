@@ -14,7 +14,7 @@
 //! ```
 //!
 //! 预处理按 pybioclip 对 TreeOfLife 系列的做法：**直接 squash 到 224×224**（不保持长宽比、
-//! 不中心裁剪）+ Lanczos3 + CLIP 归一化。与 `classify.rs` 的 ImageNet 预处理不是一回事。
+//! 不中心裁剪）+ Lanczos3 + CLIP 归一化。
 
 use std::collections::HashMap;
 use std::io::Read;
@@ -141,7 +141,10 @@ pub const CHINA_PROVINCES: &[&str] = &[
     "澳门特别行政区",
 ];
 
-/// 地区过滤：把 embedding 矩阵裁剪到「该地区允许的列」，top-k 检索只在这些列里做。
+/// 地区过滤：轻量布尔掩码（长度 = `full_cols`，约 91KB），替代整矩阵子集拷贝（省 ~272MB）。
+///
+/// `rank()` 直接在原始 `assets.emb` 上做 `sgemm`，仅在 top-k 筛选内层跳过 `!allowed[col]`：
+/// 零额外矩阵内存、原始列号天然不变、切换地区 <1ms 原地生效。
 ///
 /// 允许规则（对每个标签列）：
 /// - 空地区（全国）→ 无过滤（`None`）
@@ -149,42 +152,39 @@ pub const CHINA_PROVINCES: &[&str] = &[
 /// - 鸟种在 `bird_regions` 里**没有任何中国记录** → 放行（数据盲区不当证据）
 /// - 鸟种有数据且目标省记录数 ≥ 1 → 允许
 /// - 其余（有数据但目标省无记录）→ 排除
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RegionFilter {
-    /// 允许列在原始矩阵里的下标（升序）
-    pub col_indices: Vec<u32>,
-    /// 裁剪后的子矩阵 [dim, col_indices.len()]（列已按 col_indices 顺序搬运）
-    pub emb_sub: Vec<f32>,
-    pub dim: usize,
-    pub cols: usize,
+    /// 允许列掩码（长度 = 原始矩阵列数，`true` = 允许参与 top-k）
+    pub allowed: Vec<bool>,
+    /// 允许参与检索的列数
+    active_cols: usize,
 }
 
 impl RegionFilter {
     pub fn active_cols(&self) -> usize {
-        self.cols
+        self.active_cols
     }
 }
 
-/// 纯逻辑：地区 → 允许列集合（可单测，不需模型）。
+/// 纯逻辑：地区 → 轻量列掩码（可单测，不需模型或 embedding 矩阵）。
 ///
-/// 无列被排除（含「地区数据缺失/全盲区」）时返回 `None` —— 回落无过滤路径，
-/// 不给空候选也不做无意义的搬运。
+/// 无列被排除（含「地区数据缺失/全盲区」）或全被排除时返回 `None` ——
+/// 回落无过滤路径，不给空候选。
 pub fn build_region_filter(
     region: &str,
     labels: &[(Vec<String>, String)],
     bird_regions: &HashMap<String, HashMap<String, u32>>,
-    emb: &[f32],
-    dim: usize,
-    full_cols: usize,
 ) -> Option<RegionFilter> {
     let region = region.trim();
     if region.is_empty() {
         return None;
     }
-    let mut col_indices: Vec<u32> = Vec::new();
-    for i in 0..full_cols {
-        let (path, _common) = &labels[i];
+    let full_cols = labels.len();
+    let mut allowed = Vec::with_capacity(full_cols);
+    let mut active_cols = 0usize;
+    for (path, _common) in labels {
         let is_bird = path.get(2).is_some_and(|c| c == "Aves");
-        let allowed = if !is_bird {
+        let keep = if !is_bird {
             true
         } else {
             let sci = species_of(path);
@@ -193,28 +193,19 @@ pub fn build_region_filter(
                 Some(provinces) => provinces.get(region).copied().unwrap_or(0) >= 1,
             }
         };
-        if allowed {
-            col_indices.push(i as u32);
+        if keep {
+            active_cols += 1;
         }
+        allowed.push(keep);
     }
     // 全允许 → 过滤无意义；全排除 → 宁可不过滤也不给空候选
-    if col_indices.len() == full_cols || col_indices.is_empty() {
+    if active_cols == full_cols || active_cols == 0 {
         return None;
     }
-    // emb 是 [dim, full_cols] 行优先（npy 的 shape 就是 (768, K)），所以
-    // 第 c 列的 768 个分量是 emb[d * full_cols + c]（**跨步 full_cols，不连续**）。
-    // 子矩阵按 [dim, cols] 行优先排：emb_sub[d * cols + sub_c] = emb[d * full_cols + orig_c]。
-    // （第一版按「列连续」搬运，等于把矩阵转置着抄，检索分数全错——真照片验证抓到：
-    //   东方白鹳 76.4% 被抄坏成 24% 的兰花。）
-    let cols = col_indices.len();
-    let mut emb_sub = vec![0f32; dim * cols];
-    for (sub_c, &ci) in col_indices.iter().enumerate() {
-        let orig_c = ci as usize;
-        for d in 0..dim {
-            emb_sub[d * cols + sub_c] = emb[d * full_cols + orig_c];
-        }
-    }
-    Some(RegionFilter { col_indices, emb_sub, dim, cols })
+    Some(RegionFilter {
+        allowed,
+        active_cols,
+    })
 }
 
 /// 从 VERSION（build_taxon_pack.py 写出的 JSON）里抠一个短版本串。
@@ -231,39 +222,57 @@ fn parse_version(path: &Path) -> Option<String> {
 pub struct BioClipClassifier {
     session: Session,
     assets: BioClipAssets,
-    /// 地区过滤（None = 全国/无过滤）。装配时按配置地区裁剪候选。
+    /// 当前配置的地区名（已 trim；空串 = 全国），用于 `set_region` 幂等短路
+    region_name: String,
+    /// 地区过滤轻量掩码（None = 全国/无过滤），支持 <1ms 原地热切换
     region: Option<RegionFilter>,
 }
 
 impl BioClipClassifier {
     pub fn new(session: Session, assets: BioClipAssets) -> Self {
-        Self { session, assets, region: None }
+        Self {
+            session,
+            assets,
+            region_name: String::new(),
+            region: None,
+        }
     }
 
     /// 带地区过滤的装配。`region_name` 为空串 = 全国（不过滤）。
     pub fn with_region(session: Session, assets: BioClipAssets, region_name: &str) -> Self {
-        let region = build_region_filter(
-            region_name,
-            &assets.labels,
-            &assets.bird_regions,
-            &assets.emb,
-            assets.dim,
-            assets.cols,
-        );
-        match &region {
+        let mut this = Self::new(session, assets);
+        if !region_name.trim().is_empty() {
+            this.set_region(region_name);
+        }
+        this
+    }
+
+    /// 原地热切换地区过滤（空串切回全国 = `None`），无需重载 ONNX Session 或 npy。
+    ///
+    /// 返回切换后地区过滤是否处于激活状态（与 [`Self::region_filter_active`] 一致）。
+    /// 重复传入相同地区名时直接短路返回，零分配零日志噪音。
+    pub fn set_region(&mut self, region: &str) -> bool {
+        let trimmed = region.trim();
+        if self.region_name == trimmed {
+            return self.region.is_some();
+        }
+        self.region =
+            build_region_filter(trimmed, &self.assets.labels, &self.assets.bird_regions);
+        self.region_name = trimmed.to_string();
+        match &self.region {
             Some(f) => tracing::info!(
                 "地区过滤生效：{}，允许 {}/{} 列",
-                region_name,
+                trimmed,
                 f.active_cols(),
-                assets.cols
+                self.assets.cols
             ),
-            None if !region_name.trim().is_empty() => tracing::info!(
+            None if !trimmed.is_empty() => tracing::info!(
                 "地区 {} 无过滤数据（缺 bird_regions.json 或全为数据盲区），识别候选为中国包全量",
-                region_name
+                trimmed
             ),
-            None => {}
+            None => tracing::info!("地区过滤已关闭（全国）"),
         }
-        Self { session, assets, region }
+        self.region.is_some()
     }
 
     /// 当前是否启用了地区过滤（诊断/冒烟用）
@@ -279,22 +288,160 @@ impl Classifier for BioClipClassifier {
         img: &DynamicImage,
         bbox: BBox,
     ) -> Result<Classified, RecognizeError> {
-        let feats = self.embed(img, bbox)?;
-        let ranked = match &self.region {
-            // 地区过滤：对裁剪后的子矩阵检索，再把子下标映射回原始列号
-            // （class_index / candidates 仍引用中国包的原始列，与资产版本一致）
-            Some(f) => rank(&feats, &f.emb_sub, f.dim, f.cols, TOPK)
-                .into_iter()
-                .map(|row| {
-                    row.into_iter()
-                        .map(|(score, sub)| (score, f.col_indices[sub as usize]))
-                        .collect::<Vec<_>>()
-                })
-                .collect(),
-            None => rank(&feats, &self.assets.emb, self.assets.dim, self.assets.cols, TOPK),
-        };
-        let scores = &ranked[0];
-        let (top_score, top_idx) = *scores.last().ok_or(RecognizeError::ClassificationOutputEmpty)?;
+        let mut results = self.classify_batch(catalog, img, &[bbox]);
+        results
+            .pop()
+            .unwrap_or(Err(RecognizeError::ClassificationOutputEmpty))
+    }
+
+    fn classify_batch(
+        &mut self,
+        catalog: &CatalogDb,
+        img: &DynamicImage,
+        bboxes: &[BBox],
+    ) -> Vec<Result<Classified, RecognizeError>> {
+        if bboxes.is_empty() {
+            return Vec::new();
+        }
+        let embedded = self.embed_batch(img, bboxes);
+        let mut ok_indices = Vec::with_capacity(bboxes.len());
+        let mut feats_all = Vec::with_capacity(bboxes.len() * DIM);
+        let mut out: Vec<Option<Result<Classified, RecognizeError>>> =
+            (0..bboxes.len()).map(|_| None).collect();
+
+        for (i, res) in embedded.into_iter().enumerate() {
+            match res {
+                Ok(feat) => {
+                    ok_indices.push(i);
+                    feats_all.extend_from_slice(&feat);
+                }
+                Err(e) => {
+                    out[i] = Some(Err(e));
+                }
+            }
+        }
+
+        if !ok_indices.is_empty() {
+            let allowed = self.region.as_ref().map(|f| f.allowed.as_slice());
+            let ranked = rank(
+                &feats_all,
+                &self.assets.emb,
+                self.assets.dim,
+                self.assets.cols,
+                TOPK,
+                allowed,
+            );
+            for (slot, scores) in ok_indices.into_iter().zip(ranked.into_iter()) {
+                out[slot] = Some(self.scores_to_classified(catalog, &scores));
+            }
+        }
+
+        out.into_iter()
+            .map(|item| item.unwrap_or(Err(RecognizeError::ClassificationOutputEmpty)))
+            .collect()
+    }
+
+    fn backend(&self) -> &'static str {
+        "bioclip"
+    }
+
+    fn asset_version(&self) -> Option<String> {
+        self.assets.version.clone()
+    }
+
+    fn region_filter_active(&self) -> bool {
+        self.region.is_some()
+    }
+
+    fn set_region(&mut self, region: &str) -> bool {
+        BioClipClassifier::set_region(self, region)
+    }
+}
+
+impl BioClipClassifier {
+    /// 批量裁切 → squash 224 → CLIP 归一化 → 图像塔 → 逐行 L2 归一化。
+    ///
+    /// 实测 `bioclip2_model_int8.onnx` 支持动态 batch `[N, 3, 224, 224]`（B=3 预热后 450ms
+    /// vs 3×B=1 472ms，单框与批量特征余弦相似度 ≥0.996），优先单次批量 `session.run`；
+    /// 若批量推理发生异常，安全回退到逐框 `embed()`，确保单框异常不拖垮同一张图里的其余主体。
+    fn embed_batch(
+        &mut self,
+        img: &DynamicImage,
+        bboxes: &[BBox],
+    ) -> Vec<Result<Vec<f32>, RecognizeError>> {
+        let n = bboxes.len();
+        if n == 0 {
+            return Vec::new();
+        }
+        if n == 1 {
+            return vec![self.embed(img, bboxes[0])];
+        }
+
+        let single_len = 3 * SZ * SZ;
+        let mut batch_data = Vec::with_capacity(n * single_len);
+        for &bbox in bboxes {
+            preprocess_into(img, bbox, &mut batch_data);
+        }
+
+        match self.run_embed_batch(n, batch_data) {
+            Ok(rows) => rows.into_iter().map(Ok).collect(),
+            Err(e) => {
+                tracing::warn!("[识别] BioCLIP 批量推理 (batch={n}) 失败，回退逐框推理: {e}");
+                bboxes.iter().map(|&bbox| self.embed(img, bbox)).collect()
+            }
+        }
+    }
+
+    fn run_embed_batch(
+        &mut self,
+        batch_size: usize,
+        batch_data: Vec<f32>,
+    ) -> Result<Vec<Vec<f32>>, RecognizeError> {
+        let input = Tensor::from_array(([batch_size, 3, SZ, SZ], batch_data.into_boxed_slice()))?;
+        let outputs = self.session.run(ort::inputs![input])?;
+        if outputs.len() == 0 {
+            return Err(RecognizeError::ClassificationOutputEmpty);
+        }
+        let (_shape, flat) = outputs[0].try_extract_tensor::<f32>()?;
+        let expected = batch_size * DIM;
+        if flat.len() != expected {
+            return Err(RecognizeError::ModelLoad(format!(
+                "图像塔批量输出长度应为 {expected} ({batch_size}×{DIM})，实际 {}",
+                flat.len()
+            )));
+        }
+        Ok(flat
+            .chunks_exact(DIM)
+            .map(l2_normalize)
+            .collect())
+    }
+
+    /// 裁切 → squash 224 → CLIP 归一化 → 图像塔 → L2 归一化（单框路径）
+    fn embed(&mut self, img: &DynamicImage, bbox: BBox) -> Result<Vec<f32>, RecognizeError> {
+        let mut data = Vec::with_capacity(3 * SZ * SZ);
+        preprocess_into(img, bbox, &mut data);
+        let input = Tensor::from_array(([1usize, 3, SZ, SZ], data.into_boxed_slice()))?;
+        let outputs = self.session.run(ort::inputs![input])?;
+        if outputs.len() == 0 {
+            return Err(RecognizeError::ClassificationOutputEmpty);
+        }
+        let (_shape, flat) = outputs[0].try_extract_tensor::<f32>()?;
+        if flat.len() != DIM {
+            return Err(RecognizeError::ModelLoad(format!(
+                "图像塔输出维度应为 {DIM}，实际 {}",
+                flat.len()
+            )));
+        }
+        Ok(l2_normalize(flat))
+    }
+
+    fn scores_to_classified(
+        &self,
+        catalog: &CatalogDb,
+        scores: &[(f32, u32)],
+    ) -> Result<Classified, RecognizeError> {
+        let (top_score, top_idx) =
+            *scores.last().ok_or(RecognizeError::ClassificationOutputEmpty)?;
         let taxon = self.build_taxon(catalog, top_idx as usize);
         let candidates = scores
             .iter()
@@ -312,46 +459,9 @@ impl Classifier for BioClipClassifier {
             class_index: Some(top_idx),
             confidence: Some(top_score * 100.0),
             candidates,
-            // 标签本身就是物种结论 → 只要检索出了结果就算有结论（置信度阈值是未决项）
+            // 标签本身就是物种结论 → 只要检索出了结果就算有结论
             failure: RecognitionFailureStage::None,
         })
-    }
-
-    fn backend(&self) -> &'static str {
-        "bioclip"
-    }
-
-    fn asset_version(&self) -> Option<String> {
-        self.assets.version.clone()
-    }
-
-    fn whole_image_on_no_detection(&self) -> bool {
-        true
-    }
-
-    fn region_filter_active(&self) -> bool {
-        self.region.is_some()
-    }
-}
-
-impl BioClipClassifier {
-    /// 裁切 → squash 224 → CLIP 归一化 → 图像塔 → L2 归一化
-    fn embed(&mut self, img: &DynamicImage, bbox: BBox) -> Result<Vec<f32>, RecognizeError> {
-        let data = preprocess(img, bbox);
-        let input = Tensor::from_array(([1usize, 3, SZ, SZ], data.into_boxed_slice()))?;
-        let outputs = self.session.run(ort::inputs![input])?;
-        if outputs.len() == 0 {
-            return Err(RecognizeError::ClassificationOutputEmpty);
-        }
-        let (_shape, flat) = outputs[0].try_extract_tensor::<f32>()?;
-        if flat.len() != DIM {
-            return Err(RecognizeError::ModelLoad(format!(
-                "图像塔输出维度应为 {DIM}，实际 {}",
-                flat.len()
-            )));
-        }
-        let norm = flat.iter().map(|x| x * x).sum::<f32>().sqrt().max(f32::MIN_POSITIVE);
-        Ok(flat.iter().map(|x| x / norm).collect())
     }
 
     /// 标签下标 → TaxonMatch：中文名优先用 zh_names（覆盖全部标签），名录只补主键与缺的中文名。
@@ -375,6 +485,16 @@ impl BioClipClassifier {
         }
         Some(taxon)
     }
+}
+
+fn l2_normalize(vec: &[f32]) -> Vec<f32> {
+    let norm = vec
+        .iter()
+        .map(|x| x * x)
+        .sum::<f32>()
+        .sqrt()
+        .max(f32::MIN_POSITIVE);
+    vec.iter().map(|x| x / norm).collect()
 }
 
 /// 七级路径 → 学名。TreeOfLife 的 `species` 字段不一定是种加词（11317 条是
@@ -410,14 +530,72 @@ pub(crate) fn zh_of(
     (String::new(), CnLevel::Missing)
 }
 
-/// RGB 图 → [3,224,224] f32（squash + Lanczos3 + CLIP 归一化）。
-fn preprocess(img: &DynamicImage, bbox: BBox) -> Vec<f32> {
-    let (orig_w, orig_h) = img.dimensions();
-    // 与 classify.rs 同一套 bbox → 像素换算：先按轴 min/max 再 clamp，避免反向框下溢
+/// 裁片默认上下文外扩比例（四边各按原始宽/高的 15% 外扩，clamp 到 `[0, 1]`）。
+/// 保留姿态与生境线索；后续仍保持直接 squash 到 224×224，与文本 embedding 配方一致。
+pub const DEFAULT_CONTEXT_PAD_RATIO: f32 = 0.15;
+
+/// 小裁片保护默认短边阈值（像素，按外扩前原始主体框计算）。
+///
+/// 结合 `SOURCE_MAX_SIDE = 2048` 选定 32px（而非设计初稿的 64px）：
+/// - 2048×1365 源图上，切片检出占画面 2% 宽（~41px）或 2.5% 高（~34px）的远处小鸟
+///   仍能正常送入 BioCLIP，避免把切片刚救回来的小鸟又被 64px 阈值整批拒掉；
+/// - 同时保持 `SOURCE_MAX_SIDE = 2048` 不变，继续复用 2560px 母版快解，单鸟照耗时零回归；
+/// - 短边 < 32px（ViT-L/14 每 14×14 patch 不足 2px）的极小光斑直接保护为 `NeedsReview(Classification)`。
+pub const DEFAULT_MIN_CROP_SHORT_SIDE: u32 = 32;
+
+/// 归一化主体框四边各按自身宽高的 `pad_ratio` 外扩上下文，并 clamp 到 `[0, 1]`。
+///
+/// - 自动修正反向框（`x1 > x2` / `y1 > y2`）；
+/// - `pad_ratio <= 0` 或非有限数时不外扩（仅归一化并夹紧）；
+/// - 整图框 `(0, 0, 1, 1)` 外扩后仍为 `(0, 0, 1, 1)`。
+pub fn expand_bbox_with_context(bbox: BBox, pad_ratio: f32) -> BBox {
     let x1 = bbox.x1.min(bbox.x2).clamp(0.0, 1.0);
     let y1 = bbox.y1.min(bbox.y2).clamp(0.0, 1.0);
     let x2 = bbox.x2.max(bbox.x1).clamp(0.0, 1.0);
     let y2 = bbox.y2.max(bbox.y1).clamp(0.0, 1.0);
+    let ratio = if pad_ratio.is_finite() {
+        pad_ratio.max(0.0)
+    } else {
+        0.0
+    };
+    let dx = (x2 - x1) * ratio;
+    let dy = (y2 - y1) * ratio;
+    BBox::new(
+        (x1 - dx).clamp(0.0, 1.0),
+        (y1 - dy).clamp(0.0, 1.0),
+        (x2 + dx).clamp(0.0, 1.0),
+        (y2 + dy).clamp(0.0, 1.0),
+    )
+}
+
+/// 计算归一化主体框在 `img_w × img_h` 图像上的像素宽高 `(w, h)`（不含上下文外扩）。
+pub fn crop_pixel_dimensions(img_w: u32, img_h: u32, bbox: BBox) -> (u32, u32) {
+    if img_w == 0 || img_h == 0 {
+        return (0, 0);
+    }
+    let x1 = bbox.x1.min(bbox.x2).clamp(0.0, 1.0);
+    let y1 = bbox.y1.min(bbox.y2).clamp(0.0, 1.0);
+    let x2 = bbox.x2.max(bbox.x1).clamp(0.0, 1.0);
+    let y2 = bbox.y2.max(bbox.y1).clamp(0.0, 1.0);
+    let w = ((x2 - x1) * img_w as f32).round() as u32;
+    let h = ((y2 - y1) * img_h as f32).round() as u32;
+    (w, h)
+}
+
+/// 判断主体框在源图上的像素短边是否小于 `min_short_side`（按外扩前原始框计算）。
+pub fn is_crop_too_small(img_w: u32, img_h: u32, bbox: BBox, min_short_side: u32) -> bool {
+    let (w, h) = crop_pixel_dimensions(img_w, img_h, bbox);
+    w.min(h) < min_short_side
+}
+
+/// RGB 图 → 外扩 15% 上下文裁片 → 追加 `[3, 224, 224]` f32 到 `out`（squash + Lanczos3 + CLIP 归一化）。
+fn preprocess_into(img: &DynamicImage, bbox: BBox, out: &mut Vec<f32>) {
+    let (orig_w, orig_h) = img.dimensions();
+    let expanded = expand_bbox_with_context(bbox, DEFAULT_CONTEXT_PAD_RATIO);
+    let x1 = expanded.x1;
+    let y1 = expanded.y1;
+    let x2 = expanded.x2;
+    let y2 = expanded.y2;
     let cx1 = ((x1 * orig_w as f32).floor() as u32).min(orig_w.saturating_sub(1));
     let cy1 = ((y1 * orig_h as f32).floor() as u32).min(orig_h.saturating_sub(1));
     let cx2 = ((x2 * orig_w as f32).ceil() as u32).max(cx1 + 1).min(orig_w.max(1));
@@ -428,17 +606,19 @@ fn preprocess(img: &DynamicImage, bbox: BBox) -> Vec<f32> {
     let resized = image::imageops::resize(&cropped, SZ as u32, SZ as u32, FilterType::Lanczos3);
 
     let plane = SZ * SZ;
-    let mut out = vec![0f32; 3 * plane];
+    let base = out.len();
+    out.resize(base + 3 * plane, 0.0);
     for (i, px) in resized.pixels().enumerate() {
         for c in 0..3 {
-            out[c * plane + i] = (px[c] as f32 / 255.0 - MEAN[c]) / STD[c];
+            out[base + c * plane + i] = (px[c] as f32 / 255.0 - MEAN[c]) / STD[c];
         }
     }
-    out
 }
 
 /// 逐块 sgemm：feats [n, DIM] × emb [DIM, cols] → 每行 top-k 余弦，按分数升序（末尾最好）。
 ///
+/// `allowed` 为可选地区过滤掩码（长度 = `cols`）：`Some` 时在 top-k 筛选内层直接跳过
+/// `!mask[col]`，零矩阵拷贝、原始列号天然不变。
 /// 检索是**内存带宽**瓶颈不是算力瓶颈（实测全量 851968 类 16ms/图，名录子集约 2ms/图）。
 fn rank(
     feats: &[f32],
@@ -446,8 +626,12 @@ fn rank(
     dim: usize,
     cols: usize,
     topk: usize,
+    allowed: Option<&[bool]>,
 ) -> Vec<Vec<(f32, u32)>> {
     assert_eq!(feats.len() % dim, 0, "特征数不是 DIM 的整数倍");
+    if let Some(mask) = allowed {
+        assert_eq!(mask.len(), cols, "地区过滤掩码长度与列数不一致");
+    }
     let n = feats.len() / dim;
     let mut best: Vec<Vec<(f32, u32)>> = vec![Vec::with_capacity(topk + 1); n];
     let mut scores = vec![0f32; n * CLASS_CHUNK.min(cols)];
@@ -474,14 +658,29 @@ fn rank(
             );
         }
         for (i, row) in best.iter_mut().enumerate() {
-            for (j, &s) in scores[i * cn..(i + 1) * cn].iter().enumerate() {
-                if row.len() == topk && s <= row[0].0 {
-                    continue;
+            let row_scores = &scores[i * cn..(i + 1) * cn];
+            if let Some(mask) = allowed {
+                let chunk_mask = &mask[start..start + cn];
+                for (j, (&s, &ok)) in row_scores.iter().zip(chunk_mask.iter()).enumerate() {
+                    if !ok || (row.len() == topk && s <= row[0].0) {
+                        continue;
+                    }
+                    let pos = row.partition_point(|&(v, _)| v < s);
+                    row.insert(pos, (s, (start + j) as u32));
+                    if row.len() > topk {
+                        row.remove(0);
+                    }
                 }
-                let pos = row.partition_point(|&(v, _)| v < s);
-                row.insert(pos, (s, (start + j) as u32));
-                if row.len() > topk {
-                    row.remove(0);
+            } else {
+                for (j, &s) in row_scores.iter().enumerate() {
+                    if row.len() == topk && s <= row[0].0 {
+                        continue;
+                    }
+                    let pos = row.partition_point(|&(v, _)| v < s);
+                    row.insert(pos, (s, (start + j) as u32));
+                    if row.len() > topk {
+                        row.remove(0);
+                    }
                 }
             }
         }
@@ -598,11 +797,32 @@ mod tests {
         emb[2] = 1.0;
         emb[7] = 1.0;
 
-        let best = rank(&feats, &emb, dim, 4, TOPK);
+        let best = rank(&feats, &emb, dim, 4, TOPK, None);
         assert_eq!(best[0].len(), 4);
         assert_eq!(*best[0].last().unwrap(), (1.0, 2));
         assert_eq!(*best[1].last().unwrap(), (1.0, 3));
         assert!(best[0].windows(2).all(|w| w[0].0 <= w[1].0), "top-k 应升序");
+    }
+
+    #[test]
+    fn test_rank_respects_allowed_mask_and_preserves_original_col_indices() {
+        // 4 类：列 2 分数最高 (1.0)，列 1 次高 (0.8)，列 3 第三 (0.5)，列 0 最低 (0.1)
+        let dim = DIM;
+        let mut feats = vec![0f32; dim];
+        feats[0] = 1.0;
+        let mut emb = vec![0f32; dim * 4];
+        emb[0] = 0.1;
+        emb[1] = 0.8;
+        emb[2] = 1.0;
+        emb[3] = 0.5;
+
+        // 屏蔽列 2（模拟外省鸟种被地区掩码排除）→ top-1 应落到原始列 1，且返回原始列号
+        let mask = [true, true, false, true];
+        let best = rank(&feats, &emb, dim, 4, TOPK, Some(&mask));
+        assert_eq!(best[0].len(), 3);
+        assert_eq!(*best[0].last().unwrap(), (0.8, 1));
+        assert_eq!(best[0][1], (0.5, 3));
+        assert_eq!(best[0][0], (0.1, 0));
     }
 
     #[test]
@@ -615,7 +835,7 @@ mod tests {
         for c in 0..cols {
             emb[c] = 1.0;
         }
-        let best = rank(&feats, &emb, dim, cols, TOPK);
+        let best = rank(&feats, &emb, dim, cols, TOPK, None);
         assert_eq!(best[0].len(), TOPK);
     }
 
@@ -654,7 +874,6 @@ mod tests {
 
     #[test]
     fn test_build_region_filter_semantics() {
-        let dim = 4;
         let mk = |path: Vec<String>| (path, String::new());
         // 0: 鸟A 有数据且在本省 → 允许；1: 鸟B 有数据但不在本省 → 排除；
         // 2: 鸟C 无数据（盲区）→ 允许；3: 非鸟（植物）→ 恒允许
@@ -673,41 +892,23 @@ mod tests {
             "GenusB spB".into(),
             HashMap::from([("云南省".to_string(), 2u32)]),
         );
-        // emb 是 [dim, cols] 行优先：emb[d * 4 + c] = (d+1)*10 + c，
-        // 每个 (维度,列) 取值唯一，能精确验证列搬运的布局（第一版转置着抄的病根）。
-        let mut emb = vec![0f32; dim * 4];
-        for d in 0..dim {
-            for c in 0..4 {
-                emb[d * 4 + c] = ((d + 1) * 10 + c) as f32;
-            }
-        }
 
         // 浙江省：允许 0（A 在本省）/ 2（C 无数据）/ 3（非鸟），排除 1（B 不在本省）
-        let f = build_region_filter("浙江省", &labels, &regions, &emb, dim, 4).unwrap();
-        assert_eq!(f.col_indices, vec![0, 2, 3]);
+        let f = build_region_filter("浙江省", &labels, &regions).unwrap();
+        assert_eq!(f.allowed, vec![true, false, true, true]);
         assert_eq!(f.active_cols(), 3);
-        // 子矩阵是 [dim, 3] 行优先：emb_sub[d * 3 + sub_c] == emb[d * 4 + col_indices[sub_c]]
-        assert_eq!(f.emb_sub.len(), dim * 3);
-        for (sub_c, &orig_c) in f.col_indices.iter().enumerate() {
-            for d in 0..dim {
-                assert_eq!(
-                    f.emb_sub[d * 3 + sub_c],
-                    emb[d * 4 + orig_c as usize],
-                    "子矩阵布局错：d={d} sub_c={sub_c} orig_c={orig_c}"
-                );
-            }
-        }
 
         // 空地区（全国）→ 无过滤
-        assert!(build_region_filter("", &labels, &regions, &emb, dim, 4).is_none());
-        assert!(build_region_filter("   ", &labels, &regions, &emb, dim, 4).is_none());
+        assert!(build_region_filter("", &labels, &regions).is_none());
+        assert!(build_region_filter("   ", &labels, &regions).is_none());
 
         // 地区数据全空（盲区）→ 全部允许 → None（回落无过滤，不给空候选）
-        assert!(build_region_filter("浙江省", &labels, &HashMap::new(), &emb, dim, 4).is_none());
+        assert!(build_region_filter("浙江省", &labels, &HashMap::new()).is_none());
 
-        // 有数据但目标省一个都不中，且还有非鸟列 → 仍产生过滤（只留非鸟）
-        let f2 = build_region_filter("西藏自治区", &labels, &regions, &emb, dim, 4).unwrap();
-        assert_eq!(f2.col_indices, vec![2, 3]); // C（盲区）+ 非鸟
+        // 有数据但目标省一个都不中，且还有非鸟列 → 仍产生过滤（只留非鸟与盲区）
+        let f2 = build_region_filter("西藏自治区", &labels, &regions).unwrap();
+        assert_eq!(f2.allowed, vec![false, false, true, true]);
+        assert_eq!(f2.active_cols(), 2);
     }
 
     #[test]
@@ -720,15 +921,155 @@ mod tests {
             "Pica pica".to_string(),
             HashMap::from([("浙江省".to_string(), 1u32)]),
         );
-        let emb = vec![0f32; 768 * 1];
         // 非鸟列不存在，只此一列是鸟且在本省 → 全部允许 → None
-        assert!(build_region_filter("浙江省", &labels, &regions, &emb, 768, 1).is_none());
+        assert!(build_region_filter("浙江省", &labels, &regions).is_none());
         // 同名键在别省 → 排除唯一一列 → 全排除 → None（保守回退）
         let mut regions2 = HashMap::new();
         regions2.insert(
             "Pica pica".to_string(),
             HashMap::from([("云南省".to_string(), 5u32)]),
         );
-        assert!(build_region_filter("浙江省", &labels, &regions2, &emb, 768, 1).is_none());
+        assert!(build_region_filter("浙江省", &labels, &regions2).is_none());
+    }
+
+    #[test]
+    fn test_expand_bbox_with_context_center_edge_and_full_frame() {
+        // 居中框 (0.2, 0.3) -> (0.4, 0.5)，宽高均为 0.2，四边各外扩 15% = 0.03
+        let expanded = expand_bbox_with_context(BBox::new(0.2, 0.3, 0.4, 0.5), DEFAULT_CONTEXT_PAD_RATIO);
+        assert!((expanded.x1 - 0.17).abs() < 1e-6);
+        assert!((expanded.y1 - 0.27).abs() < 1e-6);
+        assert!((expanded.x2 - 0.43).abs() < 1e-6);
+        assert!((expanded.y2 - 0.53).abs() < 1e-6);
+
+        // 贴边框：外扩后严格 clamp 到 [0, 1]
+        let edge = expand_bbox_with_context(BBox::new(0.01, 0.85, 0.21, 0.99), DEFAULT_CONTEXT_PAD_RATIO);
+        assert_eq!(edge.x1, 0.0);
+        assert_eq!(edge.y2, 1.0);
+        assert!((edge.x2 - 0.24).abs() < 1e-6);
+        assert!((edge.y1 - (0.85 - 0.14 * 0.15)).abs() < 1e-6);
+
+        // 整图框外扩仍为整图
+        let full = expand_bbox_with_context(BBox::new(0.0, 0.0, 1.0, 1.0), DEFAULT_CONTEXT_PAD_RATIO);
+        assert_eq!(full, BBox::new(0.0, 0.0, 1.0, 1.0));
+
+        // 零比例 / 负比例 / NaN：不外扩
+        let raw = BBox::new(0.2, 0.2, 0.6, 0.6);
+        assert_eq!(expand_bbox_with_context(raw, 0.0), raw);
+        assert_eq!(expand_bbox_with_context(raw, -0.5), raw);
+        assert_eq!(expand_bbox_with_context(raw, f32::NAN), raw);
+    }
+
+    #[test]
+    fn test_is_crop_too_small_thresholds_and_flock_small_bird() {
+        // 2048×1365 源图上，占 2% 宽 × 2.5% 高的远处小鸟（~41×34 px）：
+        // 在默认 32px 阈值下应放行，不会被误拒
+        let flock_bird = BBox::new(0.50, 0.50, 0.52, 0.525);
+        assert_eq!(crop_pixel_dimensions(2048, 1365, flock_bird), (41, 34));
+        assert!(!is_crop_too_small(2048, 1365, flock_bird, DEFAULT_MIN_CROP_SHORT_SIDE));
+
+        // 短边恰好 = 32px（边界）：放行
+        let exact_32 = BBox::new(0.0, 0.0, 32.0 / 2048.0, 64.0 / 1365.0);
+        assert!(!is_crop_too_small(2048, 1365, exact_32, DEFAULT_MIN_CROP_SHORT_SIDE));
+
+        // 短边 31px（< 32px）：触发小裁片保护
+        let tiny_31 = BBox::new(0.0, 0.0, 31.0 / 2048.0, 64.0 / 1365.0);
+        assert!(is_crop_too_small(2048, 1365, tiny_31, DEFAULT_MIN_CROP_SHORT_SIDE));
+
+        // 细长框：长边很大（200px）但短边仅 20px → 仍判定过小
+        let thin = BBox::new(0.1, 0.1, 0.1 + 200.0 / 2048.0, 0.1 + 20.0 / 1365.0);
+        assert!(is_crop_too_small(2048, 1365, thin, DEFAULT_MIN_CROP_SHORT_SIDE));
+
+        // 零尺寸图或退化框 → 判定过小；阈值为 0 → 不拦截
+        assert!(is_crop_too_small(0, 0, flock_bird, DEFAULT_MIN_CROP_SHORT_SIDE));
+        assert!(is_crop_too_small(2048, 1365, BBox::new(0.5, 0.5, 0.5, 0.5), DEFAULT_MIN_CROP_SHORT_SIDE));
+        assert!(!is_crop_too_small(2048, 1365, tiny_31, 0));
+    }
+
+    #[test]
+    fn test_preprocess_into_uses_context_expansion_and_keeps_224_shape() {
+        // 构造中心 100×100 纯白、四周纯黑的 200×200 图；
+        // 对中心白块 (0.25..0.75) 做预处理，因外扩 15% 会带入周边黑色像素，
+        // 输出的归一化均值应显著低于纯白（证明单框与批量共用的 preprocess_into 已启用扩边）。
+        let img = DynamicImage::ImageRgb8(RgbImage::from_fn(200, 200, |x, y| {
+            if (50..150).contains(&x) && (50..150).contains(&y) {
+                image::Rgb([255, 255, 255])
+            } else {
+                image::Rgb([0, 0, 0])
+            }
+        }));
+        let mut out = Vec::new();
+        preprocess_into(&img, BBox::new(0.25, 0.25, 0.75, 0.75), &mut out);
+        assert_eq!(out.len(), 3 * SZ * SZ);
+        // 纯白在 R 通道归一化值为 (1.0 - MEAN[0]) / STD[0] ≈ 1.93
+        let white_r = (1.0 - MEAN[0]) / STD[0];
+        let min_r = out[..SZ * SZ].iter().copied().fold(f32::INFINITY, f32::min);
+        assert!(
+            min_r < white_r - 1.0,
+            "外扩 15% 上下文应带入周边黑色背景像素，实际 min_r={min_r}, white_r={white_r}"
+        );
+    }
+
+    /// #[ignore] 实测 models/bioclip2_model_int8.onnx 动态 batch 支持与数值一致性。
+    #[test]
+    #[ignore]
+    fn test_real_bioclip_dynamic_batch() {
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let workspace_root = manifest_dir.parent().unwrap().parent().unwrap();
+        let model = workspace_root.join("models").join(MODEL_FILE);
+        let taxon_dir = workspace_root.join("data").join("taxon");
+        if !model.exists() || !taxon_dir.join(EMB_NPY).exists() {
+            eprintln!("SKIP: 缺少 BioCLIP 资产");
+            return;
+        }
+        let session = Session::builder().unwrap().commit_from_file(&model).unwrap();
+        let assets = BioClipAssets::load(&taxon_dir).unwrap();
+        let mut clf = BioClipClassifier::new(session, assets);
+
+        let img = DynamicImage::ImageRgb8(RgbImage::from_fn(400, 300, |x, y| {
+            image::Rgb([(x % 256) as u8, (y % 256) as u8, ((x + y) % 256) as u8])
+        }));
+        let bboxes = [
+            BBox::new(0.0, 0.0, 0.5, 0.5),
+            BBox::new(0.25, 0.25, 0.75, 0.75),
+            BBox::new(0.5, 0.5, 1.0, 1.0),
+        ];
+
+        // 先预热一次排除首次 ORT 内存池分配干扰
+        let _ = clf.embed(&img, bboxes[0]).unwrap();
+
+        // 直接测 run_embed_batch（不走回退）确认模型本身支持动态 batch
+        let mut batch_data = Vec::with_capacity(bboxes.len() * 3 * SZ * SZ);
+        for &b in &bboxes {
+            preprocess_into(&img, b, &mut batch_data);
+        }
+        let t0 = std::time::Instant::now();
+        let batched = clf.run_embed_batch(bboxes.len(), batch_data);
+        let t_batch = t0.elapsed();
+        eprintln!("run_embed_batch(B=3) result={:?} elapsed={t_batch:?}", batched.as_ref().map(|v| v.len()));
+        let batched = batched.expect("bioclip2_model_int8.onnx 批量推理应成功");
+        assert_eq!(batched.len(), 3);
+
+        // 与逐框 embed 对比数值一致性与耗时
+        let t1 = std::time::Instant::now();
+        let mut singles = Vec::new();
+        for &b in &bboxes {
+            singles.push(clf.embed(&img, b).unwrap());
+        }
+        let t_single = t1.elapsed();
+        eprintln!("single loop (3x B=1) elapsed={t_single:?}");
+        for i in 0..bboxes.len() {
+            let max_diff = singles[i]
+                .iter()
+                .zip(batched[i].iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            let cos: f32 = singles[i]
+                .iter()
+                .zip(batched[i].iter())
+                .map(|(a, b)| a * b)
+                .sum();
+            eprintln!("  box {i}: max_abs_diff={max_diff:.6}, cos_sim={cos:.6}");
+            assert!(cos > 0.99, "批量与单框特征余弦相似度过低: {cos}");
+        }
     }
 }

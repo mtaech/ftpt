@@ -15,14 +15,16 @@ Photo Tool (ftpt) — 第三方组件与资产声明
    https://doi.org/10.5281/zenodo.15644363
    本程序使用的是官方权重的 int8 量化导出，未修改权重内容。
 
-2. models/org_det.onnx — YOLOE-26s-seg（开放词表通用主体检测）
-   来源：Ultralytics YOLOE（https://github.com/ultralytics/ultralytics）
+2. models/org_det.onnx — YOLOv8s-OIV7（OpenImages V7 601 类通用生物检测）
+   models/bird_det.onnx — YOLO11s COCO（专职鸟类/哺乳动物高召回检测）
+   来源：Ultralytics（https://github.com/ultralytics/ultralytics）
    许可：**AGPL-3.0**（或 Ultralytics 商业许可）。完整许可文本见 LICENSE-AGPL-3.0.txt。
+   两者均使用官方预训练权重直接导出 ONNX，未修改权重内容。
    **这意味着什么（本项目是开源、不收费，所以不构成障碍，但要知道边界）**：
    AGPL 是 **copyleft（传染性）** 许可，不是「非商业」限制——免不免费与它无关。
    它的实际要求是：**分发**包含 AGPL 组件的软件时，必须① 以 AGPL-3.0 授权整个组合作品、
    ② 向接收者提供完整对应源码、③ 附上许可文本。本项目代码本来就公开、不收费，
-   这条已满足；所以**发布包含 org_det.onnx 的包时，该包整体按 AGPL-3.0 分发，
+   这条已满足；所以**发布包含 org_det.onnx / bird_det.onnx 的包时，该包整体按 AGPL-3.0 分发，
    仓库自身的文件仍按 MIT 授权**（MIT 与 AGPL 兼容，允许被并入 AGPL 作品）。
    唯一实质影响：别人不能把你这份代码连同该权重搬进闭源产品。若想彻底避开，
    可换一个许可宽松的检测模型；若想简单，也可把整个仓库改成 AGPL-3.0。
