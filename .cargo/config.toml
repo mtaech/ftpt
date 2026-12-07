@@ -4,7 +4,7 @@
 #   前台一旦需要 CPU/磁盘就优先得到；对构建只是变慢，不会失败。
 # 只想要完全不限速时：cargo build -j 16（或临时注释掉这两行）。
 [build]
-jobs = 8
+jobs = 4
 rustc-wrapper = "scripts/nice-rustc.sh"
 
 [target.x86_64-unknown-linux-gnu]

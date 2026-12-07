@@ -126,15 +126,134 @@ pub struct Capture {
     pub primary_index: usize,
 }
 
-/// 多主体识别摘要：一个识别主体的轻量展示信息（UI 用，与 Recognition.subjects 对应）。
+/// 识别候选摘要（UI 展示与校核台改判列表用，与 `TaxonCandidate` 对应）。
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaxonCandidateSummary {
+    /// 候选展示名（有物种名用 `TaxonMatch::display_name()`，未映射用「类别 #N」）
+    pub display_name: String,
+    /// 候选学名（双行展示/名录对照用；未映射时为空串）
+    #[serde(default)]
+    pub latin_name: String,
+    /// 候选相似度（余弦相似度 × 100，0–100）
+    pub confidence: Option<f32>,
+}
+
+impl TaxonCandidateSummary {
+    /// 从完整候选构造轻量摘要（与 `CaptureMeta::enrich_with_recognition` 统一口径）。
+    pub fn from_candidate(c: &TaxonCandidate) -> Self {
+        let display_name = c
+            .taxon
+            .as_ref()
+            .map(|t| t.display_name())
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| format!("类别 #{}", c.class_index));
+        let latin_name = c
+            .taxon
+            .as_ref()
+            .map(|t| t.latin_name.clone())
+            .unwrap_or_default();
+        Self {
+            display_name,
+            latin_name,
+            confidence: Some(c.confidence),
+        }
+    }
+}
+
+/// 多主体识别摘要：一个识别主体的轻量展示与校核信息（UI 用，与 `Recognition.subjects` 对应）。
 #[cfg_attr(feature = "specta", derive(specta::Type))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SubjectSummary {
-    /// 主体展示名（有中文名用中文名，否则学名）
+    /// 主体序号（与 `SubjectRecognition.index` 对应，0 = 主主体）
+    #[serde(default)]
+    pub index: u32,
+    /// 主体展示名（有中文名用中文名，否则学名；无结论为 "<未识别>"）
     pub display_name: String,
-    /// 主体相似度（余弦相似度 × 100，0–100）
+    /// 主体学名（双行展示/名录对照用；无物种结论时为空串）
+    #[serde(default)]
+    pub latin_name: String,
+    /// 主体相似度（余弦相似度 × 100，0–100；人工手定或失败为 None）
     pub confidence: Option<f32>,
+    /// 主体检测框（归一化 0–1，全框渲染与点击选中用）
+    #[serde(default = "BBox::full")]
+    pub bbox: BBox,
+    /// 主体结论来源（自动识别 / 框选补充 / 候选改判 / 名录手定）
+    #[serde(default)]
+    pub source: SubjectSource,
+    /// 人工确认标记（已确认的主体不进待复核队列）
+    #[serde(default)]
+    pub verified: bool,
+    /// 失败阶段（None = 有结论）
+    #[serde(default)]
+    pub failure: RecognitionFailureStage,
+    /// Top-1 与 Top-2 的相似度间隔（无候选或无 Top-1 为 None）
+    #[serde(default)]
+    pub gap_to_runner_up: Option<f32>,
+    /// 备选候选摘要（与 `SubjectRecognition.candidates` 同序，校核台 1–5 改判用）
+    #[serde(default)]
+    pub candidates: Vec<TaxonCandidateSummary>,
+}
+
+impl Default for SubjectSummary {
+    fn default() -> Self {
+        Self {
+            index: 0,
+            display_name: String::new(),
+            latin_name: String::new(),
+            confidence: None,
+            bbox: BBox::full(),
+            source: SubjectSource::Auto,
+            verified: false,
+            failure: RecognitionFailureStage::None,
+            gap_to_runner_up: None,
+            candidates: Vec::new(),
+        }
+    }
+}
+
+impl SubjectSummary {
+    /// 判断该主体是否需要人工复核（§4.3 分诊规则）：
+    /// - 已人工确认（`verified == true`）→ 无需复核；
+    /// - 存在失败阶段（`failure != None`）→ 需复核；
+    /// - 相似度低于 `confidence_threshold` → 需复核；
+    /// - `gap_threshold > 0` 且 Top-1/Top-2 间隔低于 `gap_threshold` → 需复核。
+    pub fn needs_review(&self, confidence_threshold: f32, gap_threshold: f32) -> bool {
+        subject_needs_review(
+            self.verified,
+            self.failure,
+            self.confidence,
+            self.gap_to_runner_up,
+            confidence_threshold,
+            gap_threshold,
+        )
+    }
+}
+
+/// 主体复核判定纯逻辑（`SubjectSummary` 与 `SubjectRecognition` 共用，单一真源）。
+fn subject_needs_review(
+    verified: bool,
+    failure: RecognitionFailureStage,
+    confidence: Option<f32>,
+    gap: Option<f32>,
+    confidence_threshold: f32,
+    gap_threshold: f32,
+) -> bool {
+    if verified {
+        return false;
+    }
+    if failure != RecognitionFailureStage::None {
+        return true;
+    }
+    if confidence.is_some_and(|c| c < confidence_threshold) {
+        return true;
+    }
+    if gap_threshold > 0.0 && gap.is_some_and(|g| g < gap_threshold) {
+        return true;
+    }
+    false
 }
 
 /// 发送到前端的拍摄摘要（轻量，不含完整 SourceFile）
@@ -184,8 +303,8 @@ pub struct CaptureMeta {
     /// 识别失败阶段（None = 没有失败 / 没有记录）。信息栏据此把失败原因说成人话
     pub failure_stage: Option<RecognitionFailureStage>,
     /// 最接近的候选（最多 3 个，与 Top-1 一起构成「相似度 + 间隔」判据的上下文）。
-    /// 识别失败或需复核时信息栏展示；复用 SubjectSummary（名字 + 相似度）避免再造一个同形结构。
-    pub candidates: Vec<SubjectSummary>,
+    /// 识别失败或需复核时信息栏展示。
+    pub candidates: Vec<TaxonCandidateSummary>,
     // --- 调整标记（从 folder_db adjustments 表回填；网格/胶片条「已调整」徽标用） ---
     /// 是否存在**非中性**调整参数（显式写全零行 = 已复位，不算「已调整」）
     pub has_adjustments: bool,
@@ -316,11 +435,35 @@ impl CaptureMeta {
         self.keywords = keywords.to_vec();
     }
 
-    /// 填充识别摘要字段（由调用方负责从文件夹数据目录读取 Recognition）
+    /// 填充识别摘要字段（由调用方负责从文件夹数据目录读取 Recognition）。
+    ///
+    /// 单一真源口径：
+    /// - 顶层物种优先取 `recognition.taxon`，若为 None 则回退到首个无失败且有结论的
+    ///   主体（旧数据或框选追加场景下避免顶层为空导致 UI 显示「无记录」）；
+    /// - 展示名统一用 `TaxonMatch::display_name()`（无中文名回落学名，空串归一为 None）；
+    /// - 回退到主体时，`taxon_confidence` 与 `taxon_gap` 同步取该回退主体的值。
     pub fn enrich_with_recognition(&mut self, recognition: &Recognition) {
-        self.taxon_name = recognition.taxon.as_ref().map(|t| t.cn_name.clone());
-        self.taxon_confidence = recognition.confidence;
-        self.taxon_gap = gap_to_runner_up(recognition.confidence, &recognition.candidates);
+        let fallback_subject = if recognition.taxon.is_none() {
+            recognition
+                .subjects
+                .iter()
+                .find(|s| s.failure == RecognitionFailureStage::None && s.taxon.is_some())
+        } else {
+            None
+        };
+        let primary_taxon = recognition
+            .taxon
+            .as_ref()
+            .or_else(|| fallback_subject.and_then(|s| s.taxon.as_ref()));
+        self.taxon_name = primary_taxon
+            .map(|t| t.display_name())
+            .filter(|name| !name.is_empty());
+        let (confidence, candidates_for_gap) = match fallback_subject {
+            Some(subj) => (subj.confidence, subj.candidates.as_slice()),
+            None => (recognition.confidence, recognition.candidates.as_slice()),
+        };
+        self.taxon_confidence = confidence;
+        self.taxon_gap = gap_to_runner_up(confidence, candidates_for_gap);
         self.recognition_status = Some(recognition.status);
         self.taxon_bbox = recognition.bbox;
         // 失败原因与最接近候选：信息栏要显示「失败阶段中文 + 候选」，不接线的话这两项
@@ -330,31 +473,119 @@ impl CaptureMeta {
             .candidates
             .iter()
             .take(3)
-            .map(|c| SubjectSummary {
-                // 候选可能没落到物种上（taxon = None）→ 用原始类别号当占位名
-                display_name: c
-                    .taxon
-                    .as_ref()
-                    .map(|t| t.display_name())
-                    .unwrap_or_else(|| format!("类别 #{}", c.class_index)),
-                confidence: Some(c.confidence),
-            })
+            .map(TaxonCandidateSummary::from_candidate)
             .collect();
         // 多主体：有 subjects 用 subjects；旧数据（空）以顶层字段退化为单主体
         self.subjects = if recognition.subjects.is_empty() {
-            recognition.taxon.as_ref().map(|t| {
-                vec![SubjectSummary {
-                    display_name: t.display_name(),
-                    confidence: recognition.confidence,
-                }]
-            }).unwrap_or_default()
+            recognition
+                .taxon
+                .as_ref()
+                .map(|t| {
+                    let display = t.display_name();
+                    vec![SubjectSummary {
+                        index: 0,
+                        display_name: if display.is_empty() {
+                            "<未识别>".to_string()
+                        } else {
+                            display
+                        },
+                        latin_name: t.latin_name.clone(),
+                        confidence: recognition.confidence,
+                        bbox: recognition.bbox.unwrap_or_else(BBox::full),
+                        source: SubjectSource::Auto,
+                        verified: false,
+                        failure: recognition.failure_stage,
+                        gap_to_runner_up: gap_to_runner_up(
+                            recognition.confidence,
+                            &recognition.candidates,
+                        ),
+                        candidates: recognition
+                            .candidates
+                            .iter()
+                            .map(TaxonCandidateSummary::from_candidate)
+                            .collect(),
+                    }]
+                })
+                .unwrap_or_default()
         } else {
-            recognition.subjects.iter().map(|s| SubjectSummary {
-                display_name: s.taxon.as_ref().map(|t| t.display_name())
-                    .unwrap_or_else(|| "<未识别>".to_string()),
-                confidence: s.confidence,
-            }).collect()
+            recognition
+                .subjects
+                .iter()
+                .map(|s| SubjectSummary {
+                    index: s.index,
+                    display_name: s
+                        .taxon
+                        .as_ref()
+                        .map(|t| t.display_name())
+                        .filter(|name| !name.is_empty())
+                        .unwrap_or_else(|| "<未识别>".to_string()),
+                    latin_name: s
+                        .taxon
+                        .as_ref()
+                        .map(|t| t.latin_name.clone())
+                        .unwrap_or_default(),
+                    confidence: s.confidence,
+                    bbox: s.bbox,
+                    source: s.source,
+                    verified: s.verified,
+                    failure: s.failure,
+                    gap_to_runner_up: gap_to_runner_up(s.confidence, &s.candidates),
+                    candidates: s
+                        .candidates
+                        .iter()
+                        .map(TaxonCandidateSummary::from_candidate)
+                        .collect(),
+                })
+                .collect()
         };
+    }
+
+    /// 统计本张照片中需要复核的主体数量（§6.2 状态栏汇总用）。
+    pub fn needs_review_count(&self, confidence_threshold: f32, gap_threshold: f32) -> usize {
+        self.subjects
+            .iter()
+            .filter(|s| s.needs_review(confidence_threshold, gap_threshold))
+            .count()
+    }
+
+    /// 本张照片是否应进入「待复核主体」队列（§6.2）：
+    /// - 有主体列表时：任一主体满足 `SubjectSummary::needs_review`；
+    /// - 无主体列表时（旧数据失败行）：`recognition_status == Some(NeedsReview)`。
+    pub fn has_subject_needing_review(
+        &self,
+        confidence_threshold: f32,
+        gap_threshold: f32,
+    ) -> bool {
+        if !self.subjects.is_empty() {
+            self.subjects
+                .iter()
+                .any(|s| s.needs_review(confidence_threshold, gap_threshold))
+        } else {
+            self.recognition_status == Some(RecognitionStatus::NeedsReview)
+        }
+    }
+
+    /// 本张照片未确认主体中的最低相似度（复核队列按「最可疑先看」升序排序用）。
+    /// 若存在未确认且无相似度的失败主体返回 `Some(-1.0)` 排在最前；全已确认或无主体返回 `None`。
+    pub fn min_unverified_confidence(&self) -> Option<f32> {
+        let mut min: Option<f32> = None;
+        for s in &self.subjects {
+            if s.verified {
+                continue;
+            }
+            let val = if s.failure != RecognitionFailureStage::None {
+                -1.0
+            } else if let Some(c) = s.confidence {
+                c
+            } else {
+                continue;
+            };
+            min = Some(match min {
+                Some(cur) => cur.min(val),
+                None => val,
+            });
+        }
+        min
     }
 }
 
@@ -441,6 +672,35 @@ pub enum SortBy {
     FileSize,
     Rating,
     Modified,
+    /// 按全张未确认主体最低相似度升序（复核队列最可疑先看）
+    LowestConfidence,
+}
+
+impl SortBy {
+    /// 机器可读稳定标识（下拉/配置/日志共用）
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::FileName => "file_name",
+            Self::DateTaken => "date_taken",
+            Self::FileSize => "file_size",
+            Self::Rating => "rating",
+            Self::Modified => "modified",
+            Self::LowestConfidence => "lowest_confidence",
+        }
+    }
+
+    /// 从稳定标识解析排序方式
+    pub fn from_str(s: &str) -> Option<Self> {
+        match s {
+            "file_name" => Some(Self::FileName),
+            "date_taken" => Some(Self::DateTaken),
+            "file_size" => Some(Self::FileSize),
+            "rating" => Some(Self::Rating),
+            "modified" => Some(Self::Modified),
+            "lowest_confidence" => Some(Self::LowestConfidence),
+            _ => None,
+        }
+    }
 }
 
 
@@ -669,6 +929,32 @@ impl BBox {
     pub fn to_db_string(&self) -> String {
         format!("{},{},{},{}", self.x1, self.y1, self.x2, self.y2)
     }
+
+    /// 整图归一化框 `[0, 0, 1, 1]`
+    pub fn full() -> Self {
+        Self {
+            x1: 0.0,
+            y1: 0.0,
+            x2: 1.0,
+            y2: 1.0,
+        }
+    }
+
+    /// 归一化面积（退化框返回 0.0）
+    pub fn area(&self) -> f32 {
+        (self.x2 - self.x1).max(0.0) * (self.y2 - self.y1).max(0.0)
+    }
+
+    /// 两框交并比 IoU（0.0–1.0；并集面积 ≤ 0 时返回 0.0）
+    pub fn iou(&self, other: &BBox) -> f32 {
+        let ix1 = self.x1.max(other.x1);
+        let iy1 = self.y1.max(other.y1);
+        let ix2 = self.x2.min(other.x2);
+        let iy2 = self.y2.min(other.y2);
+        let inter = (ix2 - ix1).max(0.0) * (iy2 - iy1).max(0.0);
+        let union = self.area() + other.area() - inter;
+        if union <= 0.0 { 0.0 } else { inter / union }
+    }
 }
 
 /// 调整参数（参数化非破坏，ADR 0007）：per-capture，全零 = 无调整（短路现有渲染路径）。
@@ -756,8 +1042,9 @@ impl RecognitionStatus {
 
 /// 识别失败阶段
 #[cfg_attr(feature = "specta", derive(specta::Type))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RecognitionFailureStage {
+    #[default]
     None,
     Detection,
     Classification,
@@ -899,7 +1186,7 @@ pub fn gap_to_runner_up(top1: Option<f32>, candidates: &[TaxonCandidate]) -> Opt
 
 /// 一次识别的完整结果（不含路径；路径是持久化层的键）
 #[cfg_attr(feature = "specta", derive(specta::Type))]
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Recognition {
     pub status: RecognitionStatus,
@@ -922,6 +1209,22 @@ pub struct Recognition {
     pub subjects: Vec<SubjectRecognition>,
 }
 
+/// 主体结论来源（§5.1）：用于区分自动识别与人工结论，供重认保护（§5.2）使用。
+/// 纯枚举不加 rename（对齐 `RecognitionStatus` / `Rating` 约定）。
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SubjectSource {
+    /// 管线自动识别（默认；旧 JSON 缺键读回即此值）
+    #[default]
+    Auto,
+    /// 手动框选补充（`Recognition::append_subject` 写入）
+    ManualRegion,
+    /// 校核台从 Top-5 候选改判
+    Picked,
+    /// 名录搜索手动指定
+    Manual,
+}
+
 /// 一张照片里的一个识别主体（多主体数组元素）。
 #[cfg_attr(feature = "specta", derive(specta::Type))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -941,10 +1244,144 @@ pub struct SubjectRecognition {
     pub candidates: Vec<TaxonCandidate>,
     /// 该主体失败阶段（None = 有结论）
     pub failure: RecognitionFailureStage,
+    /// 主体结论来源（旧数据缺键回退 `Auto`）
+    #[serde(default)]
+    pub source: SubjectSource,
+    /// 人工确认标记（旧数据缺键回退 `false`；确认/改判/手定后置 `true`）
+    #[serde(default)]
+    pub verified: bool,
+}
+
+impl SubjectRecognition {
+    /// 是否属于受重认保护的人工主体（非自动来源或已人工确认，见 §5.2）。
+    pub fn is_human_protected(&self) -> bool {
+        self.source != SubjectSource::Auto || self.verified
+    }
+
+    /// 判断该主体是否需要人工复核（与 `SubjectSummary::needs_review` 同源）。
+    pub fn needs_review(&self, confidence_threshold: f32, gap_threshold: f32) -> bool {
+        let gap = gap_to_runner_up(self.confidence, &self.candidates);
+        subject_needs_review(
+            self.verified,
+            self.failure,
+            self.confidence,
+            gap,
+            confidence_threshold,
+            gap_threshold,
+        )
+    }
+}
+
+/// 重认保护合并的 IoU 命中阈值（§5.2）：新自动框与保留人工框 IoU ≥ 0.5 时丢弃新框。
+pub const MERGE_IOU_THRESHOLD: f32 = 0.5;
+
+/// 重认保护合并（§5.2 硬保证）：重跑自动识别时绝不冲掉人工结论。
+///
+/// 规则：
+/// 1. 保留旧记录中 `source != SubjectSource::Auto || verified` 的全部人工主体；
+/// 2. 新识别的 `Auto` 主体与任意保留人工主体 IoU ≥ 0.5 时丢弃（人工结论优先）；其余新主体并入；
+/// 3. 重新连续编号 `index = 0..`，顶层字段从 `subjects[0]` 同步回填，刷新 `recognized_at`，
+///    重新聚合 `RecognitionStatus`（无任何主体时保留 `new` 的状态与失败阶段，避免覆盖 `Assets` 等失败）。
+pub fn merge_recognition(old: Option<&Recognition>, mut new: Recognition) -> Recognition {
+    let mut merged: Vec<SubjectRecognition> = old
+        .map(|o| {
+            o.subjects
+                .iter()
+                .filter(|s| s.is_human_protected())
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let preserved_count = merged.len();
+    for subj in new.subjects.drain(..) {
+        let overlapped_manual = subj.source == SubjectSource::Auto
+            && merged[..preserved_count]
+                .iter()
+                .any(|kept| kept.bbox.iou(&subj.bbox) >= MERGE_IOU_THRESHOLD);
+        if !overlapped_manual {
+            merged.push(subj);
+        }
+    }
+
+    for (i, subj) in merged.iter_mut().enumerate() {
+        subj.index = i as u32;
+    }
+
+    if merged.is_empty() {
+        // 无任何保留或新增主体：保留 new 的原始状态/失败阶段（如 Assets / Detection）
+        new.recognized_at = chrono::Utc::now().to_rfc3339();
+        return new;
+    }
+
+    new.subjects = merged;
+    new.sync_top_level_and_status();
+    new.recognized_at = chrono::Utc::now().to_rfc3339();
+    new
 }
 
 impl Recognition {
-    /// 手动框选补充主体：把框选识别出的新主体追加进 subjects（漏检补充语义）。
+    /// 旧数据兜底：当 `subjects` 为空但顶层字段有内容时，先物化为 `subjects[0]`，
+    /// 避免在旧记录上追加或校核时丢失既有顶层结论。
+    fn ensure_subjects_materialized(&mut self) {
+        if self.subjects.is_empty()
+            && (self.taxon.is_some() || !self.candidates.is_empty() || self.bbox.is_some())
+        {
+            self.subjects.push(SubjectRecognition {
+                index: 0,
+                bbox: self.bbox.unwrap_or_else(BBox::full),
+                taxon: self.taxon.clone(),
+                class_index: self.class_index,
+                confidence: self.confidence,
+                candidates: self.candidates.clone(),
+                failure: self.failure_stage,
+                source: SubjectSource::Auto,
+                verified: false,
+            });
+        }
+    }
+
+    /// 顶层字段与整张状态单一真源同步：
+    /// - 顶层字段恒 = `subjects[0]`（若 `subjects` 为空则全部清空）；
+    /// - 任一主体 `failure == None` → `Confirmed(None)`；
+    /// - 全失败 → `NeedsReview(首个失败阶段)`；
+    /// - 无主体 → `Unrecognized(Detection)`。
+    fn sync_top_level_and_status(&mut self) {
+        if let Some(primary) = self.subjects.first().cloned() {
+            self.taxon = primary.taxon;
+            self.class_index = primary.class_index;
+            self.confidence = primary.confidence;
+            self.bbox = Some(primary.bbox);
+            self.candidates = primary.candidates;
+            if self
+                .subjects
+                .iter()
+                .any(|s| s.failure == RecognitionFailureStage::None)
+            {
+                self.status = RecognitionStatus::Confirmed;
+                self.failure_stage = RecognitionFailureStage::None;
+            } else {
+                self.status = RecognitionStatus::NeedsReview;
+                self.failure_stage = self
+                    .subjects
+                    .iter()
+                    .find(|s| s.failure != RecognitionFailureStage::None)
+                    .map(|s| s.failure)
+                    .unwrap_or(RecognitionFailureStage::Detection);
+            }
+        } else {
+            self.taxon = None;
+            self.class_index = None;
+            self.confidence = None;
+            self.bbox = None;
+            self.candidates.clear();
+            self.status = RecognitionStatus::Unrecognized;
+            self.failure_stage = RecognitionFailureStage::Detection;
+        }
+    }
+
+    /// 手动框选补充主体：把框选识别出的新主体追加进 subjects（漏检补充语义），
+    /// 自动标为 `SubjectSource::ManualRegion`。
     ///
     /// - 旧数据（subjects 空）先把顶层字段物化为「主主体」subject 0，再追加——
     ///   这样旧的识别结论不被覆盖，手动框选的成为补充主体
@@ -952,20 +1389,7 @@ impl Recognition {
     /// - 状态重新聚合：任一主体有结论（failure == None）→ Confirmed；全失败 → NeedsReview
     /// - recognized_at 刷新为当前时间
     pub fn append_subject(mut self, mut subject: SubjectRecognition) -> Recognition {
-        // 旧数据兜底：subjects 空时顶层字段就是唯一主体，先物化为 subject 0
-        if self.subjects.is_empty() {
-            if let Some(t) = self.taxon.clone() {
-                self.subjects.push(SubjectRecognition {
-                    index: 0,
-                    bbox: self.bbox.unwrap_or(BBox::new(0.0, 0.0, 1.0, 1.0)),
-                    taxon: Some(t),
-                    class_index: self.class_index,
-                    confidence: self.confidence,
-                    candidates: self.candidates.clone(),
-                    failure: RecognitionFailureStage::None,
-                });
-            }
-        }
+        self.ensure_subjects_materialized();
         let next_index = self
             .subjects
             .iter()
@@ -974,36 +1398,101 @@ impl Recognition {
             .map(|m| m + 1)
             .unwrap_or(0);
         subject.index = next_index;
+        subject.source = SubjectSource::ManualRegion;
         self.subjects.push(subject);
-        // 顶层字段恒 = 主主体（subjects[0]）：旧记录无结论且 subjects 为空时，subjects[0]
-        // 就是刚追加的这个主体——不同步的话顶层 taxon 永远是 None，而读侧（信息栏/网格）
-        // 只看顶层，于是状态已 Confirmed 却显示「无记录」（用户报过「框选识别出来了却不显示」）。
-        if let Some(primary) = self.subjects.first().cloned() {
-            self.taxon = primary.taxon;
-            self.class_index = primary.class_index;
-            self.confidence = primary.confidence;
-            self.bbox = Some(primary.bbox);
-            self.candidates = primary.candidates;
-        }
-        // 状态重新聚合：任一主体有结论 → Confirmed；否则 NeedsReview（首个失败阶段）
-        if self
-            .subjects
-            .iter()
-            .any(|s| s.failure == RecognitionFailureStage::None)
-        {
-            self.status = RecognitionStatus::Confirmed;
-            self.failure_stage = RecognitionFailureStage::None;
-        } else {
-            self.status = RecognitionStatus::NeedsReview;
-            self.failure_stage = self
-                .subjects
-                .iter()
-                .find(|s| s.failure != RecognitionFailureStage::None)
-                .map(|s| s.failure)
-                .unwrap_or(RecognitionFailureStage::Detection);
-        }
+        self.sync_top_level_and_status();
         self.recognized_at = chrono::Utc::now().to_rfc3339();
         self
+    }
+
+    /// 校核改判：把 `subject_index` 对应主体切换为 `candidates[candidate_idx]`，
+    /// 置 `source = Picked`、`verified = true`、同步顶层与状态。
+    /// 原 Top-1 若有物种结论与相似度会换回候选列表并按相似度降序排列，便于误点后切回。
+    /// 若主体不存在、候选越界或候选未映射到物种（`taxon == None`），返回 `false` 不做修改。
+    pub fn pick_subject_candidate(&mut self, subject_index: u32, candidate_idx: usize) -> bool {
+        self.ensure_subjects_materialized();
+        let Some(subj) = self.subjects.iter_mut().find(|s| s.index == subject_index) else {
+            return false;
+        };
+        if subj
+            .candidates
+            .get(candidate_idx)
+            .and_then(|c| c.taxon.as_ref())
+            .is_none()
+        {
+            return false;
+        }
+        let picked = subj.candidates.remove(candidate_idx);
+        if let (Some(old_taxon), Some(old_cls), Some(old_conf)) =
+            (subj.taxon.take(), subj.class_index, subj.confidence)
+        {
+            subj.candidates.push(TaxonCandidate {
+                class_index: old_cls,
+                confidence: old_conf,
+                taxon: Some(old_taxon),
+            });
+            subj.candidates.sort_by(|a, b| {
+                b.confidence
+                    .partial_cmp(&a.confidence)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+        }
+        subj.taxon = picked.taxon;
+        subj.class_index = Some(picked.class_index);
+        subj.confidence = Some(picked.confidence);
+        subj.failure = RecognitionFailureStage::None;
+        subj.source = SubjectSource::Picked;
+        subj.verified = true;
+        self.sync_top_level_and_status();
+        self.recognized_at = chrono::Utc::now().to_rfc3339();
+        true
+    }
+
+    /// 校核手定物种：为 `subject_index` 指定名录物种，置 `source = Manual`、`verified = true`、
+    /// 清空 `confidence`/`class_index`/`candidates`、`failure = None`，同步顶层与状态。
+    /// 主体不存在时返回 `false`。
+    pub fn set_subject_manual_taxon(&mut self, subject_index: u32, taxon: TaxonMatch) -> bool {
+        self.ensure_subjects_materialized();
+        let Some(subj) = self.subjects.iter_mut().find(|s| s.index == subject_index) else {
+            return false;
+        };
+        subj.taxon = Some(taxon);
+        subj.class_index = None;
+        subj.confidence = None;
+        subj.candidates.clear();
+        subj.failure = RecognitionFailureStage::None;
+        subj.source = SubjectSource::Manual;
+        subj.verified = true;
+        self.sync_top_level_and_status();
+        self.recognized_at = chrono::Utc::now().to_rfc3339();
+        true
+    }
+
+    /// 校核确认/取消确认：更新 `subject_index` 的 `verified` 标记。主体不存在时返回 `false`。
+    pub fn set_subject_verified(&mut self, subject_index: u32, verified: bool) -> bool {
+        self.ensure_subjects_materialized();
+        let Some(subj) = self.subjects.iter_mut().find(|s| s.index == subject_index) else {
+            return false;
+        };
+        subj.verified = verified;
+        self.sync_top_level_and_status();
+        true
+    }
+
+    /// 校核删除误检主体：移除 `subject_index`，连续重排剩余主体 `index = 0..`，
+    /// 重算顶层字段与照片状态（删空时回落为 `Unrecognized(Detection)`）。主体不存在返回 `false`。
+    pub fn remove_subject(&mut self, subject_index: u32) -> bool {
+        self.ensure_subjects_materialized();
+        let Some(pos) = self.subjects.iter().position(|s| s.index == subject_index) else {
+            return false;
+        };
+        self.subjects.remove(pos);
+        for (i, subj) in self.subjects.iter_mut().enumerate() {
+            subj.index = i as u32;
+        }
+        self.sync_top_level_and_status();
+        self.recognized_at = chrono::Utc::now().to_rfc3339();
+        true
     }
 }
 
@@ -1016,9 +1505,50 @@ pub enum RecognitionFilter {
     All,
     Confirmed,
     NeedsReview,
+    /// 含待复核主体（任一未确认主体低于相似度/间隔阈值或失败）
+    NeedsReviewSubject,
     Unrecognized,
     /// 未识别（无识别记录）
     NotRecognized,
+}
+
+impl RecognitionFilter {
+    /// 机器可读稳定标识
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Confirmed => "confirmed",
+            Self::NeedsReview => "needs_review",
+            Self::NeedsReviewSubject => "needs_review_subject",
+            Self::Unrecognized => "unrecognized",
+            Self::NotRecognized => "not_recognized",
+        }
+    }
+
+    /// 从稳定标识解析筛选条件
+    pub fn from_str(s: &str) -> Option<Self> {
+        match s {
+            "all" => Some(Self::All),
+            "confirmed" => Some(Self::Confirmed),
+            "needs_review" => Some(Self::NeedsReview),
+            "needs_review_subject" => Some(Self::NeedsReviewSubject),
+            "unrecognized" => Some(Self::Unrecognized),
+            "not_recognized" => Some(Self::NotRecognized),
+            _ => None,
+        }
+    }
+
+    /// 面向界面的中文名（筛选栏与折叠摘要共用）
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::All => "全部",
+            Self::Confirmed => "已识别",
+            Self::NeedsReview => "待人工确认",
+            Self::NeedsReviewSubject => "待复核主体",
+            Self::Unrecognized => "未识别",
+            Self::NotRecognized => "尚未识别",
+        }
+    }
 }
 
 // ============================================================================
@@ -1422,6 +1952,8 @@ mod tests {
             confidence: Some(80.0),
             candidates: vec![],
             failure,
+            source: SubjectSource::Auto,
+            verified: false,
         }
     }
 
@@ -1708,7 +2240,130 @@ mod tests {
             subjects: vec![],
         });
         assert_eq!(cm.taxon_gap, Some(12.5));
+        assert_eq!(cm.taxon_name.as_deref(), Some("粉褶蕈属 Entoloma nitidum"));
         assert_eq!(cm.subjects[0].display_name, "粉褶蕈属 Entoloma nitidum");
+    }
+
+    #[test]
+    fn test_enrich_with_recognition_latin_fallback_and_empty_name_normalization() {
+        let mut cm = CaptureMeta::from_capture(
+            &Capture {
+                base_name: "A".into(),
+                source_files: vec![],
+                primary_index: 0,
+            },
+            0,
+        );
+        // 无中文名（BioCLIP 常见）：taxon_name 与 subjects 均回落学名
+        cm.enrich_with_recognition(&Recognition {
+            status: RecognitionStatus::Confirmed,
+            taxon: Some(TaxonMatch {
+                taxon_id: None,
+                cn_name: String::new(),
+                latin_name: "Corvus corax".into(),
+                cn_level: CnLevel::Missing,
+                ranks: vec![],
+            }),
+            class_index: Some(10),
+            confidence: Some(66.0),
+            bbox: None,
+            candidates: vec![],
+            failure_stage: RecognitionFailureStage::None,
+            recognized_at: "2026-10-01T00:00:00Z".into(),
+            subjects: vec![],
+        });
+        assert_eq!(cm.taxon_name.as_deref(), Some("Corvus corax"));
+        assert_eq!(cm.subjects.len(), 1);
+        assert_eq!(cm.subjects[0].display_name, "Corvus corax");
+
+        // 中文名与学名皆为空串：taxon_name 归一为 None，不留空白字符串
+        cm.enrich_with_recognition(&Recognition {
+            status: RecognitionStatus::NeedsReview,
+            taxon: Some(TaxonMatch {
+                taxon_id: None,
+                cn_name: String::new(),
+                latin_name: String::new(),
+                cn_level: CnLevel::Missing,
+                ranks: vec![],
+            }),
+            class_index: None,
+            confidence: Some(50.0),
+            bbox: None,
+            candidates: vec![],
+            failure_stage: RecognitionFailureStage::Mapping,
+            recognized_at: "2026-10-01T00:00:00Z".into(),
+            subjects: vec![],
+        });
+        assert_eq!(cm.taxon_name, None);
+    }
+
+    #[test]
+    fn test_enrich_with_recognition_falls_back_to_first_concluded_subject() {
+        let mut cm = CaptureMeta::from_capture(
+            &Capture {
+                base_name: "B".into(),
+                source_files: vec![],
+                primary_index: 0,
+            },
+            0,
+        );
+        // 顶层 taxon 为 None；subjects[0] 失败、subjects[1] 有结论（仅学名）
+        let rec = Recognition {
+            status: RecognitionStatus::Confirmed,
+            taxon: None,
+            class_index: None,
+            confidence: None,
+            bbox: None,
+            candidates: vec![],
+            failure_stage: RecognitionFailureStage::None,
+            recognized_at: "2026-10-01T00:00:00Z".into(),
+            subjects: vec![
+                SubjectRecognition {
+                    index: 0,
+                    bbox: BBox::new(0.0, 0.0, 0.3, 0.3),
+                    taxon: Some(TaxonMatch {
+                        taxon_id: None,
+                        cn_name: "失败主体不应命中".into(),
+                        latin_name: "Ignored sp.".into(),
+                        cn_level: CnLevel::Species,
+                        ranks: vec![],
+                    }),
+                    class_index: Some(1),
+                    confidence: Some(40.0),
+                    candidates: vec![],
+                    failure: RecognitionFailureStage::Classification,
+                    source: SubjectSource::Auto,
+                    verified: false,
+                },
+                SubjectRecognition {
+                    index: 1,
+                    bbox: BBox::new(0.4, 0.4, 0.8, 0.8),
+                    taxon: Some(TaxonMatch {
+                        taxon_id: None,
+                        cn_name: String::new(),
+                        latin_name: "Padda oryzivora".into(),
+                        cn_level: CnLevel::Missing,
+                        ranks: vec![],
+                    }),
+                    class_index: Some(2),
+                    confidence: Some(81.5),
+                    candidates: vec![TaxonCandidate {
+                        class_index: 3,
+                        confidence: 70.0,
+                        taxon: None,
+                    }],
+                    failure: RecognitionFailureStage::None,
+                    source: SubjectSource::Auto,
+                    verified: false,
+                },
+            ],
+        };
+        cm.enrich_with_recognition(&rec);
+        assert_eq!(cm.taxon_name.as_deref(), Some("Padda oryzivora"));
+        assert_eq!(cm.taxon_confidence, Some(81.5));
+        assert_eq!(cm.taxon_gap, Some(11.5));
+        assert_eq!(cm.subjects.len(), 2);
+        assert_eq!(cm.subjects[1].display_name, "Padda oryzivora");
     }
 
     #[test]
@@ -1727,10 +2382,14 @@ mod tests {
             confidence: Some(88.0),
             candidates: vec![],
             failure: RecognitionFailureStage::None,
+            source: SubjectSource::Picked,
+            verified: true,
         };
         let json = serde_json::to_string(&subject).unwrap();
         let back: SubjectRecognition = serde_json::from_str(&json).unwrap();
         assert_eq!(back, subject);
+        assert_eq!(back.source, SubjectSource::Picked);
+        assert!(back.verified);
     }
 
     #[test]
@@ -1765,6 +2424,8 @@ mod tests {
                     confidence: Some(88.0),
                     candidates: vec![],
                     failure: RecognitionFailureStage::None,
+                    source: SubjectSource::Auto,
+                    verified: false,
                 },
                 SubjectRecognition {
                     index: 1,
@@ -1780,6 +2441,8 @@ mod tests {
                     confidence: Some(77.0),
                     candidates: vec![],
                     failure: RecognitionFailureStage::None,
+                    source: SubjectSource::ManualRegion,
+                    verified: true,
                 },
             ],
         };
@@ -1878,4 +2541,492 @@ mod tests {
         );
     }
 
+    // ── M1 校核地基：serde 兼容 / SubjectSummary / merge_recognition / 变更纯函数 ──
+
+    fn taxon_sp(id: Option<i64>, cn: &str, latin: &str) -> TaxonMatch {
+        TaxonMatch {
+            taxon_id: id,
+            cn_name: cn.to_string(),
+            latin_name: latin.to_string(),
+            cn_level: CnLevel::Species,
+            ranks: vec![],
+        }
+    }
+
+    fn subject_full(
+        index: u32,
+        bbox: BBox,
+        cn: &str,
+        latin: &str,
+        confidence: Option<f32>,
+        source: SubjectSource,
+        verified: bool,
+    ) -> SubjectRecognition {
+        SubjectRecognition {
+            index,
+            bbox,
+            taxon: Some(taxon_sp(Some(index as i64 + 1), cn, latin)),
+            class_index: Some(index + 10),
+            confidence,
+            candidates: vec![],
+            failure: RecognitionFailureStage::None,
+            source,
+            verified,
+        }
+    }
+
+    #[test]
+    fn test_subject_recognition_legacy_json_defaults_source_and_verified() {
+        // 旧版 JSON 不含 source 与 verified 字段 → serde(default) 回退 Auto + false
+        let legacy_json = r#"{
+            "index": 0,
+            "bbox": {"x1": 0.1, "y1": 0.2, "x2": 0.5, "y2": 0.6},
+            "taxon": {
+                "taxonId": 1,
+                "cnName": "白鹭",
+                "latinName": "Egretta garzetta",
+                "cnLevel": "species",
+                "ranks": []
+            },
+            "classIndex": 7,
+            "confidence": 82.5,
+            "candidates": [],
+            "failure": "None"
+        }"#;
+        let parsed: SubjectRecognition = serde_json::from_str(legacy_json).expect("旧 JSON 应反序列化成功");
+        assert_eq!(parsed.source, SubjectSource::Auto);
+        assert!(!parsed.verified);
+        assert_eq!(parsed.taxon.as_ref().unwrap().cn_name, "白鹭");
+    }
+
+    #[test]
+    fn test_subject_source_all_variants_serde_roundtrip() {
+        for src in [
+            SubjectSource::Auto,
+            SubjectSource::ManualRegion,
+            SubjectSource::Picked,
+            SubjectSource::Manual,
+        ] {
+            let json = serde_json::to_string(&src).unwrap();
+            let back: SubjectSource = serde_json::from_str(&json).unwrap();
+            assert_eq!(back, src);
+        }
+        assert_eq!(SubjectSource::default(), SubjectSource::Auto);
+    }
+
+    #[test]
+    fn test_append_subject_marks_manual_region() {
+        let rec = base_rec().append_subject(subject(
+            99,
+            "Egretta garzetta",
+            "白鹭",
+            RecognitionFailureStage::None,
+        ));
+        assert_eq!(rec.subjects.len(), 2);
+        assert_eq!(rec.subjects[0].source, SubjectSource::Auto);
+        assert_eq!(rec.subjects[1].source, SubjectSource::ManualRegion);
+        assert_eq!(rec.subjects[1].index, 1);
+    }
+
+    #[test]
+    fn test_bbox_iou_and_area() {
+        let a = BBox::new(0.0, 0.0, 0.4, 0.4);
+        assert!((a.area() - 0.16).abs() < 1e-6);
+        assert!((a.iou(&a) - 1.0).abs() < 1e-6);
+        // 不相交
+        let b = BBox::new(0.6, 0.6, 0.9, 0.9);
+        assert_eq!(a.iou(&b), 0.0);
+        // 退化空框
+        let empty = BBox::new(0.5, 0.5, 0.5, 0.5);
+        assert_eq!(a.iou(&empty), 0.0);
+        // 半重叠：面积各 0.16，交集 0.2*0.4 = 0.08，并集 0.24，IoU = 1/3
+        let half = BBox::new(0.2, 0.0, 0.6, 0.4);
+        assert!((a.iou(&half) - (1.0 / 3.0)).abs() < 1e-5);
+    }
+
+    #[test]
+    fn test_subject_summary_enrichment_and_needs_review_thresholds() {
+        let mut cm = CaptureMeta::from_capture(
+            &Capture {
+                base_name: "FLOCK".into(),
+                source_files: vec![],
+                primary_index: 0,
+            },
+            0,
+        );
+        let mut s0 = subject_full(
+            0,
+            BBox::new(0.1, 0.1, 0.3, 0.3),
+            "白鹭",
+            "Egretta garzetta",
+            Some(50.0), // 恰好等于阈值 50.0，且 gap = 5.0 >= 3.0 → 不需复核
+            SubjectSource::Auto,
+            false,
+        );
+        s0.candidates = vec![TaxonCandidate {
+            class_index: 20,
+            confidence: 45.0,
+            taxon: Some(taxon_sp(Some(2), "中白鹭", "Ardea intermedia")),
+        }];
+        let mut s1 = subject_full(
+            1,
+            BBox::new(0.4, 0.1, 0.6, 0.3),
+            "苍鹭",
+            "Ardea cinerea",
+            Some(49.9), // 低于 50.0 → 需复核
+            SubjectSource::Auto,
+            false,
+        );
+        s1.candidates = vec![TaxonCandidate {
+            class_index: 21,
+            confidence: 30.0,
+            taxon: Some(taxon_sp(Some(3), "草鹭", "Ardea purpurea")),
+        }];
+        let mut s2 = subject_full(
+            2,
+            BBox::new(0.7, 0.1, 0.9, 0.3),
+            "夜鹭",
+            "Nycticorax nycticorax",
+            Some(70.0), // 置信度高但 gap = 2.9 < 3.0 → 需复核
+            SubjectSource::Auto,
+            false,
+        );
+        s2.candidates = vec![TaxonCandidate {
+            class_index: 22,
+            confidence: 67.1,
+            taxon: Some(taxon_sp(Some(4), "绿鹭", "Butorides striata")),
+        }];
+        let s3 = subject_full(
+            3,
+            BBox::new(0.1, 0.5, 0.3, 0.7),
+            "牛背鹭",
+            "Bubulcus ibis",
+            Some(35.0), // 虽然低置信度，但已 verified → 不需复核
+            SubjectSource::Picked,
+            true,
+        );
+        let mut s4 = subject_full(
+            4,
+            BBox::new(0.5, 0.5, 0.7, 0.7),
+            "",
+            "",
+            None,
+            SubjectSource::Auto,
+            false,
+        );
+        s4.taxon = None;
+        s4.failure = RecognitionFailureStage::Classification; // 失败主体 → 需复核
+
+        let rec = Recognition {
+            status: RecognitionStatus::Confirmed,
+            taxon: s0.taxon.clone(),
+            class_index: s0.class_index,
+            confidence: s0.confidence,
+            bbox: Some(s0.bbox),
+            candidates: s0.candidates.clone(),
+            failure_stage: RecognitionFailureStage::None,
+            recognized_at: "2026-10-24T00:00:00Z".into(),
+            subjects: vec![s0, s1, s2, s3, s4],
+        };
+
+        cm.enrich_with_recognition(&rec);
+        assert_eq!(cm.subjects.len(), 5);
+        assert_eq!(cm.subjects[0].index, 0);
+        assert_eq!(cm.subjects[0].bbox, BBox::new(0.1, 0.1, 0.3, 0.3));
+        assert_eq!(cm.subjects[0].source, SubjectSource::Auto);
+        assert!(!cm.subjects[0].verified);
+        assert_eq!(cm.subjects[0].gap_to_runner_up, Some(5.0));
+        assert_eq!(cm.subjects[0].candidates.len(), 1);
+        assert_eq!(cm.subjects[0].candidates[0].display_name, "中白鹭");
+        assert_eq!(cm.subjects[0].candidates[0].latin_name, "Ardea intermedia");
+
+        assert!(!cm.subjects[0].needs_review(50.0, 3.0), "50.0 边界与 gap=5.0 无需复核");
+        assert!(cm.subjects[1].needs_review(50.0, 3.0), "49.9 < 50.0 需复核");
+        assert!(cm.subjects[2].needs_review(50.0, 3.0), "gap 2.9 < 3.0 需复核");
+        assert!(!cm.subjects[2].needs_review(50.0, 2.9), "gap 恰好等于阈值无需复核");
+        assert!(!cm.subjects[3].needs_review(50.0, 3.0), "已 verified 无需复核");
+        assert!(cm.subjects[4].needs_review(50.0, 3.0), "failure != None 需复核");
+
+        assert_eq!(cm.needs_review_count(50.0, 3.0), 3);
+        assert!(cm.has_subject_needing_review(50.0, 3.0));
+        assert_eq!(cm.min_unverified_confidence(), Some(-1.0));
+    }
+
+    #[test]
+    fn test_merge_recognition_preserves_manual_drops_overlapped_auto_and_merges_rest() {
+        let box_manual = BBox::new(0.10, 0.10, 0.40, 0.40);
+        let box_auto_old = BBox::new(0.60, 0.10, 0.90, 0.40);
+        let box_verified_auto = BBox::new(0.10, 0.60, 0.40, 0.90);
+
+        let old = Recognition {
+            status: RecognitionStatus::Confirmed,
+            taxon: Some(taxon_sp(Some(1), "老自动", "Old auto")),
+            class_index: Some(1),
+            confidence: Some(60.0),
+            bbox: Some(box_auto_old),
+            candidates: vec![],
+            failure_stage: RecognitionFailureStage::None,
+            recognized_at: "2026-10-01T00:00:00Z".into(),
+            subjects: vec![
+                // 未确认的 Auto → 不保留
+                subject_full(0, box_auto_old, "老自动", "Old auto", Some(60.0), SubjectSource::Auto, false),
+                // 手定 Manual → 保留
+                subject_full(1, box_manual, "手定白鹭", "Egretta garzetta", None, SubjectSource::Manual, true),
+                // 已确认的 Auto（verified=true）→ 保留
+                subject_full(2, box_verified_auto, "已确认苍鹭", "Ardea cinerea", Some(78.0), SubjectSource::Auto, true),
+            ],
+        };
+
+        // 新识别产出 3 个 Auto 框：
+        // - 一个与手定框高度重叠（IoU >= 0.5）→ 必须丢弃
+        // - 一个与旧未确认框重合（IoU 与保留框 = 0）→ 并入
+        // - 一个全新位置 → 并入
+        let overlap_manual = BBox::new(0.11, 0.11, 0.41, 0.41);
+        assert!(box_manual.iou(&overlap_manual) >= MERGE_IOU_THRESHOLD);
+        let box_fresh = BBox::new(0.60, 0.60, 0.90, 0.90);
+
+        let new_rec = Recognition {
+            status: RecognitionStatus::Confirmed,
+            taxon: Some(taxon_sp(Some(9), "新错认", "Wrong sp")),
+            class_index: Some(9),
+            confidence: Some(92.0),
+            bbox: Some(overlap_manual),
+            candidates: vec![],
+            failure_stage: RecognitionFailureStage::None,
+            recognized_at: "2026-10-24T00:00:00Z".into(),
+            subjects: vec![
+                subject_full(0, overlap_manual, "新错认", "Wrong sp", Some(92.0), SubjectSource::Auto, false),
+                subject_full(1, box_auto_old, "新大嘴乌鸦", "Corvus macrorhynchos", Some(85.0), SubjectSource::Auto, false),
+                subject_full(2, box_fresh, "新夜鹭", "Nycticorax nycticorax", Some(77.0), SubjectSource::Auto, false),
+            ],
+        };
+
+        let merged = merge_recognition(Some(&old), new_rec);
+        assert_eq!(merged.subjects.len(), 4);
+        assert_eq!(
+            merged.subjects.iter().map(|s| s.index).collect::<Vec<_>>(),
+            vec![0, 1, 2, 3],
+            "序号必须重新连续编号"
+        );
+        assert_eq!(merged.subjects[0].taxon.as_ref().unwrap().cn_name, "手定白鹭");
+        assert_eq!(merged.subjects[1].taxon.as_ref().unwrap().cn_name, "已确认苍鹭");
+        assert_eq!(merged.subjects[2].taxon.as_ref().unwrap().cn_name, "新大嘴乌鸦");
+        assert_eq!(merged.subjects[3].taxon.as_ref().unwrap().cn_name, "新夜鹭");
+        // 顶层同步自 subjects[0]
+        assert_eq!(merged.taxon.as_ref().unwrap().cn_name, "手定白鹭");
+        assert_eq!(merged.bbox, Some(box_manual));
+        assert_eq!(merged.status, RecognitionStatus::Confirmed);
+    }
+
+    #[test]
+    fn test_merge_recognition_edge_cases() {
+        // 1. old = None → 直接采用 new 并连续编号
+        let new_rec = base_rec();
+        let merged = merge_recognition(None, new_rec);
+        assert_eq!(merged.subjects.len(), 1);
+        assert_eq!(merged.subjects[0].index, 0);
+        assert_eq!(merged.status, RecognitionStatus::Confirmed);
+
+        // 2. old 有 ManualRegion，新识别为空（Unrecognized）→ 人工主体仍被完整保留
+        let old = Recognition {
+            status: RecognitionStatus::Confirmed,
+            taxon: Some(taxon_sp(Some(5), "框选翠鸟", "Alcedo atthis")),
+            class_index: Some(5),
+            confidence: Some(81.0),
+            bbox: Some(BBox::new(0.2, 0.2, 0.5, 0.5)),
+            candidates: vec![],
+            failure_stage: RecognitionFailureStage::None,
+            recognized_at: "2026-10-01T00:00:00Z".into(),
+            subjects: vec![subject_full(
+                0,
+                BBox::new(0.2, 0.2, 0.5, 0.5),
+                "框选翠鸟",
+                "Alcedo atthis",
+                Some(81.0),
+                SubjectSource::ManualRegion,
+                false,
+            )],
+        };
+        let empty_new = Recognition {
+            status: RecognitionStatus::Unrecognized,
+            taxon: None,
+            class_index: None,
+            confidence: None,
+            bbox: None,
+            candidates: vec![],
+            failure_stage: RecognitionFailureStage::Detection,
+            recognized_at: "2026-10-24T00:00:00Z".into(),
+            subjects: vec![],
+        };
+        let merged = merge_recognition(Some(&old), empty_new);
+        assert_eq!(merged.subjects.len(), 1);
+        assert_eq!(merged.status, RecognitionStatus::Confirmed);
+        assert_eq!(merged.taxon.as_ref().unwrap().cn_name, "框选翠鸟");
+
+        // 3. 无保留主体 + 新识别为 Assets 失败 → 保留 Assets 失败阶段不被覆盖为 Detection
+        let assets_fail = Recognition {
+            status: RecognitionStatus::NeedsReview,
+            taxon: None,
+            class_index: None,
+            confidence: None,
+            bbox: None,
+            candidates: vec![],
+            failure_stage: RecognitionFailureStage::Assets,
+            recognized_at: "2026-10-24T00:00:00Z".into(),
+            subjects: vec![],
+        };
+        let merged = merge_recognition(None, assets_fail);
+        assert_eq!(merged.status, RecognitionStatus::NeedsReview);
+        assert_eq!(merged.failure_stage, RecognitionFailureStage::Assets);
+    }
+
+    #[test]
+    fn test_pick_subject_candidate_swaps_top1_and_syncs_top_level() {
+        let mut rec = base_rec();
+        rec.subjects[0].candidates = vec![
+            TaxonCandidate {
+                class_index: 11,
+                confidence: 65.0,
+                taxon: Some(taxon_sp(Some(11), "短耳鸮", "Asio flammeus")),
+            },
+            TaxonCandidate {
+                class_index: 12,
+                confidence: 52.0,
+                taxon: None, // 未映射候选不可选
+            },
+        ];
+
+        // 越界与未映射候选均拒绝
+        assert!(!rec.pick_subject_candidate(99, 0));
+        assert!(!rec.pick_subject_candidate(0, 5));
+        assert!(!rec.pick_subject_candidate(0, 1));
+
+        // 正常改判为候选 0（短耳鸮）
+        assert!(rec.pick_subject_candidate(0, 0));
+        assert_eq!(rec.subjects[0].source, SubjectSource::Picked);
+        assert!(rec.subjects[0].verified);
+        assert_eq!(rec.subjects[0].taxon.as_ref().unwrap().cn_name, "短耳鸮");
+        assert_eq!(rec.subjects[0].confidence, Some(65.0));
+        assert_eq!(rec.subjects[0].class_index, Some(11));
+        // 顶层随之更新
+        assert_eq!(rec.taxon.as_ref().unwrap().cn_name, "短耳鸮");
+        assert_eq!(rec.confidence, Some(65.0));
+        // 原 Top-1（长耳鸮 80.0）换回候选首位，便于误点切回
+        assert_eq!(rec.subjects[0].candidates[0].taxon.as_ref().unwrap().cn_name, "长耳鸮");
+        assert_eq!(rec.subjects[0].candidates[0].confidence, 80.0);
+    }
+
+    #[test]
+    fn test_set_subject_manual_taxon_and_verified() {
+        let mut rec = base_rec();
+        rec.subjects[0].failure = RecognitionFailureStage::Classification;
+        rec.subjects[0].candidates = vec![TaxonCandidate {
+            class_index: 9,
+            confidence: 40.0,
+            taxon: None,
+        }];
+        rec.status = RecognitionStatus::NeedsReview;
+        rec.failure_stage = RecognitionFailureStage::Classification;
+
+        assert!(!rec.set_subject_manual_taxon(5, taxon_sp(Some(100), "白鹭", "Egretta garzetta")));
+        assert!(rec.set_subject_manual_taxon(0, taxon_sp(Some(100), "白鹭", "Egretta garzetta")));
+        let s = &rec.subjects[0];
+        assert_eq!(s.source, SubjectSource::Manual);
+        assert!(s.verified);
+        assert_eq!(s.confidence, None);
+        assert_eq!(s.class_index, None);
+        assert!(s.candidates.is_empty());
+        assert_eq!(s.failure, RecognitionFailureStage::None);
+        assert_eq!(rec.taxon.as_ref().unwrap().cn_name, "白鹭");
+        assert_eq!(rec.confidence, None);
+        assert_eq!(rec.status, RecognitionStatus::Confirmed);
+        assert_eq!(rec.failure_stage, RecognitionFailureStage::None);
+
+        // 切换 verified
+        assert!(!rec.set_subject_verified(9, false));
+        assert!(rec.set_subject_verified(0, false));
+        assert!(!rec.subjects[0].verified);
+        assert!(rec.set_subject_verified(0, true));
+        assert!(rec.subjects[0].verified);
+    }
+
+    #[test]
+    fn test_remove_subject_renumbers_promotes_primary_and_handles_empty() {
+        let mut rec = base_rec().append_subject(subject(
+            1,
+            "Egretta garzetta",
+            "白鹭",
+            RecognitionFailureStage::None,
+        ));
+        assert_eq!(rec.subjects.len(), 2);
+        assert!(!rec.remove_subject(99));
+
+        // 删掉主主体 0 → 原主体 1 递补为 0，顶层同步更新为白鹭
+        assert!(rec.remove_subject(0));
+        assert_eq!(rec.subjects.len(), 1);
+        assert_eq!(rec.subjects[0].index, 0);
+        assert_eq!(rec.subjects[0].taxon.as_ref().unwrap().cn_name, "白鹭");
+        assert_eq!(rec.taxon.as_ref().unwrap().cn_name, "白鹭");
+        assert_eq!(rec.status, RecognitionStatus::Confirmed);
+
+        // 删掉最后一个主体 → 清空顶层，状态回到 Unrecognized(Detection)
+        assert!(rec.remove_subject(0));
+        assert!(rec.subjects.is_empty());
+        assert!(rec.taxon.is_none());
+        assert!(rec.bbox.is_none());
+        assert_eq!(rec.status, RecognitionStatus::Unrecognized);
+        assert_eq!(rec.failure_stage, RecognitionFailureStage::Detection);
+    }
+
+    #[test]
+    fn test_recognition_filter_needs_review_subject_str_serde_and_label() {
+        for f in [
+            RecognitionFilter::All,
+            RecognitionFilter::Confirmed,
+            RecognitionFilter::NeedsReview,
+            RecognitionFilter::NeedsReviewSubject,
+            RecognitionFilter::Unrecognized,
+            RecognitionFilter::NotRecognized,
+        ] {
+            assert_eq!(RecognitionFilter::from_str(f.as_str()), Some(f));
+            let json = serde_json::to_string(&f).expect("序列化失败");
+            let back: RecognitionFilter = serde_json::from_str(&json).expect("反序列化失败");
+            assert_eq!(back, f);
+            assert!(!f.label().is_empty());
+        }
+        assert_eq!(
+            RecognitionFilter::NeedsReviewSubject.as_str(),
+            "needs_review_subject"
+        );
+        assert_eq!(RecognitionFilter::NeedsReviewSubject.label(), "待复核主体");
+        assert_eq!(RecognitionFilter::from_str("unknown"), None);
+
+        let mut fc = FilterCriteria::default();
+        assert!(!fc.has_active_filter());
+        fc.recognition_filter = RecognitionFilter::NeedsReviewSubject;
+        assert!(fc.has_active_filter());
+    }
+
+    #[test]
+    fn test_sort_by_lowest_confidence_str_and_serde() {
+        for s in [
+            SortBy::FileName,
+            SortBy::DateTaken,
+            SortBy::FileSize,
+            SortBy::Rating,
+            SortBy::Modified,
+            SortBy::LowestConfidence,
+        ] {
+            assert_eq!(SortBy::from_str(s.as_str()), Some(s));
+            let json = serde_json::to_string(&s).expect("序列化失败");
+            let back: SortBy = serde_json::from_str(&json).expect("反序列化失败");
+            assert_eq!(back, s);
+        }
+        assert_eq!(SortBy::LowestConfidence.as_str(), "lowest_confidence");
+        assert_eq!(
+            SortBy::from_str("lowest_confidence"),
+            Some(SortBy::LowestConfidence)
+        );
+        assert_eq!(SortBy::from_str("invalid"), None);
+    }
 }
