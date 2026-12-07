@@ -91,7 +91,7 @@ pub struct BatchOutcome {
     pub ok_count: usize,
     /// 失败的 capture 数
     pub fail_count: usize,
-    /// 已删除但无法记录撤销的文件数（平台不支持回收站回查等）
+    /// 已执行但无法安全记录撤销的文件数（回收站不可回查、跨设备源已变等）
     pub not_undoable: usize,
 }
 
@@ -119,6 +119,17 @@ pub fn execute_journaled(
     op_type: BatchOpType,
     target_dir: Option<&Path>,
     on_progress: impl Fn(u32, u32),
+) -> BatchOutcome {
+    execute_journaled_with(source_captures, indices, op_type, target_dir, on_progress, ops::move_file_to)
+}
+
+fn execute_journaled_with(
+    source_captures: &[Capture],
+    indices: &[usize],
+    op_type: BatchOpType,
+    target_dir: Option<&Path>,
+    on_progress: impl Fn(u32, u32),
+    move_file: impl Fn(&Path, &Path) -> Result<(), ops::OpError>,
 ) -> BatchOutcome {
     let mut outcome = BatchOutcome::default();
     let total = indices.len() as u32;
@@ -150,19 +161,42 @@ pub fn execute_journaled(
             let dest = target_dir
                 .and_then(|d| src.file_name().map(|n| d.join(n)));
 
+            // 文件入口把同路径当 no-op；无副本就不能记录 Copy 撤销（否则会删原件）。
+            if dest.as_deref().is_some_and(|dest| ops::is_same_file_path(&src, dest)) {
+                continue;
+            }
+
             match op_type {
                 BatchOpType::Copy => match ops::copy_file_to(&src, dest.as_deref().unwrap(), false) {
                     Ok(()) => outcome.undo_ops.push(UndoOp::Copy {
                         from: src,
                         to: dest.unwrap(),
                     }),
+                    Err(e @ ops::OpError::SourceChangedAfterCopy { .. }) => {
+                        outcome.not_undoable += 1;
+                        errors.push(format!("{}: {e}", file_label(&src)));
+                    }
+                    Err(e @ ops::OpError::CopyFinalizeFailed { .. }) => {
+                        errors.push(format!("{}: {e}", file_label(&src)));
+                        outcome.undo_ops.push(UndoOp::Copy { from: src, to: dest.unwrap() });
+                    }
                     Err(e) => errors.push(format!("{}: {e}", file_label(&src))),
                 },
-                BatchOpType::Move => match ops::move_file_to(&src, dest.as_deref().unwrap()) {
+                BatchOpType::Move => match move_file(&src, dest.as_deref().unwrap()) {
                     Ok(()) => outcome.undo_ops.push(UndoOp::Move {
                         from: src,
                         to: dest.unwrap(),
                     }),
+                    Err(e @ (ops::OpError::SourceRemovalFailed { .. } | ops::OpError::CopyFinalizeFailed { .. })) => {
+                        // 已创建完整副本，源未删；逆操作是撤销副本，不是假装移动成功。
+                        errors.push(format!("{}: {e}", file_label(&src)));
+                        outcome.undo_ops.push(UndoOp::Copy { from: src, to: dest.unwrap() });
+                    }
+                    Err(e @ ops::OpError::SourceChangedAfterCopy { .. }) => {
+                        // 源的身份已变，完整副本可能是旧照片唯一副本，不能提供危险的 Copy 撤销。
+                        outcome.not_undoable += 1;
+                        errors.push(format!("{}: {e}", file_label(&src)));
+                    }
                     Err(e) => errors.push(format!("{}: {e}", file_label(&src))),
                 },
                 BatchOpType::Delete => match ops::delete_file_to_trash(&src) {
@@ -238,6 +272,87 @@ mod tests {
 
     fn scan(dir: &TempDir) -> Vec<Capture> {
         scanner::scan_directory(dir.path(), &Default::default(), None).unwrap()
+    }
+
+    #[test]
+    fn test_copy_to_source_dir_never_records_destructive_undo() {
+        let dir = TempDir::new().unwrap();
+        create_files(&dir, &[("A", "JPG")]);
+        let caps = scan(&dir);
+        let outcome = execute_journaled(&caps, &[0], BatchOpType::Copy, Some(dir.path()), |_, _| {});
+        // 先真正执行撤销再断言：不能让「无操作成功」变成删除原件。
+        let _ = crate::undo::undo_ops(&outcome.undo_ops);
+        assert_eq!(std::fs::read(dir.path().join("A.JPG")).ok().as_deref(), Some(b"test".as_slice()));
+        assert!(outcome.undo_ops.is_empty(), "复制到原目录没有副本，不应记录撤销");
+    }
+
+    #[test]
+    fn test_copy_to_source_dir_alias_never_records_undo() {
+        let dir = TempDir::new().unwrap();
+        create_files(&dir, &[("A", "JPG")]);
+        let caps = scan(&dir);
+        let alias = dir.path().join(".");
+        let outcome = execute_journaled(&caps, &[0], BatchOpType::Copy, Some(&alias), |_, _| {});
+        assert!(outcome.undo_ops.is_empty());
+        assert!(dir.path().join("A.JPG").exists());
+    }
+
+    #[test]
+    fn test_partial_move_kept_copy_is_reported_and_can_be_safely_undone() {
+        let src = TempDir::new().unwrap();
+        let dst = TempDir::new().unwrap();
+        create_files(&src, &[("A", "JPG")]);
+        let caps = scan(&src);
+        let outcome = execute_journaled_with(&caps, &[0], BatchOpType::Move, Some(dst.path()), |_,_| {}, |from,to| {
+            ops::copy_file_to(from, to, false)?;
+            Err(ops::OpError::SourceRemovalFailed {
+                from: from.into(), to: to.into(),
+                error: std::io::Error::new(std::io::ErrorKind::PermissionDenied, "模拟源删除失败"),
+            })
+        });
+        assert_eq!((outcome.ok_count, outcome.fail_count), (0, 1));
+        assert!(outcome.results[0].as_ref().unwrap_err().contains("副本已完整保留"));
+        assert!(matches!(outcome.undo_ops[0], UndoOp::Copy { .. }));
+        let mut journal = crate::undo::OpJournal::new();
+        journal.record(outcome.undo_ops);
+        assert!(journal.undo_last()[0].result.is_ok());
+        assert_eq!(std::fs::read(src.path().join("A.JPG")).unwrap(), b"test");
+        assert!(!dst.path().join("A.JPG").exists());
+    }
+
+    #[test]
+    fn test_source_changed_during_move_never_offers_copy_undo() {
+        let src = TempDir::new().unwrap();
+        let dst = TempDir::new().unwrap();
+        create_files(&src, &[("A", "JPG")]);
+        let caps = scan(&src);
+        let outcome = execute_journaled_with(&caps, &[0], BatchOpType::Move, Some(dst.path()), |_,_| {}, |from,to| {
+            ops::copy_file_to(from, to, false)?;
+            std::fs::write(from, b"new-photo")?;
+            Err(ops::OpError::SourceChangedAfterCopy { from: from.into(), to: to.into(), finalize_error: None })
+        });
+        assert_eq!((outcome.fail_count, outcome.not_undoable), (1, 1));
+        assert!(outcome.undo_ops.is_empty());
+        assert_eq!(std::fs::read(dst.path().join("A.JPG")).unwrap(), b"test");
+        assert_eq!(std::fs::read(src.path().join("A.JPG")).unwrap(), b"new-photo");
+    }
+
+    #[test]
+    fn test_execute_journaled_partial_success_only_undoes_created_files() {
+        let src = TempDir::new().unwrap();
+        let dst = TempDir::new().unwrap();
+        create_files(&src, &[("A", "JPG"), ("B", "JPG")]);
+        std::fs::write(dst.path().join("B.JPG"), b"existing-photo").unwrap();
+        let caps = scan(&src);
+        let outcome = execute_journaled(&caps, &[0, 1], BatchOpType::Copy, Some(dst.path()), |_, _| {});
+        assert_eq!((outcome.ok_count, outcome.fail_count), (1, 1));
+        assert_eq!(outcome.undo_ops.len(), 1);
+        let undone = crate::undo::undo_ops(&outcome.undo_ops);
+        assert!(undone[0].result.is_ok());
+        assert!(!dst.path().join("A.JPG").exists());
+        assert_eq!(std::fs::read(dst.path().join("B.JPG")).unwrap(), b"existing-photo");
+        assert_eq!(std::fs::read(src.path().join("A.JPG")).unwrap(), b"test");
+        assert_eq!(std::fs::read(src.path().join("B.JPG")).unwrap(), b"test");
     }
 
     #[test]

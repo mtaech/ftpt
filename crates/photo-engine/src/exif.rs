@@ -1,13 +1,44 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
-use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::Mutex;
+use chrono::{DateTime, Local, NaiveDateTime, TimeZone};
 use thiserror::Error;
 use photo_domain::{FocusPoint, FocusShape, ImageFormat};
 use serde_json::Value as JsonValue;
 
 use photo_domain::ExifMetadata;
+
+/// 轻量拍摄日期来源（用于导入按日期分目录与审阅日分组，区分真 EXIF 与 mtime 回退）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaptureDateSource {
+    /// EXIF `DateTimeOriginal`（tag `0x9003`）
+    ExifOriginal,
+    /// EXIF `DateTimeDigitized` / `CreateDate`（tag `0x9004` / `0x0132`）
+    CreateDate,
+    /// 无有效 EXIF 时回退的文件修改时间 `mtime`
+    FileMtime,
+}
+
+/// 轻量拍摄日期结果（纯 Rust 64KB 头快读产物，零 Perl 进程依赖）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CaptureDate {
+    /// 规范化 EXIF 时间串：`"YYYY:MM:DD HH:MM:SS"`
+    pub date_time: String,
+    /// 日期分组键：`"YYYY-MM-DD"`
+    pub date_ymd: String,
+    /// Unix 秒时间戳（本地时区近似，用于排序/聚类）
+    pub timestamp_secs: i64,
+    pub source: CaptureDateSource,
+}
+
+/// 批量调用 exiftool 时的每块文件上限（约 128×35 行 ≈ 4,500 行，远低于 20,000 行 / 8MB 上限）。
+const EXIFTOOL_BATCH_CHUNK: usize = 128;
+
+/// 纯 Rust EXIF 头部快读最大读取字节数（64KB 覆盖绝大多数相机 JPEG APP1 与 TIFF/RAW IFD0+ExifIFD）。
+const FAST_EXIF_HEADER_LIMIT: usize = 64 * 1024;
 
 /// EXIF 提取错误
 #[derive(Error, Debug)]
@@ -103,7 +134,7 @@ pub fn extract_exif(path: &Path, format: &ImageFormat) -> Result<ExifMetadata, E
     result
 }
 
-/// 统一入口：批量提取（exiftool 后端一次命令处理整批，~10ms/张，远快于逐文件往返；
+/// 统一入口：批量提取（exiftool 后端按 128 张分块处理，既大幅降低进程往返又不会撞 20k 行/8MB 输出上限；
 /// 其他后端按 trait 默认实现退化为逐文件）。返回顺序与入参一致。
 pub fn extract_batch(
     files: &[(PathBuf, ImageFormat)],
@@ -117,6 +148,276 @@ pub fn extract_batch(
     results
 }
 
+/// 可取消的分块批量 EXIF 提取：每 128 张为一块，块间检查 `cancel` 令牌。
+pub fn extract_batch_cancelable(
+    files: &[(PathBuf, ImageFormat)],
+    cancel: &AtomicBool,
+) -> Vec<(PathBuf, Result<ExifMetadata, ExifError>)> {
+    let mut out = Vec::with_capacity(files.len());
+    for chunk in files.chunks(EXIFTOOL_BATCH_CHUNK) {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        out.extend(extract_batch(chunk));
+    }
+    out
+}
+
+/// 从 Unix 秒时间戳构造 `CaptureDate`（按本地时区格式化，标记 `FileMtime`）。
+pub fn capture_date_from_mtime(mtime_secs: i64) -> Option<CaptureDate> {
+    let dt: DateTime<Local> = Local.timestamp_opt(mtime_secs, 0).single()?;
+    Some(CaptureDate {
+        date_time: dt.format("%Y:%m:%d %H:%M:%S").to_string(),
+        date_ymd: dt.format("%Y-%m-%d").to_string(),
+        timestamp_secs: mtime_secs,
+        source: CaptureDateSource::FileMtime,
+    })
+}
+
+/// 校验并构造 EXIF ASCII 日期串（`"YYYY:MM:DD HH:MM:SS"`）。排除全零占位 `"0000:00:00 00:00:00"`。
+fn parse_exif_ascii_datetime(raw: &str, source: CaptureDateSource) -> Option<CaptureDate> {
+    let trimmed = raw.trim_matches(|c: char| c == '\0' || c.is_ascii_whitespace());
+    if trimmed.len() < 19 || !trimmed.is_ascii() {
+        return None;
+    }
+    let slice = &trimmed[..19];
+    if slice.starts_with("0000") {
+        return None;
+    }
+    let naive = NaiveDateTime::parse_from_str(slice, "%Y:%m:%d %H:%M:%S")
+        .or_else(|_| NaiveDateTime::parse_from_str(slice, "%Y-%m-%d %H:%M:%S"))
+        .or_else(|_| NaiveDateTime::parse_from_str(slice, "%Y-%m-%dT%H:%M:%S"))
+        .ok()?;
+    let timestamp_secs = Local
+        .from_local_datetime(&naive)
+        .earliest()
+        .map(|dt| dt.timestamp())
+        .unwrap_or_else(|| naive.and_utc().timestamp());
+    Some(CaptureDate {
+        date_time: naive.format("%Y:%m:%d %H:%M:%S").to_string(),
+        date_ymd: naive.format("%Y-%m-%d").to_string(),
+        timestamp_secs,
+        source,
+    })
+}
+
+fn read_u16_endian(buf: &[u8], off: usize, big_endian: bool) -> Option<u16> {
+    let end = off.checked_add(2)?;
+    let s = buf.get(off..end)?;
+    Some(if big_endian {
+        u16::from_be_bytes([s[0], s[1]])
+    } else {
+        u16::from_le_bytes([s[0], s[1]])
+    })
+}
+
+fn read_u32_endian(buf: &[u8], off: usize, big_endian: bool) -> Option<u32> {
+    let end = off.checked_add(4)?;
+    let s = buf.get(off..end)?;
+    Some(if big_endian {
+        u32::from_be_bytes([s[0], s[1], s[2], s[3]])
+    } else {
+        u32::from_le_bytes([s[0], s[1], s[2], s[3]])
+    })
+}
+
+/// 解析 TIFF 块内的 ASCII tag（type=2，count>=19）：支持偏移引用与溢出安全切片读取。
+fn read_tiff_ascii_value(tiff: &[u8], count: u32, val_off_pos: usize, big_endian: bool) -> Option<&str> {
+    if count < 19 || count > 64 {
+        return None;
+    }
+    let data_off = read_u32_endian(tiff, val_off_pos, big_endian)? as usize;
+    let end = data_off.checked_add(count as usize)?;
+    let slice = tiff.get(data_off..end)?;
+    std::str::from_utf8(slice).ok()
+}
+
+/// 纯 Rust 解析 TIFF 头部（支持标准 TIFF `II/MM` + 0x002A 与松下 RW2 `II` + 0x0055），
+/// 依次提取 `DateTimeOriginal(0x9003)` → `DateTimeDigitized(0x9004)` → `DateTime(0x0132)`。
+pub(crate) fn parse_exif_date_from_tiff(tiff: &[u8]) -> Option<CaptureDate> {
+    if tiff.len() < 8 {
+        return None;
+    }
+    let big_endian = match &tiff[0..2] {
+        b"II" => false,
+        b"MM" => true,
+        _ => return None,
+    };
+    let magic = read_u16_endian(tiff, 2, big_endian)?;
+    // 0x002A = 标准 TIFF/EXIF/NEF/CR2/ARW/DNG/PEF；0x0055 = Panasonic RW2
+    if magic != 0x002A && magic != 0x0055 {
+        return None;
+    }
+    let ifd0_off = read_u32_endian(tiff, 4, big_endian)? as usize;
+    let ifd0_count = (read_u16_endian(tiff, ifd0_off, big_endian)? as usize).min(256);
+
+    let mut exif_ifd_off: Option<usize> = None;
+    let mut fallback_datetime: Option<CaptureDate> = None;
+    for i in 0..ifd0_count {
+        let entry = ifd0_off.checked_add(2)?.checked_add(i * 12)?;
+        if entry + 12 > tiff.len() {
+            break;
+        }
+        let tag = read_u16_endian(tiff, entry, big_endian)?;
+        let ty = read_u16_endian(tiff, entry + 2, big_endian)?;
+        let count = read_u32_endian(tiff, entry + 4, big_endian)?;
+        match tag {
+            0x8769 => {
+                // ExifIFDPointer（LONG / IFD）
+                if let Some(off) = read_u32_endian(tiff, entry + 8, big_endian) {
+                    exif_ifd_off = Some(off as usize);
+                }
+            }
+            0x0132 if ty == 2 => {
+                if let Some(s) = read_tiff_ascii_value(tiff, count, entry + 8, big_endian)
+                    && let Some(dt) = parse_exif_ascii_datetime(s, CaptureDateSource::CreateDate)
+                {
+                    fallback_datetime = Some(dt);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if let Some(exif_off) = exif_ifd_off
+        && let Some(exif_count) = read_u16_endian(tiff, exif_off, big_endian)
+    {
+        let mut create_date: Option<CaptureDate> = None;
+        for i in 0..(exif_count as usize).min(256) {
+            let Some(entry) = exif_off.checked_add(2).and_then(|v| v.checked_add(i * 12)) else {
+                break;
+            };
+            if entry + 12 > tiff.len() {
+                break;
+            }
+            let Some(tag) = read_u16_endian(tiff, entry, big_endian) else {
+                break;
+            };
+            let Some(ty) = read_u16_endian(tiff, entry + 2, big_endian) else {
+                break;
+            };
+            let Some(count) = read_u32_endian(tiff, entry + 4, big_endian) else {
+                break;
+            };
+            if ty != 2 {
+                continue;
+            }
+            match tag {
+                0x9003 => {
+                    if let Some(s) = read_tiff_ascii_value(tiff, count, entry + 8, big_endian)
+                        && let Some(dt) =
+                            parse_exif_ascii_datetime(s, CaptureDateSource::ExifOriginal)
+                    {
+                        return Some(dt);
+                    }
+                }
+                0x9004 if create_date.is_none() => {
+                    if let Some(s) = read_tiff_ascii_value(tiff, count, entry + 8, big_endian) {
+                        create_date = parse_exif_ascii_datetime(s, CaptureDateSource::CreateDate);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if create_date.is_some() {
+            return create_date;
+        }
+    }
+
+    fallback_datetime
+}
+
+/// 纯 Rust 解析 JPEG APP1 EXIF 拍摄时间（不解码像素、不读超过 64KB）。
+pub(crate) fn parse_exif_date_from_jpeg(bytes: &[u8]) -> Option<CaptureDate> {
+    if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
+        return None;
+    }
+    let mut pos = 2usize;
+    while pos + 4 <= bytes.len() {
+        // 标准 JPEG 段必须以 0xFF 起始；遇到畸形非 marker 字节立刻停止，避免盲跳
+        if bytes[pos] != 0xFF {
+            break;
+        }
+        // 跳过连续填充 0xFF
+        while pos < bytes.len() && bytes[pos] == 0xFF {
+            pos += 1;
+        }
+        if pos >= bytes.len() {
+            break;
+        }
+        let marker = bytes[pos];
+        pos += 1;
+        // SOS / EOI 后均为图像熵编码流，停止扫描
+        if marker == 0xDA || marker == 0xD9 {
+            break;
+        }
+        // 无长度段（RST0..7 / TEM / SOI）
+        if matches!(marker, 0x01 | 0xD0..=0xD8) {
+            continue;
+        }
+        let Some(len_end) = pos.checked_add(2) else {
+            break;
+        };
+        if len_end > bytes.len() {
+            break;
+        }
+        let seg_len = u16::from_be_bytes([bytes[pos], bytes[pos + 1]]) as usize;
+        if seg_len < 2 {
+            break;
+        }
+        let payload_start = len_end;
+        let payload_end = pos.saturating_add(seg_len).min(bytes.len());
+        if marker == 0xE1
+            && payload_end > payload_start.saturating_add(6)
+            && &bytes[payload_start..payload_start + 6] == b"Exif\0\0"
+            && let Some(dt) = parse_exif_date_from_tiff(&bytes[payload_start + 6..payload_end])
+        {
+            return Some(dt);
+        }
+        pos = pos.saturating_add(seg_len);
+    }
+    None
+}
+
+/// 纯 Rust 64KB 头部拍摄时间快读：
+/// - JPEG：扫 APP1 EXIF 提取 `DateTimeOriginal`/`DateTimeDigitized`/`DateTime`；
+/// - TIFF-based RAW（NEF/CR2/ARW/DNG/ORF/PEF/RW2 等）：直接解析前 64KB TIFF IFD；
+/// - 未命中或视频/PNG 等格式：回退文件修改时间 `mtime`（`CaptureDateSource::FileMtime`）。
+pub fn read_capture_date_fast(path: &Path, format: &ImageFormat) -> Option<CaptureDate> {
+    if matches!(
+        format,
+        ImageFormat::Jpeg | ImageFormat::Tiff | ImageFormat::Raw(_)
+    ) && let Ok(mut file) = std::fs::File::open(path)
+    {
+        let mut buf = [0u8; FAST_EXIF_HEADER_LIMIT];
+        let mut filled = 0usize;
+        while filled < buf.len() {
+            match file.read(&mut buf[filled..]) {
+                Ok(0) => break,
+                Ok(n) => filled += n,
+                Err(_) => break,
+            }
+        }
+        let head = &buf[..filled];
+        let parsed = if matches!(format, ImageFormat::Jpeg) {
+            parse_exif_date_from_jpeg(head)
+        } else {
+            parse_exif_date_from_tiff(head).or_else(|| parse_exif_date_from_jpeg(head))
+        };
+        if parsed.is_some() {
+            return parsed;
+        }
+    }
+
+    // 回退文件修改时间 mtime
+    let mtime = std::fs::metadata(path).ok()?.modified().ok()?;
+    let secs = mtime
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_secs() as i64)?;
+    capture_date_from_mtime(secs)
+}
+
 // ============================================================================
 // exiftool 后端（主）：-stay_open 长驻进程 + JSON 输出
 // ============================================================================
@@ -126,6 +427,7 @@ const EXIFTOOL_TAGS: &[&str] = &[
     "-Make", "-Model", "-LensModel", "-Lens",
     "-ExposureTime", "-FNumber", "-ISO", "-FocalLength",
     "-ExposureCompensation", "-WhiteBalance", "-DateTimeOriginal",
+    "-CreateDate", "-MediaCreateDate",
     "-ImageWidth", "-ImageHeight", "-Orientation#", "-ColorSpace",
     "-GPSLatitude#", "-GPSLongitude#", "-GPSAltitude#",
     "-SubjectArea", "-AFPointPosition", "-AFAreaSize",
@@ -215,27 +517,42 @@ impl ExifToolProvider {
     pub fn debug_resolve() -> Option<(PathBuf, Vec<String>)> {
         Self::resolve_cmd()
     }
-    /// 定位 exiftool 根目录/二进制：env PHOTO_EXIFTOOL → exe 同级 exiftool/ →
+    /// 从可执行文件路径查找随包分发的 exiftool（便携布局 exe 同级 exiftool/，
+    /// 或 AppImage / FHS 布局 `<prefix>/bin/ftpt` → `<prefix>/share/ftpt/exiftool/`）。
+    fn find_bundled_near_exe(exe: &Path) -> Option<PathBuf> {
+        let d = exe.parent()?;
+        let dir = d.join("exiftool");
+        if dir.is_dir() {
+            return Some(dir);
+        }
+        let f = d.join("exiftool.exe");
+        if f.exists() {
+            return Some(f);
+        }
+        // AppImage / FHS 布局兜底：<prefix>/bin/ftpt → <prefix>/share/ftpt/exiftool/
+        if let Some(prefix) = d.parent() {
+            let share_dir = prefix.join("share").join("ftpt").join("exiftool");
+            if share_dir.is_dir() {
+                return Some(share_dir);
+            }
+        }
+        None
+    }
+
+    /// 定位 exiftool 根目录/二进制：env PHOTO_EXIFTOOL → exe 同级/FHS share/ftpt exiftool/ →
     /// 仓库 local-lib/exiftool/（开发/测试）→ PATH
     fn find_root() -> Option<PathBuf> {
-        // env 覆盖：可指向文件或目录
-        if let Ok(p) = std::env::var("PHOTO_EXIFTOOL") {
+        // env 覆盖：可指向文件或目录（空串按未设置）
+        if let Some(p) = std::env::var_os("PHOTO_EXIFTOOL").filter(|v| !v.is_empty()) {
             let p = PathBuf::from(p);
             if p.exists() {
                 return Some(p);
             }
         }
-        // 打包布局：exe 同级 exiftool/ 目录
+        // 打包布局：exe 同级 exiftool/ 或 FHS share/ftpt/exiftool/
         if let Ok(exe) = std::env::current_exe() {
-            if let Some(d) = exe.parent() {
-                let dir = d.join("exiftool");
-                if dir.is_dir() {
-                    return Some(dir);
-                }
-                let f = d.join("exiftool.exe");
-                if f.exists() {
-                    return Some(f);
-                }
+            if let Some(found) = Self::find_bundled_near_exe(&exe) {
+                return Some(found);
             }
         }
         // 开发/测试布局：从 CARGO_MANIFEST_DIR / cwd / exe 向上找仓库 local-lib/exiftool/
@@ -282,9 +599,14 @@ impl ExifToolProvider {
     /// Linux 源码包为纯 Perl 脚本 → 用系统 perl 执行。
     fn resolve_cmd() -> Option<(PathBuf, Vec<String>)> {
         let root = Self::find_root()?;
+        Self::resolve_cmd_from_root(&root)
+    }
+
+    /// 根据已定位的根路径解析实际执行命令（纯路径逻辑，便于单测）。
+    fn resolve_cmd_from_root(root: &Path) -> Option<(PathBuf, Vec<String>)> {
         if root.is_file() {
             // 用户显式指定二进制（如 PATH 里的正式 exiftool）
-            return Some((root, Vec::new()));
+            return Some((root.to_path_buf(), Vec::new()));
         }
         // 目录：按平台解析（local-lib/exiftool/{windows,linux} 固定布局，
         // 版本号记录在 VERSION.txt，升级时覆盖对应平台目录即可）
@@ -303,10 +625,14 @@ impl ExifToolProvider {
         }
         #[cfg(not(windows))]
         {
-            // Linux 源码包：local-lib/exiftool/linux/exiftool 脚本（依赖系统 perl）
-            let script = root.join("linux").join("exiftool");
-            if script.exists() {
-                return Some((PathBuf::from("perl"), vec![script.to_string_lossy().into_owned()]));
+            // Linux 源码包：优先 <root>/linux/exiftool，也兼容直接指向 linux/ 目录的 <root>/exiftool
+            for script in [root.join("linux").join("exiftool"), root.join("exiftool")] {
+                if script.is_file() {
+                    return Some((
+                        PathBuf::from("perl"),
+                        vec![script.to_string_lossy().into_owned()],
+                    ));
+                }
             }
         }
         None
@@ -423,56 +749,61 @@ impl ExifProvider for ExifToolProvider {
         &self,
         files: &[(PathBuf, ImageFormat)],
     ) -> Vec<(PathBuf, Result<ExifMetadata, ExifError>)> {
-        // 一次命令处理全部文件（-stay_open 单次 execute 多路径），大幅降低进程往返
-        let mut session = match self.lock_healthy() {
-            Ok(s) => s,
-            Err(e) => {
-                return files
-                    .iter()
-                    .map(|(p, _)| {
+        if files.is_empty() {
+            return Vec::new();
+        }
+        // 按每批 128 张分块调用，既复用长驻进程又避免 >600 张撞 20,000 行 / 8MB 溢出导致会话重建
+        let mut all_results = Vec::with_capacity(files.len());
+        for chunk in files.chunks(EXIFTOOL_BATCH_CHUNK) {
+            let mut session = match self.lock_healthy() {
+                Ok(s) => s,
+                Err(e) => {
+                    all_results.extend(chunk.iter().map(|(p, _)| {
                         (
                             p.clone(),
                             Err(ExifError::Provider(format!("exiftool 会话不可用: {e}"))),
                         )
-                    })
-                    .collect()
-            }
-        };
-        let paths: Vec<&Path> = files.iter().map(|(p, _)| p.as_path()).collect();
-        let args = Self::command_args(&paths);
-        let out = match session.execute(&args) {
-            Ok(o) => o,
-            Err(e) => {
-                return files
-                    .iter()
-                    .map(|(p, _)| {
+                    }));
+                    continue;
+                }
+            };
+            let paths: Vec<&Path> = chunk.iter().map(|(p, _)| p.as_path()).collect();
+            let args = Self::command_args(&paths);
+            let out = match session.execute(&args) {
+                Ok(o) => o,
+                Err(e) => {
+                    all_results.extend(chunk.iter().map(|(p, _)| {
                         (
                             p.clone(),
                             Err(ExifError::Provider(format!("exiftool 批量提取失败: {e}"))),
                         )
-                    })
-                    .collect()
+                    }));
+                    continue;
+                }
+            };
+            let arr: Vec<JsonValue> = serde_json::from_str(&out).unwrap_or_default();
+            // 按 SourceFile 匹配回每个文件（Windows 回显可能是反斜杠，统一正斜杠）
+            let mut map = std::collections::HashMap::with_capacity(arr.len());
+            for v in arr {
+                if let Some(sf) = v.get("SourceFile").and_then(|x| x.as_str()) {
+                    map.insert(sf.replace('\\', "/"), v);
+                }
             }
-        };
-        let arr: Vec<JsonValue> = serde_json::from_str(&out).unwrap_or_default();
-        // 按 SourceFile 匹配回每个文件（exiftool 与输入同序）
-        let mut map = std::collections::HashMap::new();
-        for v in arr {
-            if let Some(sf) = v.get("SourceFile").and_then(|x| x.as_str()) {
-                // 与下方查找键同一归一化（Windows 回显可能是反斜杠）
-                map.insert(sf.replace('\\', "/"), v);
-            }
-        }
-        files
-            .iter()
-            .map(|(p, _)| {
+            all_results.extend(chunk.iter().map(|(p, _)| {
                 let key = p.to_string_lossy().replace('\\', "/");
-                let res = map.get(&key).map(|v| exif_json_to_meta(v, p)).unwrap_or_else(|| {
-                    Err(ExifError::Parse(format!("exiftool 未返回 {} 的结果", p.display())))
-                });
+                let res = map
+                    .get(&key)
+                    .map(|v| exif_json_to_meta(v, p))
+                    .unwrap_or_else(|| {
+                        Err(ExifError::Parse(format!(
+                            "exiftool 未返回 {} 的结果",
+                            p.display()
+                        )))
+                    });
                 (p.clone(), res)
-            })
-            .collect()
+            }));
+        }
+        all_results
     }
 }
 
@@ -497,7 +828,9 @@ fn exif_json_to_meta(v: &JsonValue, path: &Path) -> Result<ExifMetadata, ExifErr
     meta.camera.make = str_opt("Make");
     meta.camera.model = str_opt("Model");
     meta.camera.lens = str_opt("LensModel").or_else(|| str_opt("Lens"));
-    meta.date_time_original = str_opt("DateTimeOriginal");
+    meta.date_time_original = str_opt("DateTimeOriginal")
+        .or_else(|| str_opt("CreateDate"))
+        .or_else(|| str_opt("MediaCreateDate"));
     meta.shooting.white_balance = str_opt("WhiteBalance");
     meta.color_space = str_opt("ColorSpace");
 
@@ -1120,5 +1453,178 @@ mod tests {
         }
         let fp = parse_af_info(&af).expect("大端应可解析");
         assert_eq!(fp.shape, FocusShape::Rectangle);
+    }
+
+    /// 构造带 ExifIFD `DateTimeOriginal` 的最小合法 TIFF 块（大端/小端均可测）。
+    fn build_minimal_tiff_with_date(date_ascii: &str, tag: u16, big_endian: bool) -> Vec<u8> {
+        let mut tiff = Vec::new();
+        let push_u16 = |b: &mut Vec<u8>, v: u16| {
+            if big_endian {
+                b.extend_from_slice(&v.to_be_bytes());
+            } else {
+                b.extend_from_slice(&v.to_le_bytes());
+            }
+        };
+        let push_u32 = |b: &mut Vec<u8>, v: u32| {
+            if big_endian {
+                b.extend_from_slice(&v.to_be_bytes());
+            } else {
+                b.extend_from_slice(&v.to_le_bytes());
+            }
+        };
+        // Header (8B): byte order + 0x002A + IFD0 offset (8)
+        tiff.extend_from_slice(if big_endian { b"MM" } else { b"II" });
+        push_u16(&mut tiff, 0x002A);
+        push_u32(&mut tiff, 8);
+        // IFD0 at 8 (18B): 1 entry (ExifIFDPointer -> 26) + next IFD = 0
+        push_u16(&mut tiff, 1);
+        push_u16(&mut tiff, 0x8769);
+        push_u16(&mut tiff, 4); // LONG
+        push_u32(&mut tiff, 1);
+        push_u32(&mut tiff, 26);
+        push_u32(&mut tiff, 0);
+        // ExifIFD at 26 (18B): 1 entry (tag -> ASCII at 44) + next IFD = 0
+        let mut date_bytes = date_ascii.as_bytes().to_vec();
+        date_bytes.push(0);
+        push_u16(&mut tiff, 1);
+        push_u16(&mut tiff, tag);
+        push_u16(&mut tiff, 2); // ASCII
+        push_u32(&mut tiff, date_bytes.len() as u32);
+        push_u32(&mut tiff, 44);
+        push_u32(&mut tiff, 0);
+        // ASCII payload at 44
+        tiff.extend_from_slice(&date_bytes);
+        tiff
+    }
+
+    #[test]
+    fn test_read_capture_date_fast_jpeg_exif_and_mtime_fallback() {
+        let dir = TempDir::new().unwrap();
+        // 1) JPEG APP1 EXIF DateTimeOriginal（小端）
+        let tiff = build_minimal_tiff_with_date("2026:05:12 07:15:30", 0x9003, false);
+        let mut jpeg = vec![0xFF, 0xD8, 0xFF, 0xE1];
+        let seg_len = (2 + 6 + tiff.len()) as u16;
+        jpeg.extend_from_slice(&seg_len.to_be_bytes());
+        jpeg.extend_from_slice(b"Exif\0\0");
+        jpeg.extend_from_slice(&tiff);
+        jpeg.extend_from_slice(&[0xFF, 0xD9]);
+
+        let jpg_path = dir.path().join("with_exif.jpg");
+        std::fs::write(&jpg_path, &jpeg).unwrap();
+        let parsed = read_capture_date_fast(&jpg_path, &ImageFormat::Jpeg).unwrap();
+        assert_eq!(parsed.date_time, "2026:05:12 07:15:30");
+        assert_eq!(parsed.date_ymd, "2026-05-12");
+        assert_eq!(parsed.source, CaptureDateSource::ExifOriginal);
+
+        // 2) TIFF-based RAW（大端 CreateDate 0x9004）
+        let raw_tiff = build_minimal_tiff_with_date("2025:11:03 16:40:00", 0x9004, true);
+        let raw_path = dir.path().join("bird.nef");
+        std::fs::write(&raw_path, &raw_tiff).unwrap();
+        let parsed_raw =
+            read_capture_date_fast(&raw_path, &ImageFormat::Raw("NEF".into())).unwrap();
+        assert_eq!(parsed_raw.date_ymd, "2025-11-03");
+        assert_eq!(parsed_raw.source, CaptureDateSource::CreateDate);
+
+        // 3) 无 EXIF JPEG → 自动回退文件 mtime
+        let plain = dir.path().join("no_exif.jpg");
+        std::fs::write(&plain, b"\xFF\xD8\xFF\xD9").unwrap();
+        let fallback = read_capture_date_fast(&plain, &ImageFormat::Jpeg).unwrap();
+        assert_eq!(fallback.source, CaptureDateSource::FileMtime);
+        assert_eq!(fallback.date_ymd.len(), 10);
+
+        // 4) exiftool JSON 回退 CreateDate / MediaCreateDate
+        let v = serde_json::json!({ "MediaCreateDate": "2026:09:01 12:00:00" });
+        let meta = exif_json_to_meta(&v, &plain).unwrap();
+        assert_eq!(meta.date_time_original.as_deref(), Some("2026:09:01 12:00:00"));
+    }
+
+    #[test]
+    fn test_fast_exif_parsers_never_panic_on_corrupted_or_truncated_inputs() {
+        let dir = TempDir::new().unwrap();
+        // 1) 空字节、极短字节、非 0xFF 畸形 JPEG、seg_len=0/1/超大截断
+        let malformed_jpegs: &[&[u8]] = &[
+            b"",
+            b"\xFF",
+            b"\xFF\xD8",
+            b"\xFF\xD8\x00\x01\x02\x03\x04\x05",
+            b"\xFF\xD8\xFF\xE1\x00\x00Exif\0\0",
+            b"\xFF\xD8\xFF\xE1\x00\x01",
+            b"\xFF\xD8\xFF\xE1\xFF\xFFExif\0\0II\x2A\x00",
+            b"\xFF\xD8\xFF\xFF\xFF\xFF",
+        ];
+        for bytes in malformed_jpegs {
+            assert!(parse_exif_date_from_jpeg(bytes).is_none());
+        }
+
+        // 2) 畸形 TIFF：极大 IFD0 偏移 / u32::MAX ASCII 偏移 / 超大 count / 全零日期
+        let mut overflow_tiff = Vec::new();
+        overflow_tiff.extend_from_slice(b"II\x2A\x00");
+        overflow_tiff.extend_from_slice(&u32::MAX.to_le_bytes());
+        assert!(parse_exif_date_from_tiff(&overflow_tiff).is_none());
+
+        let mut bad_ascii_off = build_minimal_tiff_with_date("2026:05:12 07:15:30", 0x9003, false);
+        // 把 ExifIFD 第 1 项的值偏移覆写为 u32::MAX，触发 checked_add 防溢出
+        bad_ascii_off[26 + 2 + 8..26 + 2 + 12].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(parse_exif_date_from_tiff(&bad_ascii_off).is_none());
+
+        let zero_date_tiff = build_minimal_tiff_with_date("0000:00:00 00:00:00", 0x9003, false);
+        assert!(parse_exif_date_from_tiff(&zero_date_tiff).is_none());
+
+        // 3) 损坏文件通过 read_capture_date_fast 也不 panic，并安全回退 FileMtime
+        let bad_file = dir.path().join("corrupt.jpg");
+        std::fs::write(&bad_file, b"\xFF\xD8\xFF\xE1\xFF\xFFExif\0\0II\x2A\x00\xFF\xFF\xFF\xFF").unwrap();
+        let fallback = read_capture_date_fast(&bad_file, &ImageFormat::Jpeg).unwrap();
+        assert_eq!(fallback.source, CaptureDateSource::FileMtime);
+    }
+
+    #[test]
+    fn test_find_bundled_exiftool_portable_and_appdir_fhs() {
+        let dir = TempDir::new().unwrap();
+        // 1. 便携布局：exe 同级 exiftool/
+        let portable_exif = dir.path().join("portable").join("exiftool");
+        std::fs::create_dir_all(&portable_exif).unwrap();
+        let portable_exe = dir.path().join("portable").join("ftpt");
+        assert_eq!(
+            ExifToolProvider::find_bundled_near_exe(&portable_exe),
+            Some(portable_exif)
+        );
+
+        // 2. AppImage / FHS 布局：usr/bin/ftpt → usr/share/ftpt/exiftool/
+        let appdir = dir.path().join("appdir");
+        let bin_dir = appdir.join("usr").join("bin");
+        let share_exif = appdir.join("usr").join("share").join("ftpt").join("exiftool");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(&share_exif).unwrap();
+        let appdir_exe = bin_dir.join("ftpt");
+        assert_eq!(
+            ExifToolProvider::find_bundled_near_exe(&appdir_exe),
+            Some(share_exif)
+        );
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn test_resolve_cmd_from_root_supports_exiftool_dir_linux_subdir_and_file() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().join("exiftool");
+        let linux_dir = root.join("linux");
+        std::fs::create_dir_all(&linux_dir).unwrap();
+        let script = linux_dir.join("exiftool");
+        std::fs::write(&script, "#!/usr/bin/env perl\n").unwrap();
+
+        // 传入 exiftool/ 目录
+        let (prog, args) = ExifToolProvider::resolve_cmd_from_root(&root).unwrap();
+        assert_eq!(prog, PathBuf::from("perl"));
+        assert_eq!(args, vec![script.to_string_lossy().into_owned()]);
+
+        // 直接传入 exiftool/linux/ 目录也兼容
+        let (prog2, args2) = ExifToolProvider::resolve_cmd_from_root(&linux_dir).unwrap();
+        assert_eq!(prog2, PathBuf::from("perl"));
+        assert_eq!(args2, vec![script.to_string_lossy().into_owned()]);
+
+        // 直接传入脚本文件路径
+        let (prog3, args3) = ExifToolProvider::resolve_cmd_from_root(&script).unwrap();
+        assert_eq!(prog3, script);
+        assert!(args3.is_empty());
     }
 }

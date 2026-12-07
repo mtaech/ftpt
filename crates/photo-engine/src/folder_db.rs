@@ -167,7 +167,99 @@ pub struct FolderDb {
     root: PathBuf,
 }
 
+/// 单条待批量写入目标库的导入元数据（跨表聚合：XMP / 关键词 / 调整 / 识别 / EXIF）。
+#[derive(Debug, Clone)]
+pub struct ImportedMetadataRecord {
+    /// 目标文件完整路径（用于 `xmp_meta`、`keywords`、`exif_cache` 键）
+    pub dest_path: PathBuf,
+    /// 相对目标根目录的正斜杠路径（用于 `adjustments`、`recognition` 键）
+    pub dest_rel_path: String,
+    pub xmp: Option<XmpMetadata>,
+    pub adjustments: Option<AdjustParams>,
+    pub recognition: Option<Recognition>,
+    pub keywords: Option<Vec<String>>,
+    pub exif: Option<ExifMetadata>,
+}
+
+/// 对 URI 路径做标准 UTF-8 percent-encoding（供只读 `immutable=1` SQLite URI 使用）：
+/// 仅保留安全 ASCII 字符，将非 ASCII（中文等）与 `?`/`#`/`%`/空格按字节编码为 `%XX`，
+/// 避免把多字节 UTF-8 按 Latin-1 转 `char` 导致中文目录打开失败。
+fn encode_sqlite_uri_path(path: &Path) -> String {
+    let raw = path.to_string_lossy().replace('\\', "/");
+    // Windows 盘符路径 `C:/...` 在 `file:` URI 中需前置 `/`（即 `file:///C:/...`）
+    let prefixed = if raw.len() >= 2
+        && raw.as_bytes()[0].is_ascii_alphabetic()
+        && raw.as_bytes()[1] == b':'
+    {
+        format!("/{raw}")
+    } else {
+        raw
+    };
+    let mut out = String::with_capacity(prefixed.len() + 24);
+    for &b in prefixed.as_bytes() {
+        let safe = b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~' | b':');
+        if safe {
+            out.push(b as char);
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(&mut out, "%{b:02X}");
+        }
+    }
+    out
+}
+
 impl FolderDb {
+    /// 以严格只读模式打开目录下已存在的 `.pt/data.db`：
+    /// - `.pt/data.db` 不存在时返回 `Ok(None)`，**绝不创建 `.pt/` 目录**；
+    /// - 使用 `SQLITE_OPEN_READ_ONLY`，**不执行 `PRAGMA journal_mode=WAL`、不跑 migration**；
+    /// - 若目录中无非空 `-wal` 文件，**优先直接以 `mode=ro&immutable=1` 打开**，避免 SQLite 在可写存储卡上
+    ///   对既有 WAL 库静默创建 `-shm`/`-wal`；
+    /// - 若存在非空 `-wal`（有未合并事务），先以普通只读打开以读出最新 WAL 数据，若因只读介质建 `-shm`
+    ///   失败再回退 `immutable=1`。
+    pub fn open_readonly_in_dir(dir: &Path) -> Result<Option<Self>, FolderDbError> {
+        let pt_dir = dir.join(".pt");
+        let db_path = pt_dir.join("data.db");
+        if !db_path.is_file() {
+            return Ok(None);
+        }
+        let has_nonempty_wal = std::fs::metadata(pt_dir.join("data.db-wal"))
+            .map(|m| m.is_file() && m.len() > 0)
+            .unwrap_or(false);
+
+        let ro_flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+            | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let open_immutable = || -> Result<rusqlite::Connection, rusqlite::Error> {
+            let uri = format!("file:{}?mode=ro&immutable=1", encode_sqlite_uri_path(&db_path));
+            rusqlite::Connection::open_with_flags(
+                &uri,
+                ro_flags | rusqlite::OpenFlags::SQLITE_OPEN_URI,
+            )
+        };
+
+        let conn = if !has_nonempty_wal {
+            // 无待合并 WAL：直接 immutable 只读打开，100% 不触碰磁盘（零 -shm/-wal 写入）
+            open_immutable()?
+        } else {
+            // 存在非空 -wal：先尝试常规只读读取 WAL 中的最新提交，只读介质无法建 -shm 时回退 immutable
+            match rusqlite::Connection::open_with_flags(&db_path, ro_flags) {
+                Ok(c) => match c.query_row("SELECT 1 FROM sqlite_master LIMIT 1", [], |r| {
+                    r.get::<_, i64>(0)
+                }) {
+                    Ok(_) | Err(rusqlite::Error::QueryReturnedNoRows) => c,
+                    Err(_) => {
+                        drop(c);
+                        open_immutable()?
+                    }
+                },
+                Err(_) => open_immutable()?,
+            }
+        };
+        Ok(Some(Self {
+            conn: Arc::new(Mutex::new(conn)),
+            root: dir.to_path_buf(),
+        }))
+    }
+
     /// 在指定目录中打开或创建 `.pt/data.db`，自动迁移表结构。
     /// 自动处理从旧版 `.pt-cache.db` 的迁移。
     pub fn open_in_dir(dir: &Path) -> Result<Self, FolderDbError> {
@@ -244,17 +336,40 @@ impl FolderDb {
 
         let conn = self.conn.lock();
         let params = exif_to_params(path_str.as_ref(), size, mtime, exif);
-        conn.execute(
-            "INSERT OR REPLACE INTO exif_cache
-             (path, file_size, mtime_ns, make, model, lens, exposure_time, f_number, iso,
-              focal_length, exposure_compensation, white_balance, date_time_original,
-              image_width, image_height, file_size_cache, color_space, orientation,
-              gps_lat_deg, gps_lat_min, gps_lat_sec,
-              gps_lon_deg, gps_lon_min, gps_lon_sec, gps_altitude, focus_point)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26)",
-            rusqlite::params_from_iter(params.iter().map(|b| b.as_ref())),
-        )?;
+        let mut stmt = conn.prepare_cached(PUT_EXIF_SQL)?;
+        stmt.execute(rusqlite::params_from_iter(params.iter().map(|b| b.as_ref())))?;
         Ok(())
+    }
+
+    /// 单事务批量写入 EXIF 缓存（在持锁前收集磁盘指纹，避免持锁期间阻塞 stat）。
+    pub fn put_exif_batch(
+        &self,
+        items: &[(&Path, &ExifMetadata)],
+    ) -> Result<usize, FolderDbError> {
+        if items.is_empty() {
+            return Ok(0);
+        }
+        let mut prepared = Vec::with_capacity(items.len());
+        for &(path, exif) in items {
+            let Ok((size, mtime)) = file_fingerprint(path) else {
+                continue;
+            };
+            prepared.push((path.to_string_lossy().into_owned(), size, mtime, exif));
+        }
+        if prepared.is_empty() {
+            return Ok(0);
+        }
+        let conn = self.conn.lock();
+        let tx = conn.unchecked_transaction()?;
+        {
+            let mut stmt = tx.prepare_cached(PUT_EXIF_SQL)?;
+            for (path_str, size, mtime, exif) in &prepared {
+                let params = exif_to_params(path_str.as_str(), *size, *mtime, exif);
+                stmt.execute(rusqlite::params_from_iter(params.iter().map(|b| b.as_ref())))?;
+            }
+        }
+        tx.commit()?;
+        Ok(prepared.len())
     }
 
     /// 获取或提取：缓存命中直接返回；未命中则提取、写入缓存、返回。
@@ -321,32 +436,53 @@ impl FolderDb {
     pub fn get_xmp(&self, path: &Path) -> Result<Option<XmpMetadata>, FolderDbError> {
         let path_str = path.to_string_lossy();
         let conn = self.conn.lock();
-        match conn.query_row(
-            "SELECT rating, color_label, flag FROM xmp_meta WHERE path = ?1",
-            rusqlite::params![path_str.as_ref()],
-            |row| {
-                Ok(XmpMetadata {
-                    rating: row.get::<_, i32>(0)? as u8,
-                    color_label: row.get(1)?,
-                    flag: row.get(2)?,
-                })
-            },
-        ) {
-            Ok(m) => Ok(Some(m)),
-            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
-            Err(e) => Err(e.into()),
-        }
+        let mut stmt = conn.prepare_cached(GET_XMP_SQL)?;
+        query_xmp_with_stmt(&mut stmt, path_str.as_ref())
     }
 
     /// 写入 XMP 缓存。
     pub fn put_xmp(&self, path: &Path, meta: &XmpMetadata) -> Result<(), FolderDbError> {
         let path_str = path.to_string_lossy();
         let conn = self.conn.lock();
-        conn.execute(
-            "INSERT OR REPLACE INTO xmp_meta (path, rating, color_label, flag) VALUES (?1, ?2, ?3, ?4)",
-            rusqlite::params![path_str.as_ref(), meta.rating as i32, meta.color_label, meta.flag],
-        )?;
+        let mut stmt = conn.prepare_cached(PUT_XMP_SQL)?;
+        stmt.execute(rusqlite::params![
+            path_str.as_ref(),
+            meta.rating as i32,
+            meta.color_label,
+            meta.flag
+        ])?;
         Ok(())
+    }
+
+    /// 单事务批量读改写 XMP 缓存（替代前台循环逐条 get_xmp + put_xmp 自提交）。
+    pub fn update_xmp_batch(
+        &self,
+        paths: &[&Path],
+        mut update: impl FnMut(&mut XmpMetadata),
+    ) -> Result<usize, FolderDbError> {
+        if paths.is_empty() {
+            return Ok(0);
+        }
+        let conn = self.conn.lock();
+        let tx = conn.unchecked_transaction()?;
+        {
+            let mut get_stmt = tx.prepare_cached(GET_XMP_SQL)?;
+            let mut put_stmt = tx.prepare_cached(PUT_XMP_SQL)?;
+            for &path in paths {
+                let path_str = path.to_string_lossy();
+                let mut meta = query_xmp_with_stmt(&mut get_stmt, path_str.as_ref())?
+                    .unwrap_or_default();
+                update(&mut meta);
+                put_stmt.execute(rusqlite::params![
+                    path_str.as_ref(),
+                    meta.rating as i32,
+                    meta.color_label,
+                    meta.flag
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(paths.len())
     }
 
     /// 全量读取 xmp_meta 真相表（扫描闭包一次性载入内存，替代逐文件点查询）。
@@ -379,34 +515,28 @@ impl FolderDb {
     /// UPSERT 一条识别结果。rel_path 使用正斜杠归一化。
     pub fn upsert_recognition(&self, rel_path: &str, rec: &Recognition) -> Result<(), FolderDbError> {
         let conn = self.conn.lock();
-        let normalized = rel_path.replace('\\', "/");
-        let bbox_str = rec.bbox.as_ref().map(|b| b.to_db_string());
-        let candidates_str = serde_json::to_string(&rec.candidates)?;
-        let subjects_str = serde_json::to_string(&rec.subjects)?;
-        // bird_id 列即名录主键（taxon_id），列名保持历史不动；BioCLIP 预测不在名录中时为 NULL。
-        // ranks 是七级分类明细，不持久化（识别当次可用，落库无消费方）。
-        conn.execute(
-            "INSERT OR REPLACE INTO recognition
-             (rel_path, status, bird_id, bird_name, class_index, confidence,
-              bbox, candidates, failure_stage, recognized_at,
-              latin_name, cn_level, subjects)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
-            rusqlite::params![
-                normalized,
-                rec.status.as_str(),
-                rec.taxon.as_ref().and_then(|t| t.taxon_id),
-                rec.taxon.as_ref().map(|t| t.cn_name.as_str()),
-                rec.class_index.map(|v| v as i64),
-                rec.confidence,
-                bbox_str,
-                candidates_str,
-                rec.failure_stage.as_str(),
-                rec.recognized_at,
-                rec.taxon.as_ref().map(|t| t.latin_name.as_str()),
-                rec.taxon.as_ref().map(|t| t.cn_level.as_str()),
-                subjects_str,
-            ],
-        )?;
+        let mut stmt = conn.prepare_cached(UPSERT_RECOGNITION_SQL)?;
+        exec_upsert_recognition(&mut stmt, rel_path, rec)
+    }
+
+    /// 单事务批量 UPSERT 识别结果（复用 prepared statement，逻辑与 `upsert_recognition` 一致）。
+    /// 空切片直接返回 `Ok(())`。rel_path 同样做正斜杠归一化。
+    pub fn upsert_recognitions_batch(
+        &self,
+        items: &[(&str, &Recognition)],
+    ) -> Result<(), FolderDbError> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        let conn = self.conn.lock();
+        let tx = conn.unchecked_transaction()?;
+        {
+            let mut stmt = tx.prepare_cached(UPSERT_RECOGNITION_SQL)?;
+            for (rel_path, rec) in items {
+                exec_upsert_recognition(&mut stmt, rel_path, rec)?;
+            }
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -509,21 +639,8 @@ impl FolderDb {
     pub fn put_adjustments(&self, rel_path: &str, params: &AdjustParams) -> Result<(), FolderDbError> {
         let conn = self.conn.lock();
         let normalized = rel_path.replace('\\', "/");
-        conn.execute(
-            "INSERT OR REPLACE INTO adjustments
-                (rel_path, exposure, contrast, saturation, shadows, highlights, temperature, tint)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            rusqlite::params![
-                normalized,
-                params.exposure as f64,
-                params.contrast as i64,
-                params.saturation as i64,
-                params.shadows as i64,
-                params.highlights as i64,
-                params.temperature as i64,
-                params.tint as i64,
-            ],
-        )?;
+        let mut stmt = conn.prepare_cached(PUT_ADJUSTMENTS_SQL)?;
+        exec_put_adjustments(&mut stmt, &normalized, params)?;
         Ok(())
     }
 
@@ -531,36 +648,35 @@ impl FolderDb {
     pub fn get_adjustments(&self, rel_path: &str) -> Result<Option<AdjustParams>, FolderDbError> {
         let conn = self.conn.lock();
         let normalized = rel_path.replace('\\', "/");
-        let mut stmt = conn.prepare_cached(
-            "SELECT exposure, contrast, saturation, shadows, highlights, temperature, tint
-             FROM adjustments WHERE rel_path = ?1",
-        )?;
-        // i64 → i32 用 try_from：越界（数据损坏）报错而非静默截断
-        match stmt.query_row(rusqlite::params![normalized], |row| {
-            Ok((
-                row.get::<_, f64>(0)?,
-                row.get::<_, i64>(1)?,
-                row.get::<_, i64>(2)?,
-                row.get::<_, i64>(3)?,
-                row.get::<_, i64>(4)?,
-                row.get::<_, i64>(5)?,
-                row.get::<_, i64>(6)?,
-            ))
-        }) {
-            Ok((exposure, contrast, saturation, shadows, highlights, temperature, tint)) => {
-                Ok(Some(adjust_params_from_parts(
-                    exposure,
-                    contrast,
-                    saturation,
-                    shadows,
-                    highlights,
-                    temperature,
-                    tint,
-                )?))
-            }
-            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
-            Err(e) => Err(e.into()),
+        let mut stmt = conn.prepare_cached(GET_ADJUSTMENTS_SQL)?;
+        query_adjustments_with_stmt(&mut stmt, &normalized)
+    }
+
+    /// 单事务批量读取旧调整参数并写入新参数，返回 `(归一化相对路径, 改前参数)` 供撤销日志使用。
+    pub fn put_adjustments_batch(
+        &self,
+        rel_paths: &[&str],
+        params: &AdjustParams,
+    ) -> Result<Vec<(String, AdjustParams)>, FolderDbError> {
+        if rel_paths.is_empty() {
+            return Ok(Vec::new());
         }
+        let conn = self.conn.lock();
+        let tx = conn.unchecked_transaction()?;
+        let mut history = Vec::with_capacity(rel_paths.len());
+        {
+            let mut get_stmt = tx.prepare_cached(GET_ADJUSTMENTS_SQL)?;
+            let mut put_stmt = tx.prepare_cached(PUT_ADJUSTMENTS_SQL)?;
+            for &rel_path in rel_paths {
+                let normalized = rel_path.replace('\\', "/");
+                let before = query_adjustments_with_stmt(&mut get_stmt, &normalized)?
+                    .unwrap_or_default();
+                exec_put_adjustments(&mut put_stmt, &normalized, params)?;
+                history.push((normalized, before));
+            }
+        }
+        tx.commit()?;
+        Ok(history)
     }
 
     /// 全量读取调整行（rel_path → 参数）。重扫回填「已调整」标识用：
@@ -728,23 +844,154 @@ impl FolderDb {
 
     // ── keywords 真相表（用户关键词标签，键为完整路径，不可当缓存清除）──
 
-    /// 全量替换某路径的关键词集合：先删后插（原子语义由 conn 互斥保证，
-    /// 无其他线程可穿插）。关键词归一化：去首尾空白、去空串、去重（保序）。
+    /// 全量替换某路径的关键词集合：单事务内先删后插（原子语义，避免中途失败丢关键词或逐词自提交）。
+    /// 关键词归一化：去首尾空白、去空串、去重（保序）。
     pub fn set_keywords(&self, path: &str, keywords: &[String]) -> Result<(), FolderDbError> {
         let conn = self.conn.lock();
-        conn.execute("DELETE FROM keywords WHERE path = ?1", rusqlite::params![path])?;
-        let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
-        for kw in keywords {
-            let trimmed = kw.trim();
-            if trimmed.is_empty() || !seen.insert(trimmed) {
-                continue;
+        let tx = conn.unchecked_transaction()?;
+        {
+            let mut del_stmt = tx.prepare_cached("DELETE FROM keywords WHERE path = ?1")?;
+            let mut ins_stmt =
+                tx.prepare_cached("INSERT INTO keywords (path, keyword) VALUES (?1, ?2)")?;
+            del_stmt.execute(rusqlite::params![path])?;
+            let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+            for kw in keywords {
+                let trimmed = kw.trim();
+                if trimmed.is_empty() || !seen.insert(trimmed) {
+                    continue;
+                }
+                ins_stmt.execute(rusqlite::params![path, trimmed])?;
             }
-            conn.execute(
-                "INSERT INTO keywords (path, keyword) VALUES (?1, ?2)",
-                rusqlite::params![path, trimmed],
-            )?;
         }
+        tx.commit()?;
         Ok(())
+    }
+
+    /// 单事务批量写入目标目录的 `xmp_meta` 与 `keywords`（导入收尾元数据迁移专用）。
+    /// 返回写入的记录总数（xmp 条数 + keywords 路径条数）。
+    pub fn put_xmp_and_keywords_batch(
+        &self,
+        xmp_items: &[(&Path, &XmpMetadata)],
+        keyword_items: &[(&str, &[String])],
+    ) -> Result<usize, FolderDbError> {
+        if xmp_items.is_empty() && keyword_items.is_empty() {
+            return Ok(0);
+        }
+        let conn = self.conn.lock();
+        let tx = conn.unchecked_transaction()?;
+        let mut written = 0usize;
+        {
+            if !xmp_items.is_empty() {
+                let mut put_xmp = tx.prepare_cached(PUT_XMP_SQL)?;
+                for &(path, meta) in xmp_items {
+                    let path_str = path.to_string_lossy();
+                    put_xmp.execute(rusqlite::params![
+                        path_str.as_ref(),
+                        meta.rating as i32,
+                        meta.color_label,
+                        meta.flag
+                    ])?;
+                    written += 1;
+                }
+            }
+            if !keyword_items.is_empty() {
+                let mut del_kw = tx.prepare_cached("DELETE FROM keywords WHERE path = ?1")?;
+                let mut ins_kw =
+                    tx.prepare_cached("INSERT INTO keywords (path, keyword) VALUES (?1, ?2)")?;
+                for &(path, keywords) in keyword_items {
+                    del_kw.execute(rusqlite::params![path])?;
+                    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+                    for kw in keywords {
+                        let trimmed = kw.trim();
+                        if trimmed.is_empty() || !seen.insert(trimmed) {
+                            continue;
+                        }
+                        ins_kw.execute(rusqlite::params![path, trimmed])?;
+                    }
+                    written += 1;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(written)
+    }
+
+    /// 单事务跨表批量写入导入元数据（`xmp_meta` + `keywords` + `adjustments` + `recognition` + `exif_cache`）。
+    /// 在持锁前收集 EXIF 磁盘指纹，避免持锁期间阻塞 stat；返回成功写入的非空记录数。
+    pub fn write_imported_metadata_batch(
+        &self,
+        records: &[ImportedMetadataRecord],
+    ) -> Result<usize, FolderDbError> {
+        if records.is_empty() {
+            return Ok(0);
+        }
+        let mut exif_prepared: Vec<(String, u64, u64, &ExifMetadata)> = Vec::new();
+        for rec in records {
+            if let Some(exif) = rec.exif.as_ref()
+                && let Ok((size, mtime)) = file_fingerprint(&rec.dest_path)
+            {
+                exif_prepared.push((rec.dest_path.to_string_lossy().into_owned(), size, mtime, exif));
+            }
+        }
+
+        let conn = self.conn.lock();
+        let tx = conn.unchecked_transaction()?;
+        let mut written = 0usize;
+        {
+            let mut put_xmp = tx.prepare_cached(PUT_XMP_SQL)?;
+            let mut del_kw = tx.prepare_cached("DELETE FROM keywords WHERE path = ?1")?;
+            let mut ins_kw =
+                tx.prepare_cached("INSERT INTO keywords (path, keyword) VALUES (?1, ?2)")?;
+            let mut put_adj = tx.prepare_cached(PUT_ADJUSTMENTS_SQL)?;
+            let mut put_rec = tx.prepare_cached(UPSERT_RECOGNITION_SQL)?;
+            let mut put_exif = tx.prepare_cached(PUT_EXIF_SQL)?;
+
+            for rec in records {
+                let mut touched = false;
+                let dest_path_str = rec.dest_path.to_string_lossy();
+                let rel_norm = rec.dest_rel_path.replace('\\', "/");
+
+                if let Some(xmp) = rec.xmp.as_ref() {
+                    put_xmp.execute(rusqlite::params![
+                        dest_path_str.as_ref(),
+                        xmp.rating as i32,
+                        xmp.color_label,
+                        xmp.flag
+                    ])?;
+                    touched = true;
+                }
+                if let Some(keywords) = rec.keywords.as_ref() {
+                    del_kw.execute(rusqlite::params![dest_path_str.as_ref()])?;
+                    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+                    for kw in keywords {
+                        let trimmed = kw.trim();
+                        if trimmed.is_empty() || !seen.insert(trimmed) {
+                            continue;
+                        }
+                        ins_kw.execute(rusqlite::params![dest_path_str.as_ref(), trimmed])?;
+                    }
+                    touched = true;
+                }
+                if let Some(adj) = rec.adjustments.as_ref() {
+                    exec_put_adjustments(&mut put_adj, &rel_norm, adj)?;
+                    touched = true;
+                }
+                if let Some(recognition) = rec.recognition.as_ref() {
+                    exec_upsert_recognition(&mut put_rec, &rel_norm, recognition)?;
+                    touched = true;
+                }
+                if touched {
+                    written += 1;
+                }
+            }
+
+            for (path_str, size, mtime, exif) in &exif_prepared {
+                let params = exif_to_params(path_str.as_str(), *size, *mtime, exif);
+                put_exif.execute(rusqlite::params_from_iter(params.iter().map(|b| b.as_ref())))?;
+            }
+        }
+        tx.commit()?;
+        Ok(written.max(exif_prepared.len()))
     }
 
     /// 全量读取 keywords 真相表（扫描闭包一次性载入内存，键为完整路径字符串，
@@ -1223,6 +1470,139 @@ fn exif_to_params<'a>(
     ]
 }
 
+/// `put_exif` 与 `put_exif_batch` 共用的 SQL。
+const PUT_EXIF_SQL: &str =
+    "INSERT OR REPLACE INTO exif_cache
+     (path, file_size, mtime_ns, make, model, lens, exposure_time, f_number, iso,
+      focal_length, exposure_compensation, white_balance, date_time_original,
+      image_width, image_height, file_size_cache, color_space, orientation,
+      gps_lat_deg, gps_lat_min, gps_lat_sec,
+      gps_lon_deg, gps_lon_min, gps_lon_sec, gps_altitude, focus_point)
+     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26)";
+
+/// `get_xmp` 与 `update_xmp_batch` 共用的查询 SQL。
+const GET_XMP_SQL: &str = "SELECT rating, color_label, flag FROM xmp_meta WHERE path = ?1";
+
+/// `put_xmp` 与 `update_xmp_batch` 共用的写入 SQL。
+const PUT_XMP_SQL: &str =
+    "INSERT OR REPLACE INTO xmp_meta (path, rating, color_label, flag) VALUES (?1, ?2, ?3, ?4)";
+
+/// `get_adjustments` 与 `put_adjustments_batch` 共用的查询 SQL。
+const GET_ADJUSTMENTS_SQL: &str =
+    "SELECT exposure, contrast, saturation, shadows, highlights, temperature, tint
+     FROM adjustments WHERE rel_path = ?1";
+
+/// `put_adjustments` 与 `put_adjustments_batch` 共用的写入 SQL。
+const PUT_ADJUSTMENTS_SQL: &str =
+    "INSERT OR REPLACE INTO adjustments
+        (rel_path, exposure, contrast, saturation, shadows, highlights, temperature, tint)
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)";
+
+fn query_xmp_with_stmt(
+    stmt: &mut rusqlite::Statement<'_>,
+    path_str: &str,
+) -> Result<Option<XmpMetadata>, FolderDbError> {
+    match stmt.query_row(rusqlite::params![path_str], |row| {
+        Ok(XmpMetadata {
+            rating: row.get::<_, i32>(0)? as u8,
+            color_label: row.get(1)?,
+            flag: row.get(2)?,
+        })
+    }) {
+        Ok(m) => Ok(Some(m)),
+        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn query_adjustments_with_stmt(
+    stmt: &mut rusqlite::Statement<'_>,
+    normalized_rel: &str,
+) -> Result<Option<AdjustParams>, FolderDbError> {
+    // i64 → i32 用 try_from：越界（数据损坏）报错而非静默截断
+    match stmt.query_row(rusqlite::params![normalized_rel], |row| {
+        Ok((
+            row.get::<_, f64>(0)?,
+            row.get::<_, i64>(1)?,
+            row.get::<_, i64>(2)?,
+            row.get::<_, i64>(3)?,
+            row.get::<_, i64>(4)?,
+            row.get::<_, i64>(5)?,
+            row.get::<_, i64>(6)?,
+        ))
+    }) {
+        Ok((exposure, contrast, saturation, shadows, highlights, temperature, tint)) => {
+            Ok(Some(adjust_params_from_parts(
+                exposure,
+                contrast,
+                saturation,
+                shadows,
+                highlights,
+                temperature,
+                tint,
+            )?))
+        }
+        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn exec_put_adjustments(
+    stmt: &mut rusqlite::Statement<'_>,
+    normalized_rel: &str,
+    params: &AdjustParams,
+) -> Result<(), FolderDbError> {
+    stmt.execute(rusqlite::params![
+        normalized_rel,
+        params.exposure as f64,
+        params.contrast as i64,
+        params.saturation as i64,
+        params.shadows as i64,
+        params.highlights as i64,
+        params.temperature as i64,
+        params.tint as i64,
+    ])?;
+    Ok(())
+}
+
+/// `upsert_recognition` 与 `upsert_recognitions_batch` 共用的 SQL。
+const UPSERT_RECOGNITION_SQL: &str =
+    "INSERT OR REPLACE INTO recognition
+     (rel_path, status, bird_id, bird_name, class_index, confidence,
+      bbox, candidates, failure_stage, recognized_at,
+      latin_name, cn_level, subjects)
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)";
+
+/// 执行单条 recognition UPSERT（供单条与批量事务复用，确保两路径 SQL/绑定完全一致）。
+fn exec_upsert_recognition(
+    stmt: &mut rusqlite::Statement<'_>,
+    rel_path: &str,
+    rec: &Recognition,
+) -> Result<(), FolderDbError> {
+    let normalized = rel_path.replace('\\', "/");
+    let bbox_str = rec.bbox.as_ref().map(|b| b.to_db_string());
+    let candidates_str = serde_json::to_string(&rec.candidates)?;
+    let subjects_str = serde_json::to_string(&rec.subjects)?;
+    // bird_id 列即名录主键（taxon_id），列名保持历史不动；BioCLIP 预测不在名录中时为 NULL。
+    // ranks 是七级分类明细，不持久化（识别当次可用，落库无消费方）。
+    stmt.execute(rusqlite::params![
+        normalized,
+        rec.status.as_str(),
+        rec.taxon.as_ref().and_then(|t| t.taxon_id),
+        rec.taxon.as_ref().map(|t| t.cn_name.as_str()),
+        rec.class_index.map(|v| v as i64),
+        rec.confidence,
+        bbox_str,
+        candidates_str,
+        rec.failure_stage.as_str(),
+        rec.recognized_at,
+        rec.taxon.as_ref().map(|t| t.latin_name.as_str()),
+        rec.taxon.as_ref().map(|t| t.cn_level.as_str()),
+        subjects_str,
+    ])?;
+    Ok(())
+}
+
 /// 行 → Recognition（列序与各 SELECT 的列清单一致）。
 ///
 /// 物种字段映射：bird_id 列即 taxon_id（历史列名保留不动），bird_name 列即 cn_name。
@@ -1288,7 +1668,7 @@ fn row_to_recognition(row: &rusqlite::Row) -> rusqlite::Result<Result<Recognitio
 #[cfg(test)]
 mod tests {
     use super::*;
-    use photo_domain::{CameraInfo, GpsInfo, ShootingParams};
+    use photo_domain::{CameraInfo, GpsInfo, ShootingParams, SubjectSource};
     use tempfile::TempDir;
 
     fn make_exif() -> ExifMetadata {
@@ -1376,6 +1756,8 @@ mod tests {
                 confidence: Some(95.5),
                 candidates: vec![],
                 failure: RecognitionFailureStage::None,
+                source: SubjectSource::Auto,
+                verified: false,
             },
             SubjectRecognition {
                 index: 1,
@@ -1385,6 +1767,8 @@ mod tests {
                 confidence: Some(80.0),
                 candidates: vec![],
                 failure: RecognitionFailureStage::None,
+                source: SubjectSource::Picked,
+                verified: true,
             },
         ];
         db.upsert_recognition("photos/multi.jpg", &rec).unwrap();
@@ -1392,8 +1776,55 @@ mod tests {
         assert_eq!(got.subjects.len(), 2);
         // 主主体 = subjects[0]（顶层字段一致）
         assert_eq!(got.taxon.as_ref().and_then(|t| t.taxon_id), Some(42));
+        assert_eq!(got.subjects[0].source, SubjectSource::Auto);
+        assert!(!got.subjects[0].verified);
         assert_eq!(got.subjects[1].taxon.as_ref().and_then(|t| t.taxon_id), Some(7));
         assert_eq!(got.subjects[1].confidence, Some(80.0));
+        assert_eq!(got.subjects[1].source, SubjectSource::Picked);
+        assert!(got.subjects[1].verified);
+    }
+
+    #[test]
+    fn test_recognition_subjects_legacy_json_without_source_and_verified() {
+        // 旧版库写入的 subjects JSON 不含 source / verified 字段 → 读回默认 Auto + false
+        let tmp = TempDir::new().unwrap();
+        let db = FolderDb::open_in_dir(tmp.path()).unwrap();
+        let legacy_subjects_json = r#"[{
+            "index": 0,
+            "bbox": {"x1": 0.1, "y1": 0.2, "x2": 0.5, "y2": 0.6},
+            "taxon": {
+                "taxonId": 42,
+                "cnName": "大斑啄木鸟",
+                "latinName": "Dendrocopos major",
+                "cnLevel": "species",
+                "ranks": []
+            },
+            "classIndex": 123,
+            "confidence": 91.0,
+            "candidates": [],
+            "failure": "None"
+        }]"#;
+        {
+            let conn = db.conn.lock();
+            conn.execute(
+                "INSERT INTO recognition
+                 (rel_path, status, bird_id, bird_name, class_index, confidence,
+                  bbox, candidates, failure_stage, recognized_at, latin_name, cn_level, subjects)
+                 VALUES (?1, 'confirmed', 42, '大斑啄木鸟', 123, 91.0,
+                  '0.1,0.2,0.5,0.6', '[]', 'none', '2026-09-22T00:00:00Z',
+                  'Dendrocopos major', 'species', ?2)",
+                rusqlite::params!["photos/old_subjects.jpg", legacy_subjects_json],
+            )
+            .unwrap();
+        }
+        let got = db
+            .get_recognition("photos/old_subjects.jpg")
+            .unwrap()
+            .expect("旧 subjects 行应正常读出");
+        assert_eq!(got.subjects.len(), 1);
+        assert_eq!(got.subjects[0].source, SubjectSource::Auto);
+        assert!(!got.subjects[0].verified);
+        assert_eq!(got.subjects[0].taxon.as_ref().unwrap().cn_name, "大斑啄木鸟");
     }
 
     #[test]
@@ -2169,5 +2600,353 @@ mod tests {
         assert_eq!(rows[0].rel_path, "alive.jpg");
         // 幽灵行已被清掉（第二次读回同样只有 1 行）
         assert_eq!(db.load_duplicates().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn test_upsert_recognitions_batch_insert_and_overwrite() {
+        let tmp = TempDir::new().unwrap();
+        let db = FolderDb::open_in_dir(tmp.path()).unwrap();
+
+        // 空切片直接 Ok 且不写任何行
+        db.upsert_recognitions_batch(&[]).unwrap();
+        assert!(db.all_recognitions().unwrap().is_empty());
+
+        let rec1 = make_recognition();
+        let mut rec2 = make_recognition();
+        rec2.status = RecognitionStatus::Confirmed;
+        rec2.taxon = Some(TaxonMatch {
+            taxon_id: None,
+            cn_name: String::new(),
+            latin_name: "Corvus corax".into(),
+            cn_level: CnLevel::Missing,
+            ranks: vec![],
+        });
+        rec2.confidence = Some(72.0);
+
+        // 批量插入（含反斜杠路径归一化）
+        db.upsert_recognitions_batch(&[(r"sub\a.jpg", &rec1), ("b.jpg", &rec2)])
+            .unwrap();
+        assert_eq!(db.all_recognitions().unwrap().len(), 2);
+        let got_a = db.get_recognition("sub/a.jpg").unwrap().expect("a should exist");
+        assert_eq!(got_a.taxon.as_ref().map(|t| t.cn_name.as_str()), Some("大斑啄木鸟"));
+        let got_b = db.get_recognition("b.jpg").unwrap().expect("b should exist");
+        assert_eq!(got_b.status, RecognitionStatus::Confirmed);
+        assert_eq!(got_b.taxon.as_ref().map(|t| t.latin_name.as_str()), Some("Corvus corax"));
+
+        // 覆盖已有键 + 追加新键
+        let mut rec1_updated = rec1.clone();
+        rec1_updated.status = RecognitionStatus::Confirmed;
+        rec1_updated.taxon = Some(taxon(99, "乌鸫", "Turdus merula"));
+        rec1_updated.confidence = Some(91.0);
+        db.upsert_recognitions_batch(&[("sub/a.jpg", &rec1_updated), ("c.jpg", &rec2)])
+            .unwrap();
+        assert_eq!(db.all_recognitions().unwrap().len(), 3);
+        let got_a2 = db.get_recognition("sub/a.jpg").unwrap().expect("a should be updated");
+        assert_eq!(got_a2.taxon.as_ref().map(|t| t.cn_name.as_str()), Some("乌鸫"));
+        assert_eq!(got_a2.confidence, Some(91.0));
+        assert!(db.get_recognition("c.jpg").unwrap().is_some());
+    }
+
+    #[test]
+    fn test_put_exif_batch_roundtrip_and_skips_missing_file() {
+        let tmp = TempDir::new().unwrap();
+        let db = FolderDb::open_in_dir(tmp.path()).unwrap();
+
+        assert_eq!(db.put_exif_batch(&[]).unwrap(), 0);
+
+        let f1 = tmp.path().join("a.jpg");
+        let f2 = tmp.path().join("b.jpg");
+        let missing = tmp.path().join("missing.jpg");
+        std::fs::write(&f1, b"img1").unwrap();
+        std::fs::write(&f2, b"img2").unwrap();
+
+        let mut e1 = make_exif();
+        e1.camera.model = Some("Model-A".into());
+        let mut e2 = make_exif();
+        e2.camera.model = Some("Model-B".into());
+
+        let written = db
+            .put_exif_batch(&[(&f1, &e1), (&missing, &e1), (&f2, &e2)])
+            .unwrap();
+        assert_eq!(written, 2);
+        assert_eq!(
+            db.get_exif(&f1).unwrap().unwrap().camera.model.as_deref(),
+            Some("Model-A")
+        );
+        assert_eq!(
+            db.get_exif(&f2).unwrap().unwrap().camera.model.as_deref(),
+            Some("Model-B")
+        );
+        assert!(db.get_exif(&missing).unwrap().is_none());
+    }
+
+    #[test]
+    fn test_update_xmp_batch_mutates_existing_and_inserts_new() {
+        use photo_domain::{ColorLabel, Flag, Rating};
+
+        let tmp = TempDir::new().unwrap();
+        let db = FolderDb::open_in_dir(tmp.path()).unwrap();
+
+        assert_eq!(db.update_xmp_batch(&[], |_| {}).unwrap(), 0);
+
+        let p1 = tmp.path().join("a.jpg");
+        let p2 = tmp.path().join("b.jpg");
+        let mut initial = XmpMetadata::default();
+        initial.set_rating(Rating::Four);
+        initial.set_color_label(ColorLabel::Green);
+        db.put_xmp(&p1, &initial).unwrap();
+
+        let updated = db
+            .update_xmp_batch(&[&p1, &p2], |xmp| xmp.set_flag(Some(Flag::Pick)))
+            .unwrap();
+        assert_eq!(updated, 2);
+
+        let got1 = db.get_xmp(&p1).unwrap().unwrap();
+        assert_eq!(got1.rating(), Rating::Four);
+        assert_eq!(got1.color_label(), ColorLabel::Green);
+        assert_eq!(got1.flag(), Some(Flag::Pick));
+
+        let got2 = db.get_xmp(&p2).unwrap().unwrap();
+        assert_eq!(got2.rating(), Rating::None);
+        assert_eq!(got2.flag(), Some(Flag::Pick));
+    }
+
+    #[test]
+    fn test_put_adjustments_batch_returns_before_and_persists() {
+        let tmp = TempDir::new().unwrap();
+        let db = FolderDb::open_in_dir(tmp.path()).unwrap();
+
+        assert!(db.put_adjustments_batch(&[], &AdjustParams::default()).unwrap().is_empty());
+
+        let old = AdjustParams {
+            exposure: 0.75,
+            contrast: 12,
+            ..Default::default()
+        };
+        db.put_adjustments("a.jpg", &old).unwrap();
+
+        let next = AdjustParams {
+            exposure: -0.5,
+            saturation: 20,
+            ..Default::default()
+        };
+        let history = db
+            .put_adjustments_batch(&["a.jpg", r"sub\b.jpg"], &next)
+            .unwrap();
+
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0], ("a.jpg".to_string(), old));
+        assert_eq!(history[1], ("sub/b.jpg".to_string(), AdjustParams::default()));
+        assert_eq!(db.get_adjustments("a.jpg").unwrap(), Some(next));
+        assert_eq!(db.get_adjustments("sub/b.jpg").unwrap(), Some(next));
+    }
+
+    #[test]
+    #[ignore = "手动性能基准：200 条单条自提交 vs 单事务批量提交耗时对照"]
+    fn bench_batch_vs_single_200_rows() {
+        use photo_domain::{ColorLabel, Flag, Rating};
+        use std::time::Instant;
+
+        let tmp = TempDir::new().unwrap();
+        let db_single = FolderDb::open_in_dir(&tmp.path().join("single")).unwrap();
+        let db_batch = FolderDb::open_in_dir(&tmp.path().join("batch")).unwrap();
+        let files_dir = tmp.path().join("files");
+        std::fs::create_dir_all(&files_dir).unwrap();
+
+        let mut paths = Vec::with_capacity(200);
+        for i in 0..200 {
+            let p = files_dir.join(format!("img_{i:04}.jpg"));
+            std::fs::write(&p, b"sample").unwrap();
+            paths.push(p);
+        }
+        let path_refs: Vec<&Path> = paths.iter().map(|p| p.as_path()).collect();
+        let exif = make_exif();
+
+        let t0 = Instant::now();
+        for p in &path_refs {
+            let mut xmp = db_single.get_xmp(p).unwrap().unwrap_or_default();
+            xmp.set_rating(Rating::Five);
+            xmp.set_color_label(ColorLabel::Blue);
+            xmp.set_flag(Some(Flag::Pick));
+            db_single.put_xmp(p, &xmp).unwrap();
+        }
+        let xmp_single_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let t1 = Instant::now();
+        db_batch
+            .update_xmp_batch(&path_refs, |xmp| {
+                xmp.set_rating(Rating::Five);
+                xmp.set_color_label(ColorLabel::Blue);
+                xmp.set_flag(Some(Flag::Pick));
+            })
+            .unwrap();
+        let xmp_batch_ms = t1.elapsed().as_secs_f64() * 1000.0;
+
+        let t2 = Instant::now();
+        for p in &path_refs {
+            db_single.put_exif(p, &exif).unwrap();
+        }
+        let exif_single_ms = t2.elapsed().as_secs_f64() * 1000.0;
+
+        let exif_items: Vec<(&Path, &ExifMetadata)> = path_refs.iter().map(|&p| (p, &exif)).collect();
+        let t3 = Instant::now();
+        db_batch.put_exif_batch(&exif_items).unwrap();
+        let exif_batch_ms = t3.elapsed().as_secs_f64() * 1000.0;
+
+        println!(
+            "BENCH_RESULT xmp_single_ms={xmp_single_ms:.2} xmp_batch_ms={xmp_batch_ms:.2} exif_single_ms={exif_single_ms:.2} exif_batch_ms={exif_batch_ms:.2}"
+        );
+    }
+
+    #[test]
+    fn test_open_readonly_in_dir_never_creates_pt_and_reads_existing() {
+        let tmp = TempDir::new().unwrap();
+        // 空目录只读打开 → None，且绝不创建 .pt/
+        assert!(FolderDb::open_readonly_in_dir(tmp.path()).unwrap().is_none());
+        assert!(!tmp.path().join(".pt").exists());
+
+        // 写入数据后关闭原库，再用只读模式打开验证可读且不失败
+        let photo = tmp.path().join("a.jpg");
+        std::fs::write(&photo, b"jpg").unwrap();
+        {
+            let rw = FolderDb::open_in_dir(tmp.path()).unwrap();
+            rw.put_xmp(
+                &photo,
+                &XmpMetadata {
+                    rating: 4,
+                    color_label: "Green".into(),
+                    flag: "Pick".into(),
+                },
+            )
+            .unwrap();
+            rw.set_keywords(photo.to_string_lossy().as_ref(), &["白鹭".into(), "湿地".into()])
+                .unwrap();
+        }
+
+        let ro = FolderDb::open_readonly_in_dir(tmp.path())
+            .unwrap()
+            .expect("已有库应返回 Some");
+        assert_eq!(ro.get_xmp(&photo).unwrap().unwrap().rating, 4);
+        assert_eq!(
+            ro.all_keywords()
+                .unwrap()
+                .get(photo.to_string_lossy().as_ref()),
+            Some(&vec!["白鹭".to_string(), "湿地".to_string()])
+        );
+        // 只读连接禁止写入
+        assert!(ro.put_xmp(&photo, &XmpMetadata::default()).is_err());
+        // 可写目录下无 -wal 时，只读打开绝不静默创建 -shm 或 -wal
+        assert!(!tmp.path().join(".pt/data.db-shm").exists());
+        assert!(!tmp.path().join(".pt/data.db-wal").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_open_readonly_in_dir_chinese_path_on_readonly_wal_dir() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let tmp = TempDir::new().unwrap();
+        let cn_dir = tmp.path().join("观鸟 2026 测试#1");
+        std::fs::create_dir_all(&cn_dir).unwrap();
+        let photo = cn_dir.join("白鹭.jpg");
+        std::fs::write(&photo, b"jpg").unwrap();
+
+        {
+            let rw = FolderDb::open_in_dir(&cn_dir).unwrap();
+            rw.put_xmp(
+                &photo,
+                &XmpMetadata {
+                    rating: 5,
+                    color_label: "Yellow".into(),
+                    flag: "Pick".into(),
+                },
+            )
+            .unwrap();
+        }
+        // 模拟存在非空残留 -wal（迫使先走普通只读再回退 immutable=1 URI）并将目录与库文件设为只读 0555/0444
+        let pt_dir = cn_dir.join(".pt");
+        let db_file = pt_dir.join("data.db");
+        let fake_wal = pt_dir.join("data.db-wal");
+        std::fs::write(&fake_wal, b"nonempty-wal-marker").unwrap();
+        std::fs::set_permissions(&db_file, std::fs::Permissions::from_mode(0o444)).unwrap();
+        std::fs::set_permissions(&fake_wal, std::fs::Permissions::from_mode(0o444)).unwrap();
+        std::fs::set_permissions(&pt_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+        let ro_res = FolderDb::open_readonly_in_dir(&cn_dir);
+        let xmp_res = ro_res
+            .as_ref()
+            .ok()
+            .and_then(|opt| opt.as_ref())
+            .and_then(|db| db.get_xmp(&photo).ok())
+            .flatten();
+
+        // 无论断言成败先恢复权限，避免 TempDir 清理失败
+        let _ = std::fs::set_permissions(&pt_dir, std::fs::Permissions::from_mode(0o755));
+        let _ = std::fs::set_permissions(&db_file, std::fs::Permissions::from_mode(0o644));
+        let _ = std::fs::set_permissions(&fake_wal, std::fs::Permissions::from_mode(0o644));
+
+        assert!(
+            ro_res.is_ok(),
+            "只读中文目录回退 immutable URI 必须成功: {:?}",
+            ro_res.err()
+        );
+        assert_eq!(xmp_res.expect("应读出 XMP").rating, 5);
+    }
+
+    #[test]
+    fn test_put_xmp_and_keywords_batch_and_imported_metadata_batch() {
+        let tmp = TempDir::new().unwrap();
+        let db = FolderDb::open_in_dir(tmp.path()).unwrap();
+        let p1 = tmp.path().join("p1.jpg");
+        let p2 = tmp.path().join("sub/p2.jpg");
+        std::fs::create_dir_all(p2.parent().unwrap()).unwrap();
+        std::fs::write(&p1, b"111").unwrap();
+        std::fs::write(&p2, b"222").unwrap();
+
+        let x1 = XmpMetadata {
+            rating: 5,
+            color_label: "Red".into(),
+            flag: "Pick".into(),
+        };
+        let kws1 = vec!["鸟".into(), "  ".into(), "鸟".into(), "飞版".into()];
+        let count = db
+            .put_xmp_and_keywords_batch(&[(&p1, &x1)], &[(p1.to_string_lossy().as_ref(), &kws1)])
+            .unwrap();
+        assert_eq!(count, 2);
+        assert_eq!(db.get_xmp(&p1).unwrap().unwrap().rating, 5);
+        assert_eq!(
+            db.all_keywords()
+                .unwrap()
+                .get(p1.to_string_lossy().as_ref()),
+            Some(&vec!["鸟".to_string(), "飞版".to_string()])
+        );
+
+        let rec = ImportedMetadataRecord {
+            dest_path: p2.clone(),
+            dest_rel_path: "sub\\p2.jpg".into(),
+            xmp: Some(XmpMetadata {
+                rating: 3,
+                color_label: String::new(),
+                flag: String::new(),
+            }),
+            adjustments: Some(AdjustParams {
+                exposure: 0.6,
+                ..Default::default()
+            }),
+            recognition: None,
+            keywords: Some(vec!["翠鸟".into()]),
+            exif: Some(make_exif()),
+        };
+        let written = db.write_imported_metadata_batch(&[rec]).unwrap();
+        assert_eq!(written, 1);
+        assert_eq!(db.get_xmp(&p2).unwrap().unwrap().rating, 3);
+        assert_eq!(db.get_adjustments("sub/p2.jpg").unwrap().unwrap().exposure, 0.6);
+        assert_eq!(
+            db.all_keywords()
+                .unwrap()
+                .get(p2.to_string_lossy().as_ref()),
+            Some(&vec!["翠鸟".to_string()])
+        );
+        assert!(db.get_exif(&p2).unwrap().is_some());
     }
 }

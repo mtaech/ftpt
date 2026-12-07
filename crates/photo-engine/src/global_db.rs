@@ -1,8 +1,9 @@
-//! 全局鸟种索引库（exe 同级 `data/global.db`，跨文件夹汇总）。
+//! 全局物种索引库（`<config_dir>/global.db`，跨文件夹汇总）。
 //!
 //! 与文件夹级 `folder_db.rs`（每目录 `.pt/data.db`）不同，本库聚合所有扫描过的
-//! 文件夹的鸟类识别结果，供统计视图（鸟种列表 / 单鸟种照片网格）做全库查询。
-//! 便携路径由调用方传入数据目录（`photo-ui` 侧为 exe 同级 `data/`），
+//! 文件夹的识别结果，供统计视图（物种列表 / 单物种照片网格）做全库查询。
+//! 存放目录由调用方传入可写目录（`photo-ui` 侧为 `photo_config::config_dir()`，
+//! 默认 `~/.config/pt/global.db`，兼容 AppImage 只读挂载），
 //! 打开失败不阻塞主流程（调用方降级为 None）。
 //!
 //! 同步策略（`photo-ui` 侧接线，见 `crates/photo-ui/src/state/engine_ops.rs`）：
@@ -161,7 +162,7 @@ pub struct GlobalDb {
 }
 
 impl GlobalDb {
-    /// 在指定数据目录打开/创建 `global.db`（便携路径由调用方传入，如 exe 同级 `data/`）。
+    /// 在指定可写数据目录打开/创建 `global.db`（调用方传入可写目录，如 `config_dir()`）。
     /// 目录不存在则自动创建；表结构自动迁移到最新版本。
     pub fn open(data_dir: &Path) -> Result<Self, GlobalDbError> {
         std::fs::create_dir_all(data_dir)?;
@@ -222,6 +223,29 @@ impl GlobalDb {
         let conn = self.conn.lock();
         let tx = conn.unchecked_transaction()?;
         Self::insert_rows(&tx, rows)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// 原子替换单张照片的全部主体索引行（重认 / 框选追加后调用）。
+    ///
+    /// 单事务内先清空 `(folder, rel_path)` 的所有旧主体行，再插入新行（非空时）：
+    /// 避免重新识别主体数变少时残留高序号 `subject_index` 僵尸行，也覆盖重认为 0 主体的清空语义。
+    pub fn replace_photo_rows(
+        &self,
+        folder: &str,
+        rel_path: &str,
+        rows: &[SpeciesRow],
+    ) -> Result<(), GlobalDbError> {
+        let conn = self.conn.lock();
+        let tx = conn.unchecked_transaction()?;
+        tx.execute(
+            "DELETE FROM species_index WHERE folder = ?1 AND rel_path = ?2",
+            rusqlite::params![folder, rel_path],
+        )?;
+        if !rows.is_empty() {
+            Self::insert_rows(&tx, rows)?;
+        }
         tx.commit()?;
         Ok(())
     }
@@ -589,6 +613,8 @@ mod tests {
             confidence: conf,
             candidates: vec![],
             failure: photo_domain::RecognitionFailureStage::None,
+            source: photo_domain::SubjectSource::Auto,
+            verified: false,
         }
     }
 
@@ -793,6 +819,70 @@ mod tests {
         // 统计按主体记录计：同物种两主体 = 2 条
         let stats = db.species_stats().unwrap();
         assert_eq!(stats[0].photo_count, 2);
+    }
+
+    #[test]
+    fn test_global_db_replace_photo_rows_cleans_shrinking_subjects_and_zero() {
+        let tmp = TempDir::new().unwrap();
+        let db = GlobalDb::open(tmp.path()).unwrap();
+
+        let mk_subj = |rel: &str, idx: i32, name: &str| {
+            let mut r = row("E:/A", rel, name, Some(80.0), "confirmed", Some("2026-08-01"));
+            r.subject_index = idx;
+            r
+        };
+
+        // 1.jpg 初始 3 个主体，2.jpg 1 个主体（验证隔离性）
+        db.replace_photo_rows(
+            "E:/A",
+            "1.jpg",
+            &[
+                mk_subj("1.jpg", 0, "白鹭"),
+                mk_subj("1.jpg", 1, "翠鸟"),
+                mk_subj("1.jpg", 2, "长耳鸮"),
+            ],
+        )
+        .unwrap();
+        db.replace_photo_rows("E:/A", "2.jpg", &[mk_subj("2.jpg", 0, "麻雀")])
+            .unwrap();
+
+        let subject_indices = |rel: &str| -> Vec<(i32, String)> {
+            let conn = db.conn.lock();
+            let mut stmt = conn
+                .prepare(
+                    "SELECT subject_index, species_name FROM species_index
+                     WHERE folder = 'E:/A' AND rel_path = ?1
+                     ORDER BY subject_index ASC",
+                )
+                .unwrap();
+            stmt.query_map(rusqlite::params![rel], |r| {
+                Ok((r.get::<_, i32>(0)?, r.get::<_, String>(1)?))
+            })
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect()
+        };
+        assert_eq!(subject_indices("1.jpg").len(), 3);
+
+        // 重认为 1 个主体：subject_index 1/2 必须彻底消失，无僵尸行
+        db.replace_photo_rows("E:/A", "1.jpg", &[mk_subj("1.jpg", 0, "苍鹭")])
+            .unwrap();
+        assert_eq!(subject_indices("1.jpg"), vec![(0, "苍鹭".to_string())]);
+        assert!(db.photos_of_species("白鹭").unwrap().is_empty());
+        assert!(db.photos_of_species("翠鸟").unwrap().is_empty());
+        assert!(db.photos_of_species("长耳鸮").unwrap().is_empty());
+        assert_eq!(
+            db.photos_of_species("苍鹭").unwrap(),
+            vec![("E:/A".to_string(), "1.jpg".to_string())]
+        );
+        // 其他照片不受影响
+        assert_eq!(subject_indices("2.jpg"), vec![(0, "麻雀".to_string())]);
+
+        // 重认为 0 个主体：整张图所有行全部消失，2.jpg 仍保留
+        db.replace_photo_rows("E:/A", "1.jpg", &[]).unwrap();
+        assert!(subject_indices("1.jpg").is_empty());
+        assert!(db.photos_of_species("苍鹭").unwrap().is_empty());
+        assert_eq!(subject_indices("2.jpg"), vec![(0, "麻雀".to_string())]);
     }
 
 }
