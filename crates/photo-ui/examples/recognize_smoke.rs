@@ -20,7 +20,7 @@ use std::time::Duration;
 
 use gpui_kit::{AppContext as _, Bounds, Point, WindowBounds, WindowOptions, px, size};
 
-use photo_ui::actions::{ReRecognizeAll, RecognizeAllUnrecognized, Rescan};
+use photo_ui::actions::{ReRecognizeAll, RecognizeAllUnrecognized, RecognizeSelected, Rescan};
 use photo_ui::state::AppState;
 
 const PHOTOS: usize = 6;
@@ -195,7 +195,18 @@ fn main() {
                 });
                 check!("每张都拿到了识别状态", unresolved == 0);
 
-                // ── 1.5) 地区过滤在装配后的常驻识别器上真的启用了 ──
+                // ── 1.5) 地区过滤在装配后的常驻识别器上真的启用了，且后台落库已写完 ──
+                let persisted_count = read_state!(|s: &AppState| {
+                    s.folder_db
+                        .as_ref()
+                        .and_then(|db| db.all_recognitions().ok())
+                        .map(|rows| rows.len())
+                        .unwrap_or(0)
+                });
+                check!(
+                    format!("后台事务落库完成（folder_db {persisted_count}/{PHOTOS}）"),
+                    persisted_count == PHOTOS
+                );
                 let region_active = read_state!(|s: &AppState| {
                     s.recognizer
                         .lock()
@@ -207,6 +218,69 @@ fn main() {
                     check!("地区过滤装配后启用（候选按浙江省裁剪）", region_active);
                 } else {
                     println!("SKIP: 无 data/taxon/bird_regions.json，地区过滤断言跳过");
+                }
+
+                // ── 1.6) 地区热切换：不卸载常驻识别器，且 region_filter_active() 即刻翻转 ──
+                let _ = async_cx.update(|cx| {
+                    task_state.update(cx, |s, _cx| {
+                        s.app_config.recognition_region.clear();
+                        s.select_single(0);
+                    });
+                });
+                check!(
+                    "切回全国时不卸载常驻识别器",
+                    read_state!(|s: &AppState| s.recognizer.lock().is_some())
+                );
+                fire(async_cx, handle, Box::new(RecognizeSelected));
+                let mut hot_started = false;
+                for _ in 0..400 {
+                    pump(async_cx, 50).await;
+                    if read_state!(|s: &AppState| s.is_recognizing) {
+                        hot_started = true;
+                    } else if hot_started {
+                        break;
+                    }
+                }
+                let (still_resident_after_all, active_after_all) = read_state!(|s: &AppState| {
+                    let guard = s.recognizer.lock();
+                    (
+                        guard.is_some(),
+                        guard.as_ref().map(|r| r.region_filter_active()).unwrap_or(true),
+                    )
+                });
+                check!(
+                    "热切换为全国后常驻识别器未卸载且 region_filter_active() 翻转为 false",
+                    still_resident_after_all && !active_after_all
+                );
+
+                if region_asset_present {
+                    let _ = async_cx.update(|cx| {
+                        task_state.update(cx, |s, _cx| {
+                            s.app_config.recognition_region = "浙江省".to_string();
+                            s.select_single(0);
+                        });
+                    });
+                    fire(async_cx, handle, Box::new(RecognizeSelected));
+                    let mut back_started = false;
+                    for _ in 0..400 {
+                        pump(async_cx, 50).await;
+                        if read_state!(|s: &AppState| s.is_recognizing) {
+                            back_started = true;
+                        } else if back_started {
+                            break;
+                        }
+                    }
+                    let (still_resident_back, active_back) = read_state!(|s: &AppState| {
+                        let guard = s.recognizer.lock();
+                        (
+                            guard.is_some(),
+                            guard.as_ref().map(|r| r.region_filter_active()).unwrap_or(false),
+                        )
+                    });
+                    check!(
+                        "热切回浙江省后常驻识别器未卸载且 region_filter_active() 翻转为 true",
+                        still_resident_back && active_back
+                    );
                 }
 
                 // ── 2) 取消：强制重跑一批，250ms 后置标志，必须很快停下 ──

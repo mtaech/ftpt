@@ -1,20 +1,22 @@
 //! 顶栏组件（对应 §9.1）。
 //!
-//! 44px 高：
-//! - 左：当前目录名 + 项数
-//! - 中：网格 / 预览 / 幻灯片 / 统计 签名下划线 Tab
-//! - 右：扫描/识别任务进度 + 快捷动作
+//! 40px 高极简工具栏：
+//! - 左：左栏显隐 + 目录名与项数 + 导入入口
+//! - 中：网格 / 单张 / 统计 分段控制器
+//! - 右：任务进度 + 全部识别 + 导出 + 刷新 + 熄灯 + 右栏显隐 + 设置
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _,
+    ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _, StyledExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
-    tag::Tag,
 };
 use gpui_kit::{ClickEvent, Context, IntoElement, Window, div, prelude::*, px};
 
-use crate::actions::{OpenSettings, RecognizeAllUnrecognized, Rescan, Stats};
+use crate::actions::{
+    OpenImport, OpenSettings, RecognizeAllUnrecognized, Rescan, Stats, ToggleLeftPanel,
+    ToggleLightsOut, ToggleRightPanel,
+};
 use crate::state::{AppState, ViewMode};
 
 pub fn render_header(
@@ -31,16 +33,18 @@ pub fn render_header(
 
     let total_count = state.items.len();
     let filtered_count = state.display_order.len();
+    let count_text = if filtered_count < total_count {
+        format!("{filtered_count} / {total_count}")
+    } else {
+        format!("{total_count}")
+    };
 
-    // 「全部识别」按钮：作用口径与 Ctrl+B（RecognizeAllUnrecognized）完全一致——
-    // 只覆盖当前目录里**从未识别**（recognition_status == None）的照片，不碰筛选、
-    // 也不重跑已有结果（要连已识别的一起重跑是 Ctrl+Shift+B）。
+    // 「全部识别」按钮：作用口径与 Ctrl+B（RecognizeAllUnrecognized）完全一致
     let unrecognized_count = state
         .items
         .iter()
         .filter(|m| m.recognition_status.is_none())
         .count();
-    // 按钮直接 dispatch 既有 action，不复制识别逻辑
     let (recognize_label, recognize_disabled, recognize_tip) = if state.is_recognizing {
         ("识别中…".to_string(), true, "批量识别进行中（状态栏可取消）")
     } else if unrecognized_count > 0 {
@@ -59,68 +63,76 @@ pub fn render_header(
         )
     };
 
+    let theme = cx.theme();
+
     h_flex()
         .w_full()
-        .h(px(46.))
+        .h(px(40.))
         .items_center()
         .justify_between()
-        .px_4()
-        .bg(cx.theme().sidebar)
+        .px_3()
+        .bg(theme.title_bar)
         .border_b_1()
-        .border_color(cx.theme().border.opacity(0.6))
-        // ── 左侧：目录与项数胶囊 ──
+        .border_color(theme.border)
+        // ── 左侧：左栏显隐 + 目录名 + 数量 + 导入 ──
         .child(
             h_flex()
                 .items_center()
                 .gap_2()
                 .flex_1()
+                .min_w(px(0.))
                 .child(
-                    div()
-                        .w(px(28.))
-                        .h(px(28.))
-                        .rounded_full()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .bg(cx.theme().selection)
-                        .child(
-                            Icon::new(IconName::Folder)
-                                .size(px(14.))
-                                .text_color(cx.theme().primary),
-                        ),
+                    Button::new("header-toggle-left")
+                        .ghost()
+                        .small()
+                        .icon(IconName::PanelLeft)
+                        .tooltip("切换左侧栏 (Ctrl+[)")
+                        .on_click(|_, window, cx| {
+                            window.dispatch_action(Box::new(ToggleLeftPanel), cx);
+                        }),
                 )
                 .child(
                     div()
-                        .font_semibold()
+                        .min_w(px(0.))
+                        .truncate()
+                        .font_medium()
                         .text_sm()
-                        .text_color(cx.theme().foreground)
+                        .text_color(theme.foreground)
                         .child(dir_name),
                 )
                 .child(
-                    Tag::secondary()
+                    div()
+                        .flex_shrink_0()
+                        .font_family(theme.mono_font_family.clone())
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(count_text),
+                )
+                .child(div().w(px(1.)).h(px(14.)).bg(theme.border))
+                .child(
+                    Button::new("open-import")
                         .small()
-                        .rounded_full()
-                        .child(if filtered_count < total_count {
-                            format!("{filtered_count} / {total_count} 项")
-                        } else {
-                            format!("{total_count} 项")
-                        }),
+                        .ghost()
+                        .label("导入")
+                        .tooltip("复制、移动或添加照片（Ctrl+Shift+I）")
+                        .on_click(|_, window, cx| window.dispatch_action(Box::new(OpenImport), cx)),
                 ),
         )
-        // ── 中间：Material You 分段胶囊选择器 (Segmented Pill Buttons) ──
+        // ── 中间：Linear 风格紧凑分段控制器 ──
         .child(
             h_flex()
+                .flex_shrink_0()
                 .items_center()
                 .p(px(2.))
                 .gap(px(2.))
-                .rounded_full()
-                .bg(cx.theme().muted.opacity(0.6))
+                .rounded(theme.radius)
+                .bg(theme.tab_bar)
                 .border_1()
-                .border_color(cx.theme().border.opacity(0.5))
+                .border_color(theme.border)
                 .child(render_view_mode_pill(
                     "pill-view-grid",
                     "网格",
-                    IconName::LayoutDashboard,
+                    IconName::LayoutGrid,
                     state.view_mode == ViewMode::Grid,
                     cx.listener(|state, _, _, cx| {
                         state.view_mode = ViewMode::Grid;
@@ -147,7 +159,7 @@ pub fn render_header(
                 .child(render_view_mode_pill(
                     "pill-view-stats",
                     "统计",
-                    IconName::Asterisk,
+                    IconName::ChartColumn,
                     state.view_mode == ViewMode::Stats,
                     |_, window, cx| {
                         window.dispatch_action(Box::new(Stats), cx);
@@ -155,45 +167,30 @@ pub fn render_header(
                     cx,
                 )),
         )
-        // ── 右侧：状态、刷新、设置 ──
+        // ── 右侧：进度与快捷动作 ──
         .child(
             h_flex()
                 .items_center()
-                .gap_1p5()
+                .gap_1()
                 .flex_1()
                 .justify_end()
                 .when(state.is_scanning, |this| {
                     this.child(
-                        Tag::secondary()
-                            .small()
-                            .rounded_full()
+                        h_flex()
+                            .items_center()
+                            .gap_1()
+                            .px_2()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(Icon::new(IconName::RotateCw).size(px(12.)))
                             .child(
-                                h_flex()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .child(Icon::new(IconName::RotateCw).size(px(12.)))
-                                    .child(
-                                        state
-                                            .scan_stage
-                                            .clone()
-                                            .unwrap_or_else(|| "扫描中...".to_string()),
-                                    ),
+                                state
+                                    .scan_stage
+                                    .clone()
+                                    .unwrap_or_else(|| "扫描中".to_string()),
                             ),
                     )
                 })
-                // ── 导出（Ctrl+E 同效）：当前筛选结果 / 已选照片 ──
-                .child(
-                    Button::new("header-export")
-                        .ghost()
-                        .small()
-                        .icon(IconName::ExternalLink)
-                        .disabled(state.items.is_empty() || state.is_exporting)
-                        .tooltip("导出当前筛选结果（Ctrl+E）")
-                        .on_click(cx.listener(|state, _, window, cx| {
-                            state.open_export_dialog(window, cx);
-                        })),
-                )
-                // ── 全部识别（Ctrl+B 同效）：常驻可见，不用先选中照片 ──
                 .child(
                     Button::new("header-recognize-all")
                         .secondary()
@@ -207,6 +204,17 @@ pub fn render_header(
                         }),
                 )
                 .child(
+                    Button::new("header-export")
+                        .ghost()
+                        .small()
+                        .icon(IconName::ExternalLink)
+                        .disabled(state.items.is_empty() || state.is_exporting)
+                        .tooltip("导出当前筛选结果（Ctrl+E）")
+                        .on_click(cx.listener(|state, _, window, cx| {
+                            state.open_export_dialog(window, cx);
+                        })),
+                )
+                .child(
                     Button::new("header-rescan")
                         .ghost()
                         .small()
@@ -215,6 +223,36 @@ pub fn render_header(
                         .tooltip("刷新当前目录 (F5)")
                         .on_click(|_, window, cx| {
                             window.dispatch_action(Box::new(Rescan), cx);
+                        }),
+                )
+                .child(
+                    Button::new("header-lights-out")
+                        .ghost()
+                        .small()
+                        .icon(if state.lights_out {
+                            IconName::Sun
+                        } else {
+                            IconName::Moon
+                        })
+                        .selected(state.lights_out)
+                        .tooltip(if state.lights_out {
+                            "退出熄灯模式 (L)"
+                        } else {
+                            "熄灯模式：淡出四周界面只看照片 (L)"
+                        })
+                        .on_click(|_, window, cx| {
+                            window.dispatch_action(Box::new(ToggleLightsOut), cx);
+                        }),
+                )
+                .child(div().w(px(1.)).h(px(14.)).bg(cx.theme().border))
+                .child(
+                    Button::new("header-toggle-right")
+                        .ghost()
+                        .small()
+                        .icon(IconName::PanelRight)
+                        .tooltip("切换右侧信息栏 (Ctrl+])")
+                        .on_click(|_, window, cx| {
+                            window.dispatch_action(Box::new(ToggleRightPanel), cx);
                         }),
                 )
                 .child(
@@ -242,21 +280,24 @@ fn render_view_mode_pill(
     h_flex()
         .id(id)
         .items_center()
-        .gap_1p5()
-        .px_3()
-        .py_1()
-        .rounded_full()
+        .gap_1()
+        .px_2p5()
+        .py_0p5()
+        .rounded(px(3.))
         .cursor_pointer()
         .text_xs()
         .when(is_active, |this| {
-            this.bg(theme.primary)
-                .text_color(theme.primary_foreground)
+            this.bg(theme.popover)
+                .text_color(theme.foreground)
                 .font_medium()
-                .shadow(crate::theme::panel_card_shadow(cx))
+                .border_1()
+                .border_color(theme.border)
         })
         .when(!is_active, |this| {
-            this.text_color(theme.muted_foreground)
-                .hover(move |s| s.bg(theme.accent).text_color(theme.foreground))
+            this.border_1()
+                .border_color(gpui_kit::rgba(0x0000_0000))
+                .text_color(theme.muted_foreground)
+                .hover(move |s| s.text_color(theme.foreground))
         })
         .child(Icon::new(icon).size(px(13.)))
         .child(label)

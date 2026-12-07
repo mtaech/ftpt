@@ -6,25 +6,7 @@ use gpui_kit::{AppContext as _, Bounds, Point, WindowBounds, WindowOptions, px, 
 use photo_ui::state::AppState;
 use photo_ui::state::engine_ops::start_scan;
 
-/// 解析命令行导入入口：`--import <挂载点>` 或 `--import=<挂载点>`（手册 §10.3 的外部入口）。
-fn cli_import_path() -> Option<PathBuf> {
-    let args: Vec<String> = std::env::args().collect();
-    let mut iter = args.iter().skip(1);
-    while let Some(arg) = iter.next() {
-        if let Some(value) = arg.strip_prefix("--import=") {
-            return Some(PathBuf::from(value));
-        }
-        if arg == "--import" {
-            return iter.next().map(PathBuf::from);
-        }
-    }
-    None
-}
-
 fn main() {
-    // 命令行入口：命令行给了导入源就优先走「插卡即导入」，不再恢复上次目录
-    let import_arg = cli_import_path();
-
     // 日志管道必须最先装：Rust 侧（engine / recognize / 本 crate）已有大量 tracing 埋点，
     // 没有订阅者时全部被静默丢弃。WorkerGuard 存活到进程退出，保证退出时缓冲日志落盘。
     let _log_guard = photo_ui::logging::init();
@@ -36,6 +18,10 @@ fn main() {
         photo_ui::logging::log_dir().display(),
         photo_ui::state::app_state::data_root()
     );
+
+    // Linux 便携包启动时自更新桌面快捷方式（~/.local/share/applications/ftpt.desktop），
+    // 系统菜单里的「Photo Tool」始终指向 exe 的真实位置；开发态/非便携布局是 no-op。
+    photo_ui::desktop_entry::refresh();
 
     // 图标资产：默认 Assets 只打包 101 个组件图标，这里注册 AllAssets 用完整
     // Lucide / GPUI Kit 目录（1,830 个，二进制约 +1 MiB），避免"这个图标不在内置集里"。
@@ -70,6 +56,9 @@ fn main() {
 
         // 窗口配置
         let window_options = WindowOptions {
+            // Wayland app_id / X11 WM_CLASS 与 .desktop 的 StartupWMClass 对齐（同一个
+            // desktop_entry::APP_ID）：任务栏分组、Dock 图标归属、启动器的「正在运行」识别都靠它。
+            app_id: Some(photo_ui::desktop_entry::APP_ID.into()),
             window_bounds: Some(WindowBounds::Windowed(Bounds {
                 origin: Point {
                     x: px(100.0),
@@ -84,7 +73,7 @@ fn main() {
                 ..Default::default()
             }),
             window_decorations: Some(gpui_kit::WindowDecorations::Server),
-            window_min_size: Some(size(px(1280.0), px(800.0))),
+            window_min_size: Some(size(px(1024.0), px(680.0))),
             ..Default::default()
         };
 
@@ -97,12 +86,21 @@ fn main() {
             // 所有按钮与快捷键都会失灵。
             photo_ui::app::focus_root(&app_state, window, cx);
 
-            // 外部入口优先：命令行 --import <挂载点> 直接打开导入弹窗、预选源并扫描；
-            // 否则才是「启动自愈：恢复上次打开的目录」
+            // 关窗保护：导入正在复制/移动文件时拦截强制关闭，转入安全取消并等待当前文件落盘。
+            let close_guard_state = app_state.clone();
+            window.on_window_should_close(cx, move |_window, cx| {
+                if let Some(session) = close_guard_state.read(cx).import_session.clone()
+                    && session.read(cx).is_busy()
+                {
+                    session.update(cx, |s, cx| s.request_cancel_for_window_close(cx));
+                    return false;
+                }
+                true
+            });
+
+            // 启动自愈：恢复上次打开的目录
             let last_dir = app_state.read(cx).app_config.last_directory.clone();
-            if let Some(path) = import_arg.clone() {
-                photo_ui::state::import::open_with_source(app_state.clone(), path, window, cx);
-            } else if let Some(dir_str) = last_dir {
+            if let Some(dir_str) = last_dir {
                 let path = PathBuf::from(&dir_str);
                 if path.is_dir() {
                     let recursive = app_state.read(cx).app_config.include_subdirectories;
@@ -113,12 +111,9 @@ fn main() {
             // 根视图必须是 gpui-component 的 `Root`：`Button::tooltip` 最终调
             // `Root::tooltip_overlay(window, cx)`，而它靠 `window.root::<Root>()` 查找——
             // 根视图不是 Root 时所有 tooltip 被**静默丢弃**（侧边栏图标因此"没有提示"）。
-            // Root 同时提供原生菜单浮层与 Notification 层；bordered(false)：窗口已用
-            // 系统装饰，不要再叠一层自绘边框/阴影。
+            // Root 同时提供原生菜单浮层与 Notification 层（0.7.0 起 Root 默认无自绘边框）。
             let root_state = app_state.clone();
-            cx.new(|cx| {
-                gpui_kit::component::Root::new(root_state, window, cx).bordered(false)
-            })
+            cx.new(|cx| gpui_kit::component::Root::new(root_state, window, cx))
         })
         .expect("打开主窗口失败");
     });

@@ -15,7 +15,9 @@ use gpui_kit::component::{
     h_flex,
 };
 use gpui_kit::{Context, IntoElement, Window, div, prelude::*, px};
+use photo_domain::{RecognitionFilter, SortBy, SortDirection};
 
+use crate::model::filter::review_queue_summary;
 use crate::state::AppState;
 
 pub fn render_status_bar(
@@ -31,6 +33,21 @@ pub fn render_status_bar(
 
     let total_count = state.items.len();
     let selected_count = state.selected_indices.len();
+    let (review_photos, review_subjects) = review_queue_summary(
+        &state.items,
+        state.app_config.recognition_review_threshold,
+        state.app_config.recognition_review_gap_threshold,
+    );
+    let review_active = state.criteria.recognition_filter == RecognitionFilter::NeedsReviewSubject;
+    let review_label = if review_subjects > 0 {
+        format!("待复核 {review_photos}张 {review_subjects}只")
+    } else {
+        format!("待复核 {review_photos}张")
+    };
+    let warning_color = cx.theme().warning;
+    let border_color = cx.theme().border;
+    let muted_color = cx.theme().muted;
+    let radius = cx.theme().radius;
 
     StatusBar::new()
         .left(
@@ -54,7 +71,7 @@ pub fn render_status_bar(
         .child(
             h_flex()
                 .items_center()
-                .gap_1p5()
+                .gap_2()
                 .text_xs()
                 .child(
                     div()
@@ -62,17 +79,64 @@ pub fn render_status_bar(
                         .child(format!("{total_count} 项")),
                 )
                 .when(selected_count > 0, |this| {
-                    this.child(div().text_color(cx.theme().muted_foreground).child("·"))
-                        .child(
-                            div()
-                                .px_2()
-                                .py_0p5()
-                                .rounded_full()
-                                .bg(cx.theme().selection)
-                                .font_medium()
-                                .text_color(cx.theme().primary)
-                                .child(format!("{selected_count} 已选")),
-                        )
+                    this.child(
+                        div()
+                            .px_1p5()
+                            .py_0p5()
+                            .rounded(radius)
+                            .bg(cx.theme().selection)
+                            .font_medium()
+                            .text_color(cx.theme().primary)
+                            .child(format!("{selected_count} 已选")),
+                    )
+                })
+                .when(review_photos > 0, |this| {
+                    this.child(
+                        div()
+                            .id("status-review-queue")
+                            .cursor_pointer()
+                            .px_1p5()
+                            .rounded(radius)
+                            .border(px(0.5))
+                            .border_color(if review_active {
+                                warning_color.opacity(0.75)
+                            } else {
+                                border_color.opacity(0.6)
+                            })
+                            .bg(if review_active {
+                                warning_color.opacity(0.18)
+                            } else {
+                                muted_color.opacity(0.45)
+                            })
+                            .hover(move |s| s.bg(warning_color.opacity(0.14)))
+                            .text_xs()
+                            .font_medium()
+                            .text_color(warning_color)
+                            .child(review_label)
+                            .on_click(cx.listener(|state, _, window, cx| {
+                                if state.criteria.recognition_filter
+                                    == RecognitionFilter::NeedsReviewSubject
+                                {
+                                    state.criteria.recognition_filter = RecognitionFilter::All;
+                                    if state.sort_by == SortBy::LowestConfidence {
+                                        state.sort_by = SortBy::FileName;
+                                        state.sync_sort_select(window, cx);
+                                    }
+                                } else {
+                                    state.criteria.review_threshold =
+                                        state.app_config.recognition_review_threshold;
+                                    state.criteria.review_gap_threshold =
+                                        state.app_config.recognition_review_gap_threshold;
+                                    state.criteria.recognition_filter =
+                                        RecognitionFilter::NeedsReviewSubject;
+                                    state.sort_by = SortBy::LowestConfidence;
+                                    state.sort_direction = SortDirection::Ascending;
+                                    state.sync_sort_select(window, cx);
+                                }
+                                state.recompute_pipeline();
+                                cx.notify();
+                            })),
+                    )
                 }),
         )
 }
@@ -111,11 +175,11 @@ fn render_status_right(state: &AppState, cx: &mut Context<AppState>) -> impl Int
             .child(
                 div()
                     .w(px(BAR_W))
-                    .h(px(4.))
-                    .rounded_full()
+                    .h(px(3.))
+                    .rounded(px(2.))
                     .bg(cx.theme().muted)
                     .overflow_hidden()
-                    .child(div().h_full().rounded_full().bg(cx.theme().warning).w(px(BAR_W * ratio))),
+                    .child(div().h_full().rounded(px(2.)).bg(cx.theme().warning).w(px(BAR_W * ratio))),
             )
             .child(
                 div()
@@ -154,11 +218,11 @@ fn render_status_right(state: &AppState, cx: &mut Context<AppState>) -> impl Int
             .child(
                 div()
                     .w(px(BAR_W))
-                    .h(px(4.))
-                    .rounded_full()
+                    .h(px(3.))
+                    .rounded(px(2.))
                     .bg(cx.theme().muted)
                     .overflow_hidden()
-                    .child(div().h_full().rounded_full().bg(cx.theme().primary).w(px(BAR_W * ratio))),
+                    .child(div().h_full().rounded(px(2.)).bg(cx.theme().primary).w(px(BAR_W * ratio))),
             )
             .child(
                 div()
@@ -196,11 +260,11 @@ fn render_status_right(state: &AppState, cx: &mut Context<AppState>) -> impl Int
             .child(
                 div()
                     .w(px(BAR_W))
-                    .h(px(4.))
-                    .rounded_full()
+                    .h(px(3.))
+                    .rounded(px(2.))
                     .bg(cx.theme().muted)
                     .overflow_hidden()
-                    .child(div().h_full().rounded_full().bg(cx.theme().primary).w(px(BAR_W * ratio))),
+                    .child(div().h_full().rounded(px(2.)).bg(cx.theme().primary).w(px(BAR_W * ratio))),
             )
             .child(
                 Button::new("cancel-duplicates")
@@ -253,7 +317,7 @@ fn render_status_right(state: &AppState, cx: &mut Context<AppState>) -> impl Int
                 div()
                     .px_1p5()
                     .py_0p5()
-                    .rounded_full()
+                    .rounded(cx.theme().radius)
                     .bg(cx.theme().muted.opacity(0.4))
                     .text_xs()
                     .text_color(cx.theme().warning)

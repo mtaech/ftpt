@@ -104,7 +104,7 @@ fn main() {
             let task_state = state.clone();
             let root_view = state.clone();
             let root = cx.new(|cx| {
-                gpui_kit::component::Root::new(root_view, window, cx).bordered(false)
+                gpui_kit::component::Root::new(root_view, window, cx)
             });
 
             // 心跳：前台协程每 20ms 打一次点。「两次打点的最大间隔」= UI 线程被独占的时长。

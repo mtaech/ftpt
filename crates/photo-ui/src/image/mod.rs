@@ -5,6 +5,9 @@
 //! 2. master: 预览母版（长边 2560）
 //! 3. full: 1:1 全分辨率原图
 
+pub mod lru_cache;
+pub use lru_cache::LruImageCache;
+
 use parking_lot::RwLock;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -12,14 +15,14 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use gpui_kit::{Image, ImageFormat};
-use photo_domain::{AdjustParams, CaptureMeta, ImageFormat as DomainFormat, SourceFile};
+use photo_domain::{AdjustParams, BBox, CaptureMeta, ImageFormat as DomainFormat, SourceFile};
 use photo_engine::adjustments::{Rgb16Image, ToneParams, apply_tone16, apply_tone8};
 use photo_engine::convert::{decode_raw16_master, rgb16_to_rgb8};
 use photo_engine::histogram::{HistogramData, clipping_mask_rgba, compute_histogram};
 use photo_engine::thumbnail::ThumbnailCache;
+use photo_engine::thumbnail_scheduler::ThumbReadyIndex;
 
 pub const THUMB_SIZE_GRID: u32 = 440;
-pub const THUMB_SIZE_FILMSTRIP: u32 = 180;
 pub const MASTER_SIZE: u32 = 2560;
 /// 调整预览的像素源长边（ADR 0007 的「显示链路恒 1600px」，2026-09-24 实测后落地）：
 /// 2560 链路单帧 69.8ms、其中 JPEG 编码 58.9ms（**84%**）；1600 链路 27.6ms。
@@ -32,15 +35,39 @@ const ADJUST_JPEG_QUALITY: u8 = 90;
 /// 1:1 全分辨率调整帧的 JPEG 质量：这是"最终看画质"的那一张，比即时预览给得高。
 const ADJUST_FULL_JPEG_QUALITY: u8 = 92;
 
+/// 主体裁片渲染产物（自带编码后的像素尺寸，供 UI 按原比例适配，避免 gpui `img()` 拉伸/裁切）。
+#[derive(Clone)]
+pub struct SubjectCrop {
+    pub image: Arc<Image>,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// 裁片缓存键：(路径, 文件大小, 量化 bbox 四元组, 目标长边上限)。
+type SubjectCropKey = (String, u64, i32, i32, i32, i32, u32);
+
+/// 校核裁片编码质量：用于人眼分辨羽色细节，留足画质余量。
+const SUBJECT_CROP_JPEG_QUALITY: u8 = 88;
+/// 校核主裁片默认长边上限（px）。
+pub const SUBJECT_CROP_MAX_EDGE: u32 = 420;
+/// 聚合裁片墙缩略裁片长边上限（px）。
+pub const CLUSTER_CROP_MAX_EDGE: u32 = 180;
+
 #[derive(Clone)]
 pub struct ImageManager {
     thumbnail_cache: Option<ThumbnailCache>,
+    ready_thumbs: Option<ThumbReadyIndex>,
     master_cache: Arc<RwLock<HashMap<(String, u64), Arc<Image>>>>,
     /// 1:1 全分辨率图源缓存（只留 1 张）
     full_cache: Arc<RwLock<HashMap<(String, u64), Arc<Image>>>>,
     /// 调整预览用的母版 8-bit 像素缓存（键 = 路径 + 文件大小，只留最近 2 张）。
     /// 拖动滑杆时只需"重算色调 + 重编码"，不必重新解码母版——这是实时预览的前提。
     base_cache: Arc<RwLock<HashMap<(String, u64), Arc<image::RgbImage>>>>,
+    /// 校核裁片用的 2560 预览母版解码像素缓存（键 = 路径 + 文件大小，只留最近 2 张）：
+    /// 单张群鸟照展开聚合墙连续裁多只鸟时，母版只解码一次，绝不重解原图。
+    master_rgb_cache: Arc<RwLock<HashMap<(String, u64), Arc<image::RgbImage>>>>,
+    /// 主体裁片内存缓存（主裁片与聚合墙缩略裁片共用，上限 64 项）。
+    subject_crop_cache: Arc<RwLock<HashMap<SubjectCropKey, SubjectCrop>>>,
     /// 原图（中性）直方图缓存（键 = 路径 + 文件大小，只留最近 8 张）：
     /// 调整时每帧都要拿它当基线对比，但每张图只算一次。
     hist_cache: Arc<RwLock<HashMap<(String, u64), HistogramData>>>,
@@ -70,27 +97,61 @@ pub fn source_file_of(meta: &CaptureMeta) -> Option<SourceFile> {
 ///
 /// cache 由调用方持有（一次列表解析内复用，避免逐张重建）；
 /// 返回 None = 该照片的缩略图尚未落盘（统计页显示占位）。
-pub fn cached_thumb_path_in_folder(
+fn resolve_thumb_in_folder(
     cache: &mut HashMap<String, ImageManager>,
     folder: &str,
     rel_path: &str,
+    file_size: Option<u64>,
 ) -> Option<PathBuf> {
     let full = std::path::Path::new(folder).join(rel_path);
     let ext = full.extension().and_then(|e| e.to_str())?;
     let format = DomainFormat::from_extension(ext)?;
-    // 缓存键含 file_size：必须取真实大小，否则键对不上（同名覆盖时也靠它失效）
-    let file_size = std::fs::metadata(&full).ok().map(|m| m.len());
     let source = SourceFile {
         path: full,
         format,
         file_size,
     };
     let manager = cache.entry(folder.to_string()).or_insert_with(|| {
-        ImageManager::new(Some(
-            std::path::Path::new(folder).join(".pt").join("thumbs"),
-        ))
+        // 零写卡护栏：绝不在只读查询阶段向任何目录（尤其是可移动存储卡）创建 `.pt/thumbs`。
+        let cache_dir = if photo_engine::removable::drive_of_path(std::path::Path::new(folder))
+            .is_some()
+        {
+            photo_config::config_dir()
+                .ok()
+                .map(|d| d.join("import-thumbs"))
+        } else {
+            Some(std::path::Path::new(folder).join(".pt").join("thumbs"))
+        };
+        let mgr = ImageManager::new_lazy(cache_dir);
+        if let (Some(tc), Some(ready)) = (mgr.thumbnail_cache(), mgr.ready_index())
+            && tc.cache_dir().is_dir()
+        {
+            ready.hydrate_from_disk(tc);
+        }
+        mgr
     });
     manager.get_cached_thumb_path(&source, THUMB_SIZE_GRID)
+}
+
+pub fn cached_thumb_path_in_folder(
+    cache: &mut HashMap<String, ImageManager>,
+    folder: &str,
+    rel_path: &str,
+) -> Option<PathBuf> {
+    let full = std::path::Path::new(folder).join(rel_path);
+    // 缓存键含 file_size：必须取真实大小，否则键对不上（同名覆盖时也靠它失效）
+    let file_size = std::fs::metadata(&full).ok().map(|m| m.len());
+    resolve_thumb_in_folder(cache, folder, rel_path, file_size)
+}
+
+/// 跨文件夹缩略图定位（调用方已拿到 `file_size` 时使用，避免重复 `stat()`）。
+pub fn cached_thumb_path_in_folder_with_size(
+    cache: &mut HashMap<String, ImageManager>,
+    folder: &str,
+    rel_path: &str,
+    file_size: u64,
+) -> Option<PathBuf> {
+    resolve_thumb_in_folder(cache, folder, rel_path, Some(file_size))
 }
 
 #[cfg(test)]
@@ -130,10 +191,14 @@ mod tests {
             cached_thumb_path_in_folder(&mut managers, &folder_a_s, "pic.jpg"),
             Some(thumb.clone())
         );
-        // 另一个文件夹（无缓存）→ None，且不会误用 A 的目录
+        // 另一个文件夹（无缓存）→ None，且不会误用 A 的目录，也不会在其下新建 .pt 目录
         assert_eq!(
             cached_thumb_path_in_folder(&mut managers, &folder_b_s, "pic.jpg"),
             None
+        );
+        assert!(
+            !folder_b.join(".pt").exists(),
+            "只读跨目录缩略图查询绝不能创建 .pt 目录"
         );
         // 同一文件夹内不存在的文件 → None
         assert_eq!(
@@ -143,26 +208,190 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    /// 只读母版字节查询：命中 2560px 母版才返回，绝不误用 440px 网格缩略图；RAW 支持回退 u32::MAX 母版。
+    #[test]
+    fn test_cached_master_bytes_only_reads_master_never_grid_thumb() {
+        let root = std::env::temp_dir().join(format!("pt_master_bytes_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let thumbs_dir = root.join(".pt").join("thumbs");
+        std::fs::create_dir_all(&thumbs_dir).unwrap();
+        let jpg_path = root.join("bird.jpg");
+        std::fs::write(&jpg_path, b"raw-jpg-placeholder").unwrap();
+
+        let source = SourceFile {
+            path: jpg_path,
+            format: DomainFormat::Jpeg,
+            file_size: Some(19),
+        };
+        let cache = ThumbnailCache::new(thumbs_dir.clone());
+        let mgr = ImageManager::new(Some(thumbs_dir.clone()));
+
+        // 仅存在 440px 网格缩略图时必须返回 None，绝不拿小图喂识别管线
+        let grid_path = cache.expected_path(&source, THUMB_SIZE_GRID, "std");
+        std::fs::write(&grid_path, b"small-440-thumb").unwrap();
+        assert_eq!(mgr.cached_master_bytes(&source), None);
+
+        // 写入 2560px 预览母版后命中
+        let master_path = cache.expected_path(&source, MASTER_SIZE, "std");
+        std::fs::write(&master_path, b"master-2560-jpeg").unwrap();
+        assert_eq!(
+            mgr.cached_master_bytes(&source).as_deref(),
+            Some(&b"master-2560-jpeg"[..])
+        );
+
+        // RAW：无 2560px 派生时允许回退读取 u32::MAX half_size 母版
+        let raw_source = SourceFile {
+            path: root.join("bird.rw2"),
+            format: DomainFormat::Raw("RW2".to_string()),
+            file_size: Some(1024),
+        };
+        let raw_master_path = cache.expected_path(&raw_source, u32::MAX, "std");
+        std::fs::write(&raw_master_path, b"raw-half-master").unwrap();
+        assert_eq!(
+            mgr.cached_master_bytes(&raw_source).as_deref(),
+            Some(&b"raw-half-master"[..])
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 主体裁片必须复用 2560 母版（不碰原图占位字节），按留白裁剪并命中内存缓存。
+    #[test]
+    fn test_load_subject_crop_uses_cached_master_and_caches_in_memory() {
+        let root = std::env::temp_dir().join(format!("pt_subject_crop_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let thumbs_dir = root.join(".pt").join("thumbs");
+        std::fs::create_dir_all(&thumbs_dir).unwrap();
+
+        // 原图路径写非法字节：证明裁片确实走 2560 母版而非重新解码原图
+        let jpg_path = root.join("flock.jpg");
+        std::fs::write(&jpg_path, b"not-a-real-jpeg").unwrap();
+        let file_size = std::fs::metadata(&jpg_path).unwrap().len();
+        let source = SourceFile {
+            path: jpg_path,
+            format: DomainFormat::Jpeg,
+            file_size: Some(file_size),
+        };
+
+        // 在 .pt/thumbs 放一张合法的 200x100 JPEG 作为 2560 预览母版
+        let img = image::RgbImage::from_pixel(200, 100, image::Rgb([80, 120, 160]));
+        let mut master_bytes = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(img)
+            .write_to(&mut master_bytes, image::ImageFormat::Jpeg)
+            .unwrap();
+        let cache = ThumbnailCache::new(thumbs_dir.clone());
+        let master_path = cache.expected_path(&source, MASTER_SIZE, "std");
+        std::fs::write(&master_path, master_bytes.into_inner()).unwrap();
+
+        let mgr = ImageManager::new(Some(thumbs_dir));
+        let bbox = BBox {
+            x1: 0.25,
+            y1: 0.25,
+            x2: 0.75,
+            y2: 0.75,
+        };
+        let crop1 = mgr
+            .load_subject_crop(&source, bbox, SUBJECT_CROP_MAX_EDGE)
+            .expect("应从母版成功裁剪");
+        assert!(crop1.width > 0 && crop1.height > 0);
+        assert!(crop1.width <= 200 && crop1.height <= 100);
+
+        // 删掉磁盘母版后再次调用必须直接命中内存缓存
+        let _ = std::fs::remove_file(&master_path);
+        let crop2 = mgr
+            .load_subject_crop(&source, bbox, SUBJECT_CROP_MAX_EDGE)
+            .expect("二次调用应命中内存裁片缓存");
+        assert_eq!((crop1.width, crop1.height), (crop2.width, crop2.height));
+        assert!(Arc::ptr_eq(&crop1.image, &crop2.image));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_ensure_master_path_returns_cached_path_and_dimensions() {
+        let root = std::env::temp_dir().join(format!("pt_master_path_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let thumbs_dir = root.join("import-thumbs");
+        std::fs::create_dir_all(&thumbs_dir).unwrap();
+
+        let src_path = root.join("sample.jpg");
+        let img = image::RgbImage::from_pixel(320, 200, image::Rgb([40, 90, 140]));
+        img.save(&src_path).unwrap();
+        let size = std::fs::metadata(&src_path).unwrap().len();
+        let source = SourceFile {
+            path: src_path,
+            format: DomainFormat::Jpeg,
+            file_size: Some(size),
+        };
+
+        let mgr = ImageManager::new(Some(thumbs_dir.clone()));
+        assert_eq!(mgr.thumbnail_cache_dir(), Some(thumbs_dir.as_path()));
+        let (path1, dims1) = mgr.ensure_master_path(&source, None).unwrap();
+        assert!(path1.is_file());
+        assert_eq!(dims1, (320, 200));
+
+        // 命中已落盘母版：二次调用直接返回相同路径与尺寸
+        let (path2, dims2) = mgr.ensure_master_path(&source, None).unwrap();
+        assert_eq!(path1, path2);
+        assert_eq!(dims2, (320, 200));
+
+        // 已取消令牌立即中止返回错误
+        let cancelled = AtomicBool::new(true);
+        assert!(mgr.ensure_master_path(&source, Some(&cancelled)).is_err());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
 
 impl ImageManager {
     pub fn new(cache_dir: Option<PathBuf>) -> Self {
+        let ready_thumbs = cache_dir.clone().map(ThumbReadyIndex::new);
         let thumbnail_cache = cache_dir.map(ThumbnailCache::new);
+        Self::with_parts(thumbnail_cache, ready_thumbs)
+    }
+
+    /// 惰性构造：不提前调用 `create_dir_all`，适合只读查询与可移动介质零写卡路径。
+    pub fn new_lazy(cache_dir: Option<PathBuf>) -> Self {
+        let ready_thumbs = cache_dir.clone().map(ThumbReadyIndex::new);
+        let thumbnail_cache = cache_dir.map(ThumbnailCache::lazy);
+        Self::with_parts(thumbnail_cache, ready_thumbs)
+    }
+
+    fn with_parts(
+        thumbnail_cache: Option<ThumbnailCache>,
+        ready_thumbs: Option<ThumbReadyIndex>,
+    ) -> Self {
         Self {
             thumbnail_cache,
+            ready_thumbs,
             master_cache: Arc::new(RwLock::new(HashMap::new())),
             full_cache: Arc::new(RwLock::new(HashMap::new())),
             base_cache: Arc::new(RwLock::new(HashMap::new())),
+            master_rgb_cache: Arc::new(RwLock::new(HashMap::new())),
+            subject_crop_cache: Arc::new(RwLock::new(HashMap::new())),
             hist_cache: Arc::new(RwLock::new(HashMap::new())),
             base16_cache: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
     pub fn set_cache_dir(&mut self, cache_dir: Option<PathBuf>) {
+        let same_dir = match (&self.thumbnail_cache, &cache_dir) {
+            (Some(existing), Some(new_dir)) => existing.cache_dir() == new_dir.as_path(),
+            (None, None) => true,
+            _ => false,
+        };
+        // 同目录重扫保留 ready_thumbs 与内存母版缓存，避免网格闪烁与重复解码
+        if same_dir {
+            return;
+        }
+        self.ready_thumbs = cache_dir.clone().map(ThumbReadyIndex::new);
         self.thumbnail_cache = cache_dir.map(ThumbnailCache::new);
         self.master_cache.write().clear();
         self.full_cache.write().clear();
         self.base_cache.write().clear();
+        self.master_rgb_cache.write().clear();
+        self.subject_crop_cache.write().clear();
         self.hist_cache.write().clear();
         self.base16_cache.write().clear();
     }
@@ -171,27 +400,67 @@ impl ImageManager {
         self.thumbnail_cache.as_ref()
     }
 
-    /// 查询缩略图在磁盘上是否已就绪。若是，直接返回其 PathBuf（可直接传给 img()）
+    pub fn thumbnail_cache_dir(&self) -> Option<&std::path::Path> {
+        self.thumbnail_cache.as_ref().map(|c| c.cache_dir())
+    }
+
+    pub fn ready_index(&self) -> Option<ThumbReadyIndex> {
+        self.ready_thumbs.clone()
+    }
+
+    /// 纯内存查询网格缩略图是否已就绪（保证 0 次系统调用，供渲染热路径使用）。
+    pub fn ready_thumb_for_meta(&self, meta: &CaptureMeta) -> Option<PathBuf> {
+        let cache = self.thumbnail_cache.as_ref()?;
+        let ready = self.ready_thumbs.as_ref()?;
+        let source = source_file_of(meta)?;
+        let key = cache.cache_key(&source, THUMB_SIZE_GRID, "std");
+        ready.get_ready(&key).map(|entry| entry.path)
+    }
+
+    /// 查询缩略图是否已就绪：优先命中内存就绪索引（0 次系统调用）；
+    /// 索引尚未水合时（如独立基准或测试实例）回退一次磁盘探测并回写索引。
     pub fn get_cached_thumb_path(&self, source: &SourceFile, size: u32) -> Option<PathBuf> {
         let cache = self.thumbnail_cache.as_ref()?;
         let key = cache.cache_key(source, size, "std");
-        let path = cache.cache_dir().join(key);
+        if let Some(ready) = &self.ready_thumbs {
+            if let Some(entry) = ready.get_ready(&key) {
+                return Some(entry.path);
+            }
+            if ready.is_indexed() {
+                return None;
+            }
+            let path = cache.path_for_key(&key);
+            if path.exists() {
+                ready.mark_ready(key, path.clone(), None);
+                return Some(path);
+            }
+            return None;
+        }
+        let path = cache.path_for_key(&key);
         if path.exists() { Some(path) } else { None }
     }
 
-    /// 便捷方法：传入字符串路径与文件大小查询缩略图
-    pub fn get_thumbnail_path(
-        &self,
-        primary_path: &str,
-        file_size: u64,
-        size: u32,
-    ) -> Option<PathBuf> {
-        let source = SourceFile {
-            path: PathBuf::from(primary_path),
-            format: DomainFormat::Jpeg,
-            file_size: Some(file_size),
-        };
-        self.get_cached_thumb_path(&source, size)
+    /// 只读查询已落盘的预览母版 JPEG 字节（长边 2560px；RAW 未命中时回退 `u32::MAX` half_size 母版）。
+    ///
+    /// 供物种识别管线快路径复用已缓存母版：未命中返回 `None`（不触发生成、不修改缓存），
+    /// 绝不回退到 440px 网格缩略图（小图会严重损伤小目标检测与分类精度）。
+    pub fn cached_master_bytes(&self, source: &SourceFile) -> Option<Vec<u8>> {
+        let cache = self.thumbnail_cache.as_ref()?;
+        let master_path = cache.expected_path(source, MASTER_SIZE, "std");
+        if let Ok(bytes) = std::fs::read(&master_path)
+            && !bytes.is_empty()
+        {
+            return Some(bytes);
+        }
+        if matches!(source.format, DomainFormat::Raw(_)) {
+            let raw_master_path = cache.expected_path(source, u32::MAX, "std");
+            if let Ok(bytes) = std::fs::read(&raw_master_path)
+                && !bytes.is_empty()
+            {
+                return Some(bytes);
+            }
+        }
+        None
     }
 
     /// 确保缩略图生成并返回其文件路径
@@ -207,16 +476,60 @@ impl ImageManager {
             .ok_or_else(|| "缩略图缓存未初始化".to_string())?;
 
         let key = cache.cache_key(source, size, "std");
-        let path = cache.cache_dir().join(&key);
+        if let Some(ready) = &self.ready_thumbs
+            && let Some(entry) = ready.get_ready(&key)
+        {
+            return Ok(entry.path);
+        }
+
+        let path = cache.path_for_key(&key);
         if path.exists() {
+            if let Some(ready) = &self.ready_thumbs {
+                ready.mark_ready(key, path.clone(), None);
+            }
             return Ok(path);
         }
 
         cache
-            .get_or_generate(source, size, cancel)
+            .get_or_generate_fast_thumb(source, size, cancel)
             .map_err(|e| e.to_string())?;
 
+        if let Some(ready) = &self.ready_thumbs {
+            ready.mark_ready(key, path.clone(), None);
+        }
         Ok(path)
+    }
+
+    /// 确保预览母版（长边 2560）已落盘并返回 `(磁盘路径, (width, height))`。
+    ///
+    /// 供导入单张预览直接交给有界 `LruImageCache` 按 `PathBuf` 加载与淘汰：
+    /// 相比返回 `Arc<Image>`（GPUI `ImageSource::Image` 会绕过 `ImageCache` 落入无界全局资产表），
+    /// 走磁盘路径 + 独立 `preview_cache` 可在切图与关窗时通过 `cx.drop_image` 彻底释放 GPU 纹理。
+    pub fn ensure_master_path(
+        &self,
+        source: &SourceFile,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<(PathBuf, (u32, u32)), String> {
+        if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+            return Err("已取消".to_string());
+        }
+        let cache = self
+            .thumbnail_cache
+            .as_ref()
+            .ok_or_else(|| "缓存未初始化".to_string())?;
+        let master_path = cache.expected_path(source, MASTER_SIZE, "std");
+        if master_path.is_file() {
+            if let Some(dims) = photo_engine::thumbnail::read_jpeg_dimensions(&master_path) {
+                return Ok((master_path, dims));
+            }
+        }
+        let bytes = cache
+            .get_or_generate(source, MASTER_SIZE, cancel)
+            .map_err(|e| e.to_string())?;
+        let dims = photo_engine::thumbnail::jpeg_dimensions(&bytes)
+            .or_else(|| photo_engine::thumbnail::read_jpeg_dimensions(&master_path))
+            .unwrap_or((MASTER_SIZE, MASTER_SIZE));
+        Ok((master_path, dims))
     }
 
     /// 加载预览母版（长边 2560），带内存缓存。
@@ -487,6 +800,121 @@ impl ImageManager {
         {
             let mut map = self.base_cache.write();
             // 2560 母版 RGB 约 13MB/张；两张足够覆盖"上一张来回切"。
+            if map.len() >= 2 {
+                map.clear();
+            }
+            map.insert(cache_key, img.clone());
+        }
+        Ok(img)
+    }
+
+    /// 校核主体裁片（§6.3、§6.5）：复用 2560 预览母版裁剪并内存缓存，不重新解码原图。
+    ///
+    /// - 命中内存裁片缓存时 0 磁盘 IO、0 解码；
+    /// - 未命中时优先走 `cached_master_bytes`（2560px 母版，RAW 回退 `u32::MAX`），
+    ///   若尚未生成则由 `ThumbnailCache::get_or_generate(MASTER_SIZE)` 生成母版后裁剪；
+    /// - 同张照片连裁多只（聚合墙）复用 `master_rgb_cache`，母版只解码一次。
+    pub fn load_subject_crop(
+        &self,
+        source: &SourceFile,
+        bbox: BBox,
+        max_edge: u32,
+    ) -> Result<SubjectCrop, String> {
+        let (path_str, file_size) = cache_key_of(source);
+        let crop_key: SubjectCropKey = (
+            path_str.clone(),
+            file_size,
+            (bbox.x1 * 10_000.0).round() as i32,
+            (bbox.y1 * 10_000.0).round() as i32,
+            (bbox.x2 * 10_000.0).round() as i32,
+            (bbox.y2 * 10_000.0).round() as i32,
+            max_edge,
+        );
+        if let Some(cached) = self.subject_crop_cache.read().get(&crop_key).cloned() {
+            return Ok(cached);
+        }
+
+        let master = self.master_rgb8_for_crop(source, (path_str, file_size))?;
+        let rect = crate::model::subject_review::crop_pixel_rect(
+            bbox,
+            master.width(),
+            master.height(),
+            crate::model::subject_review::CROP_PADDING_RATIO,
+        )
+        .ok_or_else(|| "主体框尺寸无效，无法裁剪".to_string())?;
+
+        let mut cropped =
+            image::imageops::crop_imm(master.as_ref(), rect.x, rect.y, rect.width, rect.height)
+                .to_image();
+        let long_edge = cropped.width().max(cropped.height());
+        if max_edge > 0 && long_edge > max_edge {
+            let scale = max_edge as f32 / long_edge as f32;
+            let new_w = ((cropped.width() as f32 * scale).round() as u32).max(1);
+            let new_h = ((cropped.height() as f32 * scale).round() as u32).max(1);
+            cropped = image::imageops::resize(
+                &cropped,
+                new_w,
+                new_h,
+                image::imageops::FilterType::Triangle,
+            );
+        }
+
+        let (cw, ch) = cropped.dimensions();
+        let mut buf = std::io::Cursor::new(Vec::new());
+        let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(
+            &mut buf,
+            SUBJECT_CROP_JPEG_QUALITY,
+        );
+        encoder
+            .encode(
+                cropped.as_raw(),
+                cw,
+                ch,
+                image::ExtendedColorType::Rgb8,
+            )
+            .map_err(|e| format!("主体裁片编码失败: {e}"))?;
+
+        let crop = SubjectCrop {
+            image: Arc::new(Image::from_bytes(ImageFormat::Jpeg, buf.into_inner())),
+            width: cw,
+            height: ch,
+        };
+        {
+            let mut map = self.subject_crop_cache.write();
+            if map.len() >= 64 {
+                map.clear();
+            }
+            map.insert(crop_key, crop.clone());
+        }
+        Ok(crop)
+    }
+
+    /// 取 2560 预览母版解码像素（供校核裁片复用，同张图只解一次）。
+    fn master_rgb8_for_crop(
+        &self,
+        source: &SourceFile,
+        cache_key: (String, u64),
+    ) -> Result<Arc<image::RgbImage>, String> {
+        if let Some(img) = self.master_rgb_cache.read().get(&cache_key).cloned() {
+            return Ok(img);
+        }
+        let bytes = if let Some(cached) = self.cached_master_bytes(source) {
+            cached
+        } else if let Some(cache) = self.thumbnail_cache.as_ref() {
+            cache
+                .get_or_generate(source, MASTER_SIZE, None)
+                .map_err(|e| e.to_string())?
+        } else if !matches!(source.format, DomainFormat::Raw(_)) {
+            std::fs::read(&source.path).map_err(|e| format!("读取图片失败: {e}"))?
+        } else {
+            return Err("缩略图缓存未初始化，无法读取 RAW 母版".to_string());
+        };
+        let decoded = image::load_from_memory(&bytes)
+            .map_err(|e| format!("母版解码失败: {e}"))?
+            .to_rgb8();
+        let img = Arc::new(decoded);
+        {
+            let mut map = self.master_rgb_cache.write();
             if map.len() >= 2 {
                 map.clear();
             }

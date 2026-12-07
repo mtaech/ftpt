@@ -2,6 +2,7 @@
 
 pub mod actions;
 pub mod app;
+pub mod desktop_entry;
 pub mod image;
 pub mod logging;
 pub mod model;

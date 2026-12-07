@@ -33,8 +33,14 @@ pub fn render_histogram_card(
         .map(|base| bin_heights(base, bins.as_deref(), CHART_H));
     let (high_pct, low_pct) = data.map(clip_percent).unwrap_or((0.0, 0.0));
 
-    let ghost_color = cx.theme().muted_foreground;
-    let solid_color = cx.theme().primary;
+    let theme = cx.theme();
+    let ghost_color = theme.muted_foreground;
+    let solid_color = theme.primary;
+    let border_subtle = theme.border.opacity(0.6);
+    let surface_bg = theme.muted.opacity(0.35);
+    let radius = theme.radius;
+    let mono = theme.mono_font_family.clone();
+    let fg = theme.foreground;
 
     // 先基线（幽灵柱）、后当前图（实柱）：同尺寸叠放，后者画在上面
     let baseline_layer = match base_heights {
@@ -82,18 +88,24 @@ pub fn render_histogram_card(
                 .w_full()
                 .items_center()
                 .justify_between()
+                .gap_2()
                 .child(
                     div()
                         .text_xs()
-                        .font_medium()
-                        .text_color(cx.theme().muted_foreground)
+                        .font_semibold()
+                        .text_color(fg)
                         .child("直方图"),
                 )
                 .child(
-                    div()
-                        .text_size(px(10.))
-                        .text_color(cx.theme().muted_foreground)
-                        .child(format!("高光 {high_pct:.1}% · 死黑 {low_pct:.1}%")),
+                    h_flex()
+                        .flex_shrink_0()
+                        .items_center()
+                        .gap_2()
+                        .font_family(mono)
+                        .text_xs()
+                        .text_color(ghost_color)
+                        .child(format!("高光 {high_pct:.1}%"))
+                        .child(format!("死黑 {low_pct:.1}%")),
                 ),
         )
         .child(
@@ -101,8 +113,10 @@ pub fn render_histogram_card(
                 .relative()
                 .w_full()
                 .h(px(CHART_H))
-                .rounded(px(6.))
-                .bg(cx.theme().muted.opacity(0.35))
+                .rounded(radius)
+                .bg(surface_bg)
+                .border(px(0.5))
+                .border_color(border_subtle)
                 .overflow_hidden()
                 .child(baseline_layer)
                 .child(current_layer),

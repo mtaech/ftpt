@@ -5,6 +5,7 @@
 
 use std::path::Path;
 
+use photo_config::AdjustPreset;
 use photo_domain::AdjustParams;
 
 /// 曝光范围与步进（2026-09-24 用户拍板：±3.0 EV，步进 0.3 EV）。
@@ -165,8 +166,8 @@ pub fn preset_index_for_params(
     })
 }
 
-/// 预设 chip 文案：名字 + 参数摘要（如「夜景（+1.00 EV、对比度 +20）」）
-pub fn preset_chip_label(preset: &photo_config::AdjustPreset) -> String {
+/// 预设 chip 文案：名字 + 参数摘要（如「夜景（+1.00 EV、对比度 +20）」），供 tooltip 使用。
+pub fn preset_chip_label(preset: &AdjustPreset) -> String {
     let params = AdjustParams {
         exposure: preset.exposure,
         contrast: preset.contrast,
@@ -177,6 +178,83 @@ pub fn preset_chip_label(preset: &photo_config::AdjustPreset) -> String {
         tint: preset.tint,
     };
     format!("{}（{}）", preset.name, describe_adjust(&params))
+}
+
+/// 窄栏预设 chip 视觉宽度上限（ASCII 记 1，非 ASCII 记 2；24 ≈ 12 个汉字或 24 个英文字符）。
+const PRESET_SHORT_LABEL_MAX_UNITS: usize = 24;
+
+/// 窄栏预设 chip 简短名称：仅显示预设名，避免 240px 右栏因拼接参数摘要而截断；
+/// 空白名回落为「预设」，超长名在字符边界截断并补 `…`。完整参数摘要见 [`preset_chip_label`]。
+pub fn preset_short_label(preset: &AdjustPreset) -> String {
+    let name = preset.name.trim();
+    if name.is_empty() {
+        return "预设".to_string();
+    }
+    let char_units = |c: char| if c.is_ascii() { 1 } else { 2 };
+    let total_units: usize = name.chars().map(char_units).sum();
+    if total_units <= PRESET_SHORT_LABEL_MAX_UNITS {
+        return name.to_string();
+    }
+    let limit = PRESET_SHORT_LABEL_MAX_UNITS.saturating_sub(2);
+    let mut used = 0usize;
+    let mut out = String::new();
+    for ch in name.chars() {
+        let u = char_units(ch);
+        if used + u > limit {
+            break;
+        }
+        out.push(ch);
+        used += u;
+    }
+    format!("{}…", out.trim_end())
+}
+
+/// 调整滑杆的逻辑分组（右栏「调整」面板分段展示用）。
+///
+/// 不改变 [`AdjustField::ALL`] 既有顺序与滑杆实体数组下标。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AdjustGroup {
+    /// 基础：曝光、对比度
+    Basic,
+    /// 光影：高光、阴影
+    Light,
+    /// 色彩：饱和度、色温、色调
+    Color,
+}
+
+impl AdjustGroup {
+    /// 全部分组（按右栏从上到下的分节顺序）
+    pub const ALL: [AdjustGroup; 3] = [
+        AdjustGroup::Basic,
+        AdjustGroup::Light,
+        AdjustGroup::Color,
+    ];
+
+    /// 中文分节标题（基础 / 光影 / 色彩）
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Basic => "基础",
+            Self::Light => "光影",
+            Self::Color => "色彩",
+        }
+    }
+
+    /// 该分组包含的滑杆字段（按组内展示顺序）。
+    ///
+    /// - 基础：曝光、对比度
+    /// - 光影：高光、阴影
+    /// - 色彩：饱和度、色温、色调
+    pub fn fields(self) -> &'static [AdjustField] {
+        match self {
+            Self::Basic => &[AdjustField::Exposure, AdjustField::Contrast],
+            Self::Light => &[AdjustField::Highlights, AdjustField::Shadows],
+            Self::Color => &[
+                AdjustField::Saturation,
+                AdjustField::Temperature,
+                AdjustField::Tint,
+            ],
+        }
+    }
 }
 
 /// 调整 tab 的七类参数的定位标识（滑杆、单项重置、键盘微调共用）。
@@ -208,6 +286,15 @@ impl AdjustField {
     /// 在 ALL 里的下标（滑杆实体数组的下标）
     pub fn index(self) -> usize {
         Self::ALL.iter().position(|f| *f == self).unwrap_or(0)
+    }
+
+    /// 该字段所属的逻辑分组（基础 / 光影 / 色彩）
+    pub fn group(self) -> AdjustGroup {
+        match self {
+            Self::Exposure | Self::Contrast => AdjustGroup::Basic,
+            Self::Highlights | Self::Shadows => AdjustGroup::Light,
+            Self::Saturation | Self::Temperature | Self::Tint => AdjustGroup::Color,
+        }
     }
 
     /// 滑杆范围与步进：曝光 ±3.0 EV / 0.3，其余 ±100 / 1
@@ -531,5 +618,108 @@ mod tests {
             contrast: -1,
             ..Default::default()
         }));
+    }
+
+    #[test]
+    fn test_adjust_group_titles_and_exhaustive_field_mapping() {
+        assert_eq!(
+            AdjustGroup::ALL,
+            [AdjustGroup::Basic, AdjustGroup::Light, AdjustGroup::Color]
+        );
+        assert_eq!(AdjustGroup::Basic.title(), "基础");
+        assert_eq!(AdjustGroup::Light.title(), "光影");
+        assert_eq!(AdjustGroup::Color.title(), "色彩");
+
+        assert_eq!(
+            AdjustGroup::Basic.fields(),
+            &[AdjustField::Exposure, AdjustField::Contrast]
+        );
+        assert_eq!(
+            AdjustGroup::Light.fields(),
+            &[AdjustField::Highlights, AdjustField::Shadows]
+        );
+        assert_eq!(
+            AdjustGroup::Color.fields(),
+            &[
+                AdjustField::Saturation,
+                AdjustField::Temperature,
+                AdjustField::Tint,
+            ]
+        );
+
+        // 所有分组并集与 AdjustField::ALL 严格一一对应（无遗漏、无重复，且双向一致）
+        let mut seen = Vec::new();
+        for group in AdjustGroup::ALL {
+            for &field in group.fields() {
+                assert_eq!(field.group(), group);
+                assert!(!seen.contains(&field), "重复映射到分组: {field:?}");
+                seen.push(field);
+            }
+        }
+        assert_eq!(seen.len(), AdjustField::ALL.len());
+        for field in AdjustField::ALL {
+            assert!(seen.contains(&field), "漏掉字段: {field:?}");
+        }
+
+        // AdjustField::ALL 既有下标顺序未被改动
+        assert_eq!(AdjustField::Exposure.index(), 0);
+        assert_eq!(AdjustField::Contrast.index(), 1);
+        assert_eq!(AdjustField::Saturation.index(), 2);
+        assert_eq!(AdjustField::Shadows.index(), 3);
+        assert_eq!(AdjustField::Highlights.index(), 4);
+        assert_eq!(AdjustField::Temperature.index(), 5);
+        assert_eq!(AdjustField::Tint.index(), 6);
+    }
+
+    #[test]
+    fn test_preset_short_label_concise_and_safe_in_narrow_panel() {
+        // 常规短名直接返回名称，不拼参数摘要
+        let night = AdjustPreset {
+            name: "夜景".into(),
+            exposure: 1.0,
+            contrast: 20,
+            ..AdjustPreset::default()
+        };
+        assert_eq!(preset_short_label(&night), "夜景");
+        assert_eq!(preset_chip_label(&night), "夜景（+1.00 EV、对比度 +20）");
+
+        // 自动命名带空白修剪
+        let auto = AdjustPreset {
+            name: "  预设 1  ".into(),
+            ..AdjustPreset::default()
+        };
+        assert_eq!(preset_short_label(&auto), "预设 1");
+
+        // 空串/纯空白回落「预设」
+        let empty = AdjustPreset {
+            name: "   ".into(),
+            ..AdjustPreset::default()
+        };
+        assert_eq!(preset_short_label(&empty), "预设");
+
+        // 恰好 12 个汉字（24 视觉单位）不截断
+        let exact = AdjustPreset {
+            name: "一二三四五六七八九十十一".into(),
+            ..AdjustPreset::default()
+        };
+        assert_eq!(preset_short_label(&exact), "一二三四五六七八九十十一");
+
+        // 超长中文名在字符边界截断并带省略号（非中点）
+        let long_zh = AdjustPreset {
+            name: "逆光拍鸟暗部提亮压高光保细节预设".into(),
+            ..AdjustPreset::default()
+        };
+        let short_zh = preset_short_label(&long_zh);
+        assert!(short_zh.ends_with('…'));
+        assert!(!short_zh.contains('·'));
+        assert_eq!(short_zh.chars().count(), 12);
+
+        // 超长英文名截断且不留尾部空格
+        let long_en = AdjustPreset {
+            name: "High Contrast Birding Preset For Backlight".into(),
+            ..AdjustPreset::default()
+        };
+        let short_en = preset_short_label(&long_en);
+        assert_eq!(short_en, "High Contrast Birding…");
     }
 }

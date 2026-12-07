@@ -12,6 +12,9 @@
 //!   2) kdialog 失败（退出码 2）→ 落到 zenity
 //!   3) 用户取消（退出码 1）→ Ok(None)，不当成失败
 //!   4) 端到端：派发 OpenDirectory 动作 → 真的扫描了假选择器返回的目录
+//!   5) 回归（2026-09-25）：**真实鼠标事件**点行尾「星标 / ×」只做那一件事——不能顺带把
+//!      父行的「打开这个目录」也触发（用户报「最近打开点击删除直接切换到这个目录了」）。
+//!      红跑（去掉 stop_propagation）实测 current_dir 变成被点的那行、扫描世代 1→3。
 
 use std::io::Write;
 use std::path::Path;
@@ -44,6 +47,38 @@ fn write_jpeg(path: &Path) {
     }
     let img = image::RgbImage::from_fn(48, 36, |x, y| image::Rgb([x as u8 * 4, y as u8 * 5, 90]));
     img.save(path).expect("写素材失败");
+}
+
+async fn pump(async_cx: &mut gpui_kit::AsyncApp, ms: u64) {
+    async_cx
+        .background_executor()
+        .timer(Duration::from_millis(ms))
+        .await;
+}
+
+/// 用**真实鼠标事件**点一个元素：走 GPUI 的 hit-test + bubble 派发，与用户手点同一条路径。
+///
+/// 返回 Err 表示元素没渲染 / 不可见 / 窗口拿不到——**不静默跳过**，否则回归网会假绿。
+fn click_element(
+    async_cx: &mut gpui_kit::AsyncApp,
+    handle: gpui_kit::AnyWindowHandle,
+    id: String,
+) -> Result<(), String> {
+    let outcome = async_cx.update_window(handle, |_root, window, cx| -> Result<(), String> {
+        use gpui_kit::test::TestWindowExt as _;
+        match window.try_find(id.clone()) {
+            None => Err("元素没被渲染 / 未登记".to_string()),
+            Some(snap) if !snap.visible() => Err("元素不可见（被滚动裁掉？）".to_string()),
+            Some(_) => {
+                window.click(id, cx);
+                Ok(())
+            }
+        }
+    });
+    match outcome {
+        Ok(inner) => inner,
+        Err(err) => Err(format!("窗口不可用：{err:?}")),
+    }
 }
 
 fn main() {
@@ -197,6 +232,71 @@ fn main() {
                             && cfg.last_directory.as_deref() == Some(picked_text.as_str())
                     });
                 check!("配置真的落盘（重读配置文件仍在）", disk_ok);
+
+                // ── 5b) 回归（2026-09-25 用户报「最近打开点击删除直接切换到这个目录了」）──
+                // 行尾的星标 / × 是行的**子元素**，但 GPUI 的点击在 bubble 阶段逐层向上派发：
+                // 子元素不吃掉事件的话，父行「打开这个目录」照样会跟着跑（hit-test 只决定从谁
+                // 开始，不决定到谁为止）。这里用真实鼠标事件（move + down/up + bubble）点一次，
+                // 钉住「只做行尾那件事，不切目录、不起扫描」。
+                let other = base.join("other");
+                std::fs::create_dir_all(&other).expect("建 other 目录失败");
+                write_jpeg(&other.join("o1.jpg"));
+                let other_text = other.to_string_lossy().to_string();
+                // 只进运行时列表：不碰配置，后面第 6 段的落盘断言不受影响
+                async_cx.update(|cx| {
+                    task_state.update(cx, |s, cx| {
+                        s.recent_dirs.push(other.clone());
+                        cx.notify();
+                    });
+                });
+                pump(async_cx, 500).await;
+                let gen_before = async_cx.update(|cx| task_state.read(cx).scan_generation);
+
+                // 星标：收藏生效，且不打开这一行
+                let star_click = click_element(async_cx, handle, format!("star-{other_text}"));
+                pump(async_cx, 700).await;
+                let (fav_has_other, dir_is_photos) = async_cx.update(|cx| {
+                    let s = task_state.read(cx);
+                    (
+                        s.favorite_dirs.iter().any(|d| d == &other),
+                        s.current_dir.as_deref() == Some(expect_photos.as_path()),
+                    )
+                });
+                check!(
+                    format!("真实鼠标点星标：收藏生效且不切目录（{star_click:?}）"),
+                    star_click.is_ok() && fav_has_other && dir_is_photos
+                );
+                check!(
+                    "点星标不触发父行扫描",
+                    async_cx.update(|cx| task_state.read(cx).scan_generation) == gen_before
+                );
+                // 复位收藏，别影响第 6 段的计数断言
+                async_cx.update(|cx| {
+                    task_state.update(cx, |s, _| {
+                        s.toggle_favorite_dir(&other);
+                    })
+                });
+
+                // ×：只移除记录，绝不打开这个目录（用户报的正是这条）
+                pump(async_cx, 300).await;
+                let rm_click = click_element(async_cx, handle, format!("recent-remove-{other_text}"));
+                pump(async_cx, 700).await;
+                let (other_gone, dir_still_photos, gen_after) = async_cx.update(|cx| {
+                    let s = task_state.read(cx);
+                    (
+                        !s.recent_dirs.iter().any(|d| d == &other),
+                        s.current_dir.as_deref() == Some(expect_photos.as_path()),
+                        s.scan_generation,
+                    )
+                });
+                check!(
+                    format!("真实鼠标点 ×：只移除最近记录（{rm_click:?}）"),
+                    rm_click.is_ok() && other_gone
+                );
+                check!(
+                    format!("点 × 不切换目录、不触发扫描（扫描世代 {gen_before}→{gen_after}）"),
+                    dir_still_photos && gen_after == gen_before
+                );
 
                 // ── 6) 收藏星标 / 从「最近打开」移除（用户报「最近打开不能移除和收藏」）──
                 let fav_on = async_cx.update(|cx| {

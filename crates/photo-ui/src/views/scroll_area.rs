@@ -4,9 +4,9 @@
 //! 必须把容器 `track_scroll` 到跨帧持有的 `ScrollHandle` 上，再把 `Scrollbar` 当兄弟
 //! 节点叠在同一个 relative 容器里（网格视图 2026-09-19 的做法）。
 //!
-//! 统计页左栏物种榜 / 右栏照片网格 / 导入弹窗内容此前都是裸 `overflow_y_scroll()`，
-//! 胶片条是裸 `overflow_x_scroll()`——能滚但看不见滚动条，长列表里不知道自己在第几屏。
-//! 这里抽成公用件，四处共用同一套规格。
+//! 统计页左栏物种榜 / 右栏照片网格此前都是裸 `overflow_y_scroll()`，胶片条是裸
+//! `overflow_x_scroll()`——能滚但看不见滚动条，长列表里不知道自己在第几屏。
+//! 这里抽成公用件，共用同一套规格。
 
 use gpui_kit::component::scroll::Scrollbar;
 use gpui_kit::{IntoElement, ScrollHandle, div, prelude::*, px};

@@ -1,1560 +1,3075 @@
-//! 导入弹窗（对应手册 §9.10 与 §10.3）——**顶部来源条 + 两列**：
+//! 三栏极简暗房导入工作区（对应手册 §9.10 与 §10.3）。
 //!
-//! - 顶：来源条（可移动盘 / 浏览目录 / 重新扫描 / 仅添加不搬运）横铺在标题下方。
-//!   来源是一次性决定（选完就去审阅），不需要常驻竖栏；原先的左栏竖排三张卡片，
-//!   卡片下面大半是空白，还白占了 240px 把审阅网格挤窄。
-//! - 左（主）：**审阅**（分诊条 + 类别过滤 + 全选/反选 + 缩略图网格，可放大看单张）
-//! - 右：目标根目录 + 目录与命名 + 冲突策略 + 文件处理 + 计划统计/跳过明细 + 执行结果
-//!
-//! 计划**实时重算**：任何选项/勾选变化都排一次 300ms 去抖重算，没有「生成计划」按钮；
-//! 点「开始导入」时若计划恰好过期，会先重算再自动续跑（用户不需要多点一次）。
-//! 执行完成后不自动关窗：成功/跳过/失败逐条留在右栏，有失败可「重试失败项」。
-//!
-//! 遮罩点击与 Esc 都不关闭（有状态的扫描/计划流程），只走右上角 × 或「完成/取消」。
+//! 布局遵循「源 → 筛 → 选 → 目标 → 执行」五步闭环：
+//! - 顶栏（44px）：标题 + 来源状态标签 + Linear 分段模式切换（复制 / 移动 / 添加）+ 唯一关闭按钮
+//! - 左栏（220px）：选择目录 + 刷新设备 + 包含子目录 + 设备 / 收藏 / 当前目录 / 最近（左对齐行）
+//! - 中央暗房画布：单行筛选与视图工具条 + 可选日期分桶条 + 无框暗房缩略图网格 / 精确适配单张预览 + 底选择条
+//! - 右栏（292px）：目标目录 + 最近目标 + 磁盘空间条 + 目录组织规则 + 命名模板与完整目标路径预览 + 选项 + 计划摘要 / 结果卡
+//! - 底部固定区：执行中实时进度条带 / 移动确认条 + 单行等宽统计与单槽提示 Footer
 
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::atomic::Ordering;
 
+use gpui_kit::TestSupportExt as _;
+use gpui_kit::assets::IconName as SharedIconName;
+use gpui_kit::base::ElementExt as _;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
+    ActiveTheme as _, Disableable as _, FocusTrapElement as _, Icon, IconName, Sizable as _,
     StyledExt as _,
     button::{Button, ButtonVariants as _},
+    checkbox::Checkbox,
     h_flex,
     input::Input,
-    scroll::Scrollbar,
+    progress::Progress,
+    scroll::{Scrollbar, ScrollbarHandle as _},
     v_flex,
 };
 use gpui_kit::{
-    AnyElement, Context, CursorStyle, IntoElement, MouseButton, Role, SharedString, Window, div,
+    AnyElement, ClickEvent, Context, Hsla, IntoElement, Render, Role, SharedString, Window, div,
     img, prelude::*, px, uniform_list,
 };
-use photo_engine::import::{ConflictPolicy, ImportMode, ImportSubfolder, SkipReason};
+use photo_engine::ingest::ImportMode;
 
-use crate::state::AppState;
-use crate::state::engine_ops::defer_entity_action;
-use crate::state::import;
+use crate::actions::*;
+use crate::state::import_session::{
+    ALL_SUBDIR_RULES, FormatFilter, ImportCompletionSummary, ImportPhase, ImportProgressView,
+    ImportSession, NoticeTone, format_bytes, subdir_rule_key, subdir_rule_label,
+};
+use crate::views::scroll_area::scroll_area_v;
 
-/// 右栏固定宽度与主列内边距：审阅网格的可用宽度 = 弹窗宽 − 这些。
-/// 与右栏的 `.w(px(..))`、审阅列的 `.p_3()` 一一对应，改一处必须改两处。
-/// （来源选择已合并到顶部来源条，不再占横向宽度——见 render_source_bar）
-const RIGHT_COL_W: f32 = 320.0;
-/// 中列左右 padding（p_3 = 12 × 2）
-const MIDDLE_PAD: f32 = 24.0;
-/// 审阅格子的目标边长（实际按可用宽度摊平，见 review_grid_metrics）
-const GRID_EDGE_HINT: f32 = 120.0;
-/// 跳过明细里每个类别最多展示多少条（超出只留一行汇总，避免 5000 条把右栏撑爆；
-/// 右栏是**非虚拟化**滚动区，塞几千个元素会实打实拖帧）
-const SKIP_PREVIEW_LIMIT: usize = 40;
-/// 失败/警告清单的展示上限（同理由；计数仍是真实值，「重试失败项」不受影响）
-const ISSUE_PREVIEW_LIMIT: usize = 200;
-/// 弹窗最小尺寸（再小，右栏 + 审阅列 + 顶部来源条三段就挤成一团）
-const MIN_DIALOG_W: f32 = 900.0;
-const MIN_DIALOG_H: f32 = 520.0;
-/// 弹窗与窗口边缘的留白（可拖拽上限 = 窗口尺寸 − 这个值）
-const DIALOG_MARGIN: f32 = 48.0;
+/// 网格每行水平内边距与列间距（与 `import_thumbnail_edge` 同源，修改一处必须同步）。
+const GRID_PAD_X: f32 = 12.0;
+const GRID_GAP: f32 = 10.0;
+/// 网格行底间距（等高约束：所有行保持一致）。
+const GRID_ROW_GAP: f32 = 10.0;
+/// 无框片格透明页脚固定高度（单行截断文件名 + 等宽体积，绝不换行撑破 `uniform_list`）。
+const TILE_FOOTER_H: f32 = 26.0;
 
-pub fn render_import_dialog(
-    state: &AppState,
-    window: &mut Window,
-    cx: &mut Context<AppState>,
-) -> impl IntoElement + use<> {
-    // 尺寸来自配置（右下角拖拽可调），这里再按窗口夹一次：
-    // 窗口比存下来的尺寸小时必须跟着缩，否则弹窗会被裁掉整条底栏。
-    let viewport = window.viewport_size();
-    let avail_w = (f32::from(viewport.width) - DIALOG_MARGIN).max(MIN_DIALOG_W);
-    let avail_h = (f32::from(viewport.height) - DIALOG_MARGIN).max(MIN_DIALOG_H);
-    let width = (state.app_config.import_dialog_width as f32).clamp(MIN_DIALOG_W, avail_w);
-    let height = (state.app_config.import_dialog_height as f32).clamp(MIN_DIALOG_H, avail_h);
-    let (review_cols, review_edge) = review_grid_metrics(width);
-
-    div()
-        .id("import-modal-overlay")
-        .occlude()
-        .absolute()
-        .inset_0()
-        .bg(gpui_kit::rgba(0x00000088))
-        .flex()
-        .items_center()
-        .justify_center()
-        // 拖拽调整大小：事件挂在**遮罩**上而不是卡片上——遮罩盖住整个窗口，
-        // 指针跑出弹窗边界（缩小/放大时的常态）也不会中断拖拽
-        .on_mouse_move(cx.listener(
-            |state, event: &gpui_kit::MouseMoveEvent, window, cx| {
-                let Some((start_x, start_y, start_w, start_h)) = state.import_resize_drag else {
-                    return;
-                };
-                // 自愈：mouse_up 丢事件（指针移出窗口后松手）时左键已经不在按下态，
-                // 这里顺手收尾，免得弹窗此后跟着鼠标乱变大小
-                if event.pressed_button != Some(MouseButton::Left) {
-                    state.import_resize_drag = None;
-                    return;
-                }
-                let viewport = window.viewport_size();
-                let max_w = (f32::from(viewport.width) - DIALOG_MARGIN).max(MIN_DIALOG_W);
-                let max_h = (f32::from(viewport.height) - DIALOG_MARGIN).max(MIN_DIALOG_H);
-                let width =
-                    (start_w + (f32::from(event.position.x) - start_x)).clamp(MIN_DIALOG_W, max_w);
-                let height =
-                    (start_h + (f32::from(event.position.y) - start_y)).clamp(MIN_DIALOG_H, max_h);
-                state.app_config.import_dialog_width = width.round() as u32;
-                state.app_config.import_dialog_height = height.round() as u32;
-                cx.notify();
-            },
-        ))
-        .on_mouse_up(
-            MouseButton::Left,
-            cx.listener(|state, _event: &gpui_kit::MouseUpEvent, _window, cx| {
-                // 松手才落盘：拖拽过程每帧写配置既慢又容易写坏
-                if state.import_resize_drag.take().is_some() {
-                    state.save_config();
-                    cx.notify();
-                }
-            }),
-        )
-        .child(
-            v_flex()
-                .relative()
-                .w(px(width))
-                .h(px(height))
-                .bg(cx.theme().sidebar)
-                .rounded(px(20.))
-                .border_1()
-                .border_color(cx.theme().border.opacity(0.6))
-                .shadow(crate::theme::overlay_shadow())
-                .overflow_hidden()
-                .child(render_header(state, cx))
-                .child(render_source_bar(state, cx))
-                .child(
-                    h_flex()
-                        .w_full()
-                        .flex_1()
-                        .min_h_0()
-                        .child(render_review_column(state, review_cols, review_edge, cx))
-                        .child(render_options_column(state, cx)),
-                )
-                .child(render_footer(state, cx))
-                .child(render_resize_grip(width, height, cx)),
-        )
-}
-
-/// 审阅网格的列数与格子边长：按中列可用宽度摊平——弹窗拖大就多排几列，
-/// 而不是把格子摊在原地留一大片空白；拖窄也不会把格子挤成一条。
-fn review_grid_metrics(dialog_width: f32) -> (usize, f32) {
-    let avail = (dialog_width - RIGHT_COL_W - MIDDLE_PAD).max(180.0);
-    let inner = (avail - 16.0).max(120.0); // 网格容器左右各 8px padding
-    let cols = ((inner / (GRID_EDGE_HINT + 8.0)).floor() as usize).clamp(2, 8);
-    let gap_total = cols.saturating_sub(1) as f32 * 8.0;
-    let edge = ((inner - gap_total) / cols as f32).clamp(72.0, 200.0);
-    (cols, edge)
-}
-
-/// 右下角的拖拽把手（两条短横杠）：按下开始记录起点，位移在遮罩的 on_mouse_move 里算。
+/// 将自然尺寸 `size` 等比适配进矩形视口 `viewport`，保证两边均不超出且至少一边贴满。
 ///
-/// GPUI 的鼠标事件给的是**窗口坐标**，所以这里存的是窗口绝对坐标、用差值算——
-/// 不依赖把手自己的 bounds（弹窗大小一帧一变，拿 bounds 换算反而容易漂）。
-fn render_resize_grip(width: f32, height: f32, cx: &mut Context<AppState>) -> AnyElement {
-    let color = cx.theme().muted_foreground;
-    div()
-        .id("import-resize-grip")
-        .absolute()
-        // 贴角 + 小尺寸：底栏主按钮距右缘 16px，把手只到 17px，几乎不重叠（不抢按钮点击）
-        .right(px(3.))
-        .bottom(px(3.))
-        .w(px(14.))
-        .h(px(14.))
-        .flex()
-        .items_end()
-        .justify_end()
-        .cursor(CursorStyle::ResizeUpRightDownLeft)
-        .child(
-            v_flex()
-                .gap_1()
-                .items_end()
-                .child(div().w(px(10.)).h(px(2.)).rounded_full().bg(color))
-                .child(div().w(px(6.)).h(px(2.)).rounded_full().bg(color)),
-        )
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(move |state, event: &gpui_kit::MouseDownEvent, _window, cx| {
-                // 起点用**当前显示尺寸**而不是配置里的值：窗口比配置小时渲染会夹小，
-                // 拿配置值当起点会让弹窗在第一次移动时「跳」一下
-                state.import_resize_drag = Some((
-                    f32::from(event.position.x),
-                    f32::from(event.position.y),
-                    width,
-                    height,
-                ));
-                cx.notify();
-            }),
-        )
-        .into_any_element()
+/// GPUI 的 `img()` 会在 `request_layout` 按原图比例撑开容器导致裁切；
+/// 显式给出与原图同比例的 `.w(px(fit_w)).h(px(fit_h))` 即可彻底规避。
+pub(crate) fn fit_in_rect(viewport: (f32, f32), size: (u32, u32)) -> (f32, f32) {
+    let vw = viewport.0;
+    let vh = viewport.1;
+    if vw <= 0.0 || vh <= 0.0 {
+        return (1.0, 1.0);
+    }
+    let width = size.0.max(1) as f32;
+    let height = size.1.max(1) as f32;
+    let scale = (vw / width).min(vh / height);
+    (width * scale, height * scale)
 }
 
-// ── 顶栏 ──────────────────────────────────────────────────────────────────
+/// 将图片等比适配进 `edge × edge` 正方形缩略图框。
+fn fit_thumbnail(edge: f32, size: (u32, u32)) -> (f32, f32) {
+    fit_in_rect((edge, edge), size)
+}
 
-fn render_header(state: &AppState, cx: &mut Context<AppState>) -> AnyElement {
-    let running = state.import.running;
-    h_flex()
-        .w_full()
-        .h(px(48.))
-        .flex_shrink_0()
-        .items_center()
-        .justify_between()
-        .px_4()
-        .border_b_1()
-        .border_color(cx.theme().border)
-        .child(
-            h_flex()
-                .gap_2()
-                .items_center()
-                .child(
-                    div()
-                        .font_semibold()
-                        .text_sm()
-                        .text_color(cx.theme().foreground)
-                        .child("导入照片（SD / CFexpress / 外接盘 / 普通目录）"),
-                )
-                .when(state.import.planning, |this| {
-                    this.child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child("计划重算中…"),
+/// 根据网格列表可用视口宽度与列数，算出每个无框正方形缩略图框的精确像素边长。
+fn import_thumbnail_edge(viewport: f32, columns: usize) -> f32 {
+    let cols = columns.clamp(2, 6) as f32;
+    let usable = viewport - GRID_PAD_X * 2.0 - (cols - 1.0) * GRID_GAP;
+    if usable <= 0.0 {
+        return 1.0;
+    }
+    (usable / cols).floor().max(1.0)
+}
+
+fn format_speed(bps: f64) -> Option<String> {
+    if !bps.is_finite() || bps < 1024.0 {
+        return None;
+    }
+    Some(format!("{}/s", format_bytes(bps as u64)))
+}
+
+fn format_eta(eta_secs: Option<u64>) -> Option<String> {
+    let secs = eta_secs?;
+    if secs < 60 {
+        Some(format!("剩余约 {secs} 秒"))
+    } else if secs < 3600 {
+        Some(format!("剩余约 {} 分 {:02} 秒", secs / 60, secs % 60))
+    } else {
+        Some(format!("剩余约 {} 时 {:02} 分", secs / 3600, (secs % 3600) / 60))
+    }
+}
+
+fn format_short_path_tail(path: &std::path::Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| path.to_string_lossy().into_owned())
+}
+
+fn parent_dir_name(path: &std::path::Path) -> String {
+    path.parent()
+        .and_then(|p| p.file_name())
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+impl Render for ImportSession {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.flush_pending_inputs(window, cx);
+        let theme = cx.theme();
+        let sidebar_bg = theme.sidebar;
+        let border = theme.border;
+        let radius_lg = theme.radius_lg;
+
+        div()
+            .id("import-modal-overlay")
+            .test_support()
+            .occlude()
+            .absolute()
+            .inset_0()
+            .p_4()
+            .bg(gpui_kit::rgba(0x0000_0088))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                v_flex()
+                    .id("import-workspace")
+                    .role(Role::Dialog)
+                    .aria_label("导入照片")
+                    .test_support()
+                    .size_full()
+                    .min_h_0()
+                    .bg(sidebar_bg)
+                    .border_1()
+                    .border_color(border)
+                    .rounded(radius_lg)
+                    .shadow(crate::theme::overlay_shadow())
+                    .overflow_hidden()
+                    .key_context("ImportDialog")
+                    .focus_trap("import-workspace", &self.dialog_focus)
+                    .track_focus(&self.dialog_focus)
+                    .on_action(cx.listener(|s, _: &Escape, window, cx| {
+                        s.handle_escape(window, cx);
+                    }))
+                    .on_action(cx.listener(
+                        |s, _: &gpui_kit::component::input::Escape, window, cx| {
+                            s.handle_escape(window, cx);
+                        },
+                    ))
+                    .on_action(cx.listener(|s, _: &ImportSubmit, window, cx| {
+                        s.submit(window, cx);
+                    }))
+                    .child(self.render_header(cx))
+                    .child(
+                        h_flex()
+                            .items_stretch()
+                            .w_full()
+                            .flex_1()
+                            .min_h_0()
+                            .child(self.render_sources(cx))
+                            .child(self.render_photos(window, cx))
+                            .child(self.render_options(cx)),
                     )
-                }),
-        )
-        .child(
-            Button::new("close-import")
-                .ghost()
-                .small()
-                .icon(IconName::Close)
-                .disabled(running)
-                .on_click(cx.listener(|state, _, _, cx| {
-                    state.active_dialog = None;
-                    cx.notify();
-                })),
-        )
-        .into_any_element()
+                    .child(self.render_bottom_dock(cx)),
+            )
+    }
 }
 
-// ── 顶部来源条（原左栏的「来源 / 当前来源 / 不搬运只看」合并成一行）──────────
+impl ImportSession {
+    // ── 1. 顶栏（44px）：标题 + 来源标 + Linear 分段模式 + 唯一关闭按钮 ──
 
-/// 来源条：标题下方**一整行**（约 40px）——可移动盘 chip / 当前来源 / 三个动作。
+    fn render_header(&self, cx: &mut Context<Self>) -> AnyElement {
+        let blocked = self.is_blocked();
+        let busy = self.is_busy();
+        let theme = cx.theme();
+        let border = theme.border;
+        let fg = theme.foreground;
+        let muted = theme.muted_foreground;
+        let success = theme.success;
+        let warning = theme.warning;
+        let popover = theme.popover;
+        let tab_bar = theme.tab_bar;
+        let radius = theme.radius;
 
-/// 为什么这么矮：来源是**一次性决定**（选完就去审阅），不需要常驻竖栏、也不需要三张
-/// 大卡片；说明性文字（「递归、不动文件」这类）收进按钮 tooltip，横向宽度整幅留给审阅。
-fn render_source_bar(state: &AppState, cx: &mut Context<AppState>) -> AnyElement {
-    let drives = state.import.drives.clone();
-    let source_text = state
-        .import
-        .source
-        .as_ref()
-        .map(|p| p.to_string_lossy().to_string());
-    let scanning = state.import.scanning;
+        let source_name = self.source.as_deref().map(format_short_path_tail);
 
-    h_flex()
-        .w_full()
-        .flex_shrink_0()
-        .items_center()
-        .gap_2()
-        .px_3()
-        .py_2()
-        .border_b_1()
-        .border_color(cx.theme().border)
-        // 可移动盘：chip；一个都没有就一句灰字（不再占一整张卡片）
-        .child(if drives.is_empty() {
-            div()
-                .flex_shrink_0()
-                .text_xs()
-                .text_color(cx.theme().muted_foreground)
-                .child("未检测到可移动盘")
-                .into_any_element()
-        } else {
-            h_flex()
-                .min_w_0()
-                .gap_1()
-                .children(drives.into_iter().map(|drive| {
-                    let path = drive.path.clone();
-                    let label = drive.label.clone().unwrap_or_else(|| drive.path.clone());
-                    let selected = source_text.as_deref() == Some(path.as_str());
-                    let pick = path.clone();
-                    let row_id = SharedString::from(format!("import-drive-{path}"));
-                    h_flex()
-                        .id(row_id)
-                        .max_w(px(160.))
-                        .px_2()
-                        .py_1()
-                        .rounded(cx.theme().radius)
-                        .bg(if selected {
-                            cx.theme().selection
-                        } else {
-                            cx.theme().background
-                        })
-                        .border_1()
-                        .border_color(cx.theme().border)
-                        .items_center()
-                        .text_xs()
-                        .cursor_pointer()
-                        .child(
+        h_flex()
+            .w_full()
+            .h(px(44.))
+            .flex_shrink_0()
+            .items_center()
+            .justify_between()
+            .px_4()
+            .gap_3()
+            .bg(theme.sidebar)
+            .border_b_1()
+            .border_color(border)
+            // 左：标题与来源属性标签
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_sm()
+                            .font_semibold()
+                            .text_color(fg)
+                            .child("导入照片"),
+                    )
+                    .when(self.source_is_removable, |el| {
+                        el.child(
+                            div()
+                                .flex_shrink_0()
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded(radius)
+                                .bg(success.opacity(0.14))
+                                .text_xs()
+                                .font_medium()
+                                .text_color(success)
+                                .child("存储卡"),
+                        )
+                    })
+                    .when(self.source_read_only, |el| {
+                        el.child(
+                            div()
+                                .flex_shrink_0()
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded(radius)
+                                .bg(warning.opacity(0.16))
+                                .text_xs()
+                                .font_medium()
+                                .text_color(warning)
+                                .child("只读保护"),
+                        )
+                    })
+                    .when_some(source_name, |el, name| {
+                        el.child(
                             div()
                                 .min_w_0()
                                 .truncate()
-                                .text_color(cx.theme().foreground)
-                                .child(label),
+                                .text_xs()
+                                .text_color(muted)
+                                .child(name),
                         )
-                        .on_click(cx.listener(move |_state, _, _window, cx| {
-                            let entity = cx.entity();
-                            import::set_source_and_scan(entity, PathBuf::from(pick.clone()), cx);
-                            cx.notify();
-                        }))
-                }))
-                .into_any_element()
-        })
-        // 当前来源：占满中间，太长省略
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .text_xs()
-                .text_color(cx.theme().muted_foreground)
-                .truncate()
-                .child(source_text.unwrap_or_else(|| "未选择来源".to_string())),
-        )
-        .child(
-            Button::new("import-browse-source")
-                .small()
-                .secondary()
-                .label("浏览")
-                .tooltip("把某个目录设为导入来源")
-                .disabled(scanning)
-                .on_click(cx.listener(|_state, _, window, cx| {
-                    import::pick_source(window, cx);
-                })),
-        )
-        .child(
-            Button::new("import-rescan-source")
-                .small()
-                .ghost()
-                .label(if scanning { "扫描中…" } else { "重新扫描" })
-                .tooltip("重新扫描当前来源")
-                .disabled(scanning || state.import.source.is_none())
-                .on_click(cx.listener(|_state, _, _window, cx| {
-                    let entity = cx.entity();
-                    import::rescan(entity, cx);
-                })),
-        )
-        .child(
-            Button::new("import-add-dir")
-                .small()
-                .ghost()
-                .icon(IconName::FolderOpen)
-                .label("仅添加并浏览")
-                .tooltip("不搬运，直接把来源目录打开到网格里浏览（递归）")
-                .disabled(scanning || state.import.source.is_none())
-                .on_click(cx.listener(|_state, _, _window, cx| {
-                    let entity = cx.entity();
-                    import::open_source_in_grid(entity, cx);
-                })),
-        )
-        .into_any_element()
-}
-
-// ── 中：审阅 ─────────────────────────────────────────────────────────────
-
-fn render_review_column(
-    state: &AppState,
-    cols: usize,
-    edge: f32,
-    cx: &mut Context<AppState>,
-) -> AnyElement {
-    v_flex()
-        .flex_1()
-        .min_w_0()
-        .h_full()
-        .gap_2()
-        .p_3()
-        .child(render_triage_bar(state, cx))
-        .child(render_review_toolbar(state, cx))
-        .child(
-            div()
-                .flex_1()
-                .min_h_0()
-                .child(if state.import.review_loupe.is_some() {
-                    render_loupe(state, cx)
-                } else {
-                    render_review_grid(state, cols, edge, cx)
-                }),
-        )
-        .child(render_plan_summary(state, cx))
-        .into_any_element()
-}
-
-/// 分诊条：新 / 已导入 / 冲突 / 源内重复 / 已过滤
-fn render_triage_bar(state: &AppState, cx: &mut Context<AppState>) -> AnyElement {
-    let stats = state.import.stats();
-    let foreground = cx.theme().foreground;
-    let warning = cx.theme().warning;
-    let primary = cx.theme().primary;
-    let muted = cx.theme().muted_foreground;
-
-    v_flex()
-        .w_full()
-        .gap_1()
-        .child(
-            h_flex()
-                .w_full()
-                .gap_2()
-                .flex_wrap()
-                .child(stat_chip("新", stats.new, primary, cx))
-                .child(stat_chip("已导入", stats.already_imported, muted, cx))
-                .child(stat_chip(
-                    "冲突",
-                    stats.conflict,
-                    if stats.conflict > 0 { warning } else { muted },
-                    cx,
-                ))
-                .child(stat_chip("源内重复", stats.source_duplicate, muted, cx))
-                .child(stat_chip("已过滤", stats.filtered, muted, cx))
-                .when(stats.other > 0, |this| {
-                    this.child(stat_chip("其他", stats.other, muted, cx))
-                }),
-        )
-        .when_some(state.import.plan_note.clone(), |this, note| {
-            this.child(
-                div()
-                    .text_size(px(10.))
-                    .text_color(muted)
-                    .child(note),
+                    }),
             )
-        })
-        .child(
-            h_flex()
-                .w_full()
-                .gap_2()
-                .items_center()
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_size(px(10.))
-                        .text_color(foreground.opacity(0.7))
-                        .child(match (&state.import.volume_id, state.import.resumed) {
-                            (Some(id), 0) => format!("源卷 {id}（账本去重生效）"),
-                            (Some(id), n) => {
-                                format!("源卷 {id}；上次导入已完成 {n} 项，本次将跳过（续传）")
-                            }
-                            (None, 0) => "未识别源卷：账本去重关闭".to_string(),
-                            (None, n) => format!("未识别源卷；上次导入已完成 {n} 项"),
-                        }),
-                )
-                .when(state.import.resumed > 0, |this| {
-                    this.child(
-                        Button::new("import-discard-journal")
+            // 中：Linear 风格模式分段控制器（复制 / 移动 / 添加）
+            .child(
+                h_flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .p(px(2.))
+                    .gap(px(2.))
+                    .rounded(radius)
+                    .bg(tab_bar)
+                    .border_1()
+                    .border_color(border)
+                    .children([ImportMode::Copy, ImportMode::Move, ImportMode::Add].into_iter().map(
+                        |mode| {
+                            let active = self.mode == mode;
+                            let disabled =
+                                blocked || (mode == ImportMode::Move && self.source_read_only);
+                            let tip = match mode {
+                                ImportMode::Copy => "复制到目标目录，源照片保持不变",
+                                ImportMode::Move if self.source_read_only => {
+                                    "来源介质为只读保护，无法移动"
+                                }
+                                ImportMode::Move => "移动到目标目录，成功后移除源照片（需确认）",
+                                ImportMode::Add => "直接浏览来源目录，不搬动任何文件",
+                            };
+                            let seg_id = SharedString::from(format!("import-mode-{mode:?}"));
+                            div()
+                                .id(seg_id)
+                                .test_support()
+                                .px_3()
+                                .py_1()
+                                .rounded(px(3.))
+                                .text_xs()
+                                .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
+                                .when(active, |d| {
+                                    d.bg(popover)
+                                        .text_color(fg)
+                                        .font_medium()
+                                        .border_1()
+                                        .border_color(border)
+                                })
+                                .when(!active, |d| {
+                                    d.border_1()
+                                        .border_color(gpui_kit::rgba(0x0000_0000))
+                                        .text_color(muted)
+                                })
+                                .when(disabled, |d| d.opacity(0.42))
+                                .when(!disabled, |d| {
+                                    d.cursor_pointer()
+                                        .when(!active, |d| d.hover(move |s| s.text_color(fg)))
+                                        .on_click(cx.listener(move |s, _, window, cx| {
+                                            s.set_mode(mode, cx);
+                                            s.focus_grid(window, cx);
+                                        }))
+                                })
+                                .child(mode.label())
+                        },
+                    )),
+            )
+            // 右：唯一关闭图标按钮
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .justify_end()
+                    .items_center()
+                    .child(
+                        Button::new("import-close")
                             .ghost()
                             .small()
-                            .label("忽略断点日志，全部重导")
-                            .on_click(cx.listener(|_state, _, _window, cx| {
-                                let entity = cx.entity();
-                                import::discard_journal(entity, cx);
-                            })),
-                    )
-                }),
-        )
-        .into_any_element()
-}
-
-/// 过滤 + 勾选工具条
-fn render_review_toolbar(state: &AppState, cx: &mut Context<AppState>) -> AnyElement {
-    let filter = state.import.filter;
-    let selected = state.import.selected_count();
-    let visible = state.import.visible_count();
-    let preview = (state.import.preview_done, state.import.preview_total);
-
-    v_flex()
-        .w_full()
-        .gap_2()
-        .child(
-            h_flex()
-                .w_full()
-                .gap_1()
-                .flex_wrap()
-                .child(flip_button(
-                    "import-filter-photo",
-                    format!("照片"),
-                    filter.photos,
-                    |import| import.filter.photos = !import.filter.photos,
-                    cx,
-                ))
-                .child(flip_button(
-                    "import-filter-raw",
-                    format!("RAW"),
-                    filter.raw,
-                    |import| import.filter.raw = !import.filter.raw,
-                    cx,
-                ))
-                .child(flip_button(
-                    "import-filter-video",
-                    format!("视频"),
-                    filter.videos,
-                    |import| import.filter.videos = !import.filter.videos,
-                    cx,
-                ))
-                .child(flip_button(
-                    "import-filter-pair",
-                    format!("跳过与 RAW 同名的 JPEG"),
-                    filter.skip_jpeg_with_raw,
-                    |import| import.filter.skip_jpeg_with_raw = !import.filter.skip_jpeg_with_raw,
-                    cx,
-                )),
-        )
-        .child(
-            h_flex()
-                .w_full()
-                .gap_2()
-                .items_center()
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(cx.theme().foreground)
-                        .child(format!("已选 {selected} / 可见 {visible}")),
-                )
-                .child(
-                    Button::new("import-select-all")
-                        .ghost()
-                        .small()
-                        .label("全选")
-                        .on_click(cx.listener(|_state, _, _window, cx| {
-                            let entity = cx.entity();
-                            import::update_import(entity, cx, |import| import.select_all());
-                        })),
-                )
-                .child(
-                    Button::new("import-deselect-all")
-                        .ghost()
-                        .small()
-                        .label("全不选")
-                        .on_click(cx.listener(|_state, _, _window, cx| {
-                            let entity = cx.entity();
-                            import::update_import(entity, cx, |import| import.deselect_all());
-                        })),
-                )
-                .child(
-                    Button::new("import-invert")
-                        .ghost()
-                        .small()
-                        .label("反选")
-                        .on_click(cx.listener(|_state, _, _window, cx| {
-                            let entity = cx.entity();
-                            import::update_import(entity, cx, |import| import.invert_selection());
-                        })),
-                )
-                .when(state.import.stats().already_imported > 0, |this| {
-                    this.child(
-                        div()
-                            .text_size(px(10.))
-                            .text_color(cx.theme().muted_foreground)
-                            .child("半透明 = 已导入（本次会跳过）"),
-                    )
-                })
-                .when(preview.1 > 0 && preview.0 < preview.1, |this| {
-                    this.child(
-                        div()
-                            .text_size(px(10.))
-                            .text_color(cx.theme().muted_foreground)
-                            .child(format!("缩略图 {}/{}", preview.0, preview.1)),
-                    )
-                }),
-        )
-        .into_any_element()
-}
-
-/// 审阅网格（虚拟化按行；缩略图未就绪显示占位并随生成进度自动刷新）
-fn render_review_grid(
-    state: &AppState,
-    cols: usize,
-    edge: f32,
-    cx: &mut Context<AppState>,
-) -> AnyElement {
-    if state.import.source.is_none() {
-        return hint_block("先选择来源（左栏），扫描完成后在这里审阅", cx);
-    }
-    if state.import.scanning {
-        return hint_block("正在扫描来源…", cx);
-    }
-    if state.import.candidates.is_empty() {
-        return hint_block("来源里没有可导入的照片", cx);
-    }
-    let indices: Arc<Vec<usize>> = Arc::new(
-        state
-            .import
-            .visible_candidates()
-            .into_iter()
-            .map(|(i, _)| i)
-            .collect(),
-    );
-    if indices.is_empty() {
-        return hint_block("当前过滤条件下没有文件（试试勾上「照片 / RAW / 视频」）", cx);
-    }
-
-    // 计划里判为「已导入」的源文件：格子上打标（勾着也不会搬）。
-    // 没有这层标记，用户会看到「明明勾了却没导入」——去重是引擎的决定，界面必须说出来。
-    let already: std::collections::HashSet<PathBuf> = state
-        .import
-        .plan
-        .as_ref()
-        .map(|plan| {
-            plan.skipped
-                .iter()
-                .filter(|entry| entry.category == SkipReason::AlreadyImported)
-                .map(|entry| entry.path.clone())
-                .collect()
-        })
-        .unwrap_or_default();
-
-    let row_count = indices.len().div_ceil(cols);
-    let scroll_handle = state.import_review_scroll.clone();
-    let rows = indices.clone();
-
-    div()
-        .id("import-review-viewport")
-        .size_full()
-        .relative()
-        .rounded(px(12.))
-        .border_1()
-        .border_color(cx.theme().border.opacity(0.6))
-        .bg(cx.theme().background)
-        .child(
-            uniform_list(
-                "import-review-rows",
-                row_count,
-                cx.processor(move |state, range, _window, cx| {
-                    let mut out = Vec::new();
-                    for row_idx in range {
-                        let start = row_idx as usize * cols;
-                        let end = (start + cols).min(rows.len());
-                        let mut cells = Vec::new();
-                        for pos in start..end {
-                            let cand_index = rows[pos];
-                            if let Some(cand) = state.import.candidates.get(cand_index) {
-                                let selected = state.import.is_selected(cand_index);
-                                let thumb = state
-                                    .import_preview
-                                    .as_ref()
-                                    .and_then(|manager| import::thumb_path(manager, cand));
-                                let name = cand
-                                    .path
-                                    .file_name()
-                                    .map(|n| n.to_string_lossy().to_string())
-                                    .unwrap_or_default();
-                                let already_imported = already.contains(&cand.path);
-                                cells.push(render_review_cell(
-                                    cand_index,
-                                    name,
-                                    thumb,
-                                    selected,
-                                    already_imported,
-                                    edge,
-                                    cx,
-                                ));
-                            }
-                        }
-                        out.push(
-                            h_flex()
-                                .id(("import-review-row", row_idx as usize))
-                                .role(Role::Row)
-                                .w_full()
-                                .gap(px(8.))
-                                .pb(px(8.))
-                                .children(cells),
-                        );
-                    }
-                    out
-                }),
+                            .icon(SharedIconName::Close)
+                            .disabled(busy)
+                            .tooltip(if busy {
+                                "导入进行中，请先停止导入"
+                            } else {
+                                "关闭 (Esc)"
+                            })
+                            .on_click(cx.listener(|s, _, window, cx| s.close(window, cx))),
+                    ),
             )
-            .p(px(8.))
-            .h_full()
-            .track_scroll(&scroll_handle),
-        )
-        .child(Scrollbar::vertical(&scroll_handle))
-        .into_any_element()
-}
+            .into_any_element()
+    }
 
-/// 单个审阅格子：缩略图 + 勾选角标 + 放大按钮
-#[allow(clippy::too_many_arguments)]
-fn render_review_cell(
-    index: usize,
-    name: String,
-    thumb: Option<PathBuf>,
-    selected: bool,
-    already_imported: bool,
-    edge: f32,
-    cx: &mut Context<AppState>,
-) -> AnyElement {
-    let has_thumb = thumb.is_some();
-    let border = if selected {
-        cx.theme().primary
-    } else {
-        cx.theme().border
-    };
-    let check_bg = if selected {
-        cx.theme().primary
-    } else {
-        cx.theme().popover
-    };
-    let primary_fg = cx.theme().primary_foreground;
-    let selected_note = if selected { "（已勾选）" } else { "" };
-    let already_note = if already_imported {
-        "（已导入，本次计划会跳过）"
-    } else {
-        ""
-    };
-    let name_text = if already_imported {
-        format!("{name} · 已导入")
-    } else {
-        name.clone()
-    };
+    // ── 2. 左侧来源栏（220px，全左对齐行，分区前缀 ID 防碰撞） ──
 
-    v_flex()
-        .id(SharedString::from(format!("import-cell-{index}")))
-        .role(Role::GridCell)
-        .aria_label(SharedString::from(format!("{name}{selected_note}{already_note}")))
-        .aria_selected(selected)
-        .w(px(edge))
-        .flex_shrink_0()
-        .gap_1()
-        .child(
-            div()
-                .id(SharedString::from(format!("import-cell-image-{index}")))
-                .relative()
-                .w(px(edge))
-                .h(px(edge))
-                .rounded(px(8.))
-                .border_2()
-                .border_color(border)
-                .overflow_hidden()
-                .cursor_pointer()
-                .bg(cx.theme().popover)
-                // 已导入的半透明：不是禁用（可以取消勾选/放大看），只是别让用户以为它会再搬一遍
-                .when(already_imported, |this| this.opacity(0.45))
-                .when_some(thumb, |this, path| {
-                    this.child(img(path).size_full().object_fit(gpui_kit::ObjectFit::Cover))
-                })
-                .when(!has_thumb, |this| {
-                    this.flex().items_center().justify_center().child(
-                        Icon::new(IconName::Frame)
-                            .size(px(20.))
-                            .text_color(cx.theme().muted_foreground),
-                    )
-                })
-                // 勾选角标
-                .child(
-                    div()
-                        .absolute()
-                        .top(px(4.))
-                        .left(px(4.))
-                        .w(px(16.))
-                        .h(px(16.))
-                        .rounded_full()
-                        .bg(check_bg)
-                        .border_1()
-                        .border_color(cx.theme().border)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .when(selected, |this| {
-                            this.child(Icon::new(IconName::Check).size(px(11.)).text_color(primary_fg))
-                        }),
-                )
-                // 放大按钮（角标）
-                .child(
-                    div()
-                        .id(SharedString::from(format!("import-cell-loupe-{index}")))
-                        .absolute()
-                        .top(px(4.))
-                        .right(px(4.))
-                        .w(px(16.))
-                        .h(px(16.))
-                        .rounded_full()
-                        .bg(cx.theme().popover)
-                        .border_1()
-                        .border_color(cx.theme().border)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .child(
-                            Icon::new(IconName::Eye)
-                                .size(px(11.))
-                                .text_color(cx.theme().muted_foreground),
-                        )
-                        .on_click(cx.listener(move |_state, _, _window, cx| {
-                            let entity = cx.entity();
-                            defer_entity_action(cx, entity, move |entity, cx| {
-                                import::open_loupe(entity, index, cx)
-                            });
-                        })),
-                )
-                .on_click(cx.listener(move |_state, _, _window, cx| {
-                    let entity = cx.entity();
-                    import::update_import(entity, cx, move |import| import.toggle_selection(index));
-                })),
-        )
-        .child(
-            div()
-                .w_full()
-                .truncate()
-                .text_size(px(10.))
-                .text_color(cx.theme().muted_foreground)
-                .child(name_text),
-        )
-        .into_any_element()
-}
+    fn render_sources(&self, cx: &mut Context<Self>) -> AnyElement {
+        let blocked = self.is_blocked();
+        let theme = cx.theme();
+        let sidebar_bg = theme.sidebar;
+        let border = theme.border;
+        let muted = theme.muted_foreground;
+        let fg = theme.foreground;
+        let mono = theme.mono_font_family.clone();
+        let radius = theme.radius;
+        let surface_muted = theme.muted;
 
-/// 放大单张（2560 母版；生成中先显示占位）
-fn render_loupe(state: &AppState, cx: &mut Context<AppState>) -> AnyElement {
-    let index = state.import.review_loupe.unwrap_or(0);
-    let name = state
-        .import
-        .candidates
-        .get(index)
-        .and_then(|c| c.path.file_name())
-        .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_default();
-    let selected = state.import.is_selected(index);
-    let thumb = state.import.loupe_thumb.clone();
-
-    v_flex()
-        .size_full()
-        .gap_2()
-        .child(
-            h_flex()
-                .w_full()
-                .gap_2()
-                .items_center()
-                .child(
-                    Button::new("import-loupe-back")
-                        .ghost()
-                        .small()
-                        .label("返回网格")
-                        .on_click(cx.listener(|_state, _, _window, cx| {
-                            let entity = cx.entity();
-                            import::close_loupe(entity, cx);
-                        })),
-                )
-                .child(
-                    Button::new("import-loupe-toggle")
-                        .small()
-                        .selected(selected)
-                        .label(if selected { "取消勾选" } else { "勾选" })
-                        .on_click(cx.listener(move |_state, _, _window, cx| {
-                            let entity = cx.entity();
-                            import::update_import(entity, cx, move |import| {
-                                import.toggle_selection(index)
-                            });
-                        })),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .truncate()
-                        .child(name),
-                ),
-        )
-        .child(
-            div()
-                .flex_1()
-                .min_h_0()
-                .w_full()
-                .rounded(px(12.))
-                .border_1()
-                .border_color(cx.theme().border.opacity(0.6))
-                .bg(cx.theme().background)
-                .flex()
-                .items_center()
-                .justify_center()
-                .when_some(thumb, |this, path| {
-                    this.child(img(path).max_w_full().max_h_full().object_fit(gpui_kit::ObjectFit::Contain))
-                })
-                .when(state.import.loupe_thumb.is_none(), |this| {
-                    this.child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child("正在生成放大预览…"),
-                    )
-                }),
-        )
-        .into_any_element()
-}
-
-/// 网格下方一行：本次会搬多少张、落到几个目录
-fn render_plan_summary(state: &AppState, cx: &mut Context<AppState>) -> AnyElement {
-    let text = match &state.import.plan {
-        None => {
-            if state.import.source.is_none() {
-                "选好来源后自动生成计划".to_string()
-            } else if state.import.dest_root.trim().is_empty() {
-                "填好目标根目录后自动生成计划".to_string()
-            } else {
-                "计划计算中…".to_string()
-            }
-        }
-        Some(plan) => format!(
-            "本次将导入 {} 张 → {} 个目标目录；跳过 {} 个",
-            plan.file_count(),
-            plan.groups.len(),
-            plan.skipped_count()
-        ),
-    };
-    div()
-        .w_full()
-        .text_xs()
-        .text_color(cx.theme().foreground)
-        .child(text)
-        .into_any_element()
-}
-
-fn hint_block(text: &str, cx: &mut Context<AppState>) -> AnyElement {
-    div()
-        .size_full()
-        .rounded(px(12.))
-        .border_1()
-        .border_color(cx.theme().border.opacity(0.6))
-        .bg(cx.theme().background)
-        .flex()
-        .items_center()
-        .justify_center()
-        .child(
-            div()
-                .text_xs()
-                .text_color(cx.theme().muted_foreground)
-                .child(text.to_string()),
-        )
-        .into_any_element()
-}
-
-// ── 右：目标与选项 ────────────────────────────────────────────────────────
-
-fn render_options_column(state: &AppState, cx: &mut Context<AppState>) -> AnyElement {
-    crate::views::scroll_area::scroll_area_v(
-        "import-options-scroll",
-        &state.import_scroll,
-        v_flex()
+        let mut content = v_flex()
             .w_full()
-            .gap_3()
-            .child(render_target_card(state, cx))
-            .child(render_naming_card(state, cx))
-            .child(render_handling_card(state, cx))
-            .child(render_plan_detail_card(state, cx))
-            .child(render_result_card(state, cx))
-            .when_some(state.import.error.clone(), |this, (message, _)| {
-                this.child(
-                    div()
-                        .text_xs()
-                        .text_color(cx.theme().warning)
-                        .child(message),
-                )
-            }),
-    )
-    .w(px(RIGHT_COL_W))
-    .h_full()
-    .flex_shrink_0()
-    .border_l_1()
-    .border_color(cx.theme().border)
-    .p_3()
-    .into_any_element()
-}
+            .gap_2p5()
+            .p_3()
+            // 顶部：来源标题 + 刷新设备 + 选择文件夹 + 包含子目录
+            .child(
+                v_flex()
+                    .w_full()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_semibold()
+                                    .text_color(muted)
+                                    .child("照片来源"),
+                            )
+                            .child(
+                                Button::new("import-refresh-devices")
+                                    .xsmall()
+                                    .ghost()
+                                    .icon(SharedIconName::RefreshCw)
+                                    .tooltip("刷新可移动设备列表")
+                                    .disabled(blocked)
+                                    .on_click(cx.listener(|s, _, window, cx| {
+                                        s.refresh_devices(cx);
+                                        s.focus_grid(window, cx);
+                                    })),
+                            ),
+                    )
+                    .child(
+                        Button::new("import-pick-source")
+                            .small()
+                            .secondary()
+                            .w_full()
+                            .icon(SharedIconName::FolderOpen)
+                            .label("选择文件夹…")
+                            .disabled(blocked)
+                            .on_click(cx.listener(|s, _, _, cx| s.pick_source_folder(cx))),
+                    )
+                    .child(
+                        Checkbox::new("import-recursive")
+                            .label("包含子目录")
+                            .checked(self.recursive)
+                            .disabled(blocked)
+                            .on_click(cx.listener(|s, value, window, cx| {
+                                s.set_recursive(*value, window, cx);
+                                s.focus_grid(window, cx);
+                            })),
+                    ),
+            );
 
-fn render_target_card(state: &AppState, cx: &mut Context<AppState>) -> AnyElement {
-    card(cx)
-        .child(card_title("目标根目录", cx))
-        .child(
-            h_flex()
-                .w_full()
-                .items_center()
-                .gap_2()
-                .when_some(state.import_dest_input.clone(), |this, input| {
-                    this.child(div().flex_1().min_w_0().child(Input::new(&input).small().w_full()))
-                })
-                .child(
-                    Button::new("import-pick-dest")
-                        .small()
-                        .secondary()
-                        .label("选择…")
-                        .on_click(cx.listener(|_state, _, window, cx| {
-                            import::pick_dest(window, cx);
-                        })),
-                ),
-        )
-        .into_any_element()
-}
-
-/// 子目录模式 + 重命名模板 + 冲突策略 + 导入方式
-fn render_naming_card(state: &AppState, cx: &mut Context<AppState>) -> AnyElement {
-    let subfolder = state.import.subfolder;
-    let policy = state.import.policy;
-    let mode = state.import.mode;
-
-    card(cx)
-        .child(card_title("目录与命名", cx))
-        .child(
-            h_flex()
-                .w_full()
+        // 分区 1：设备（存储卡 / 读卡器）
+        {
+            let mut sec = crate::theme::section(cx)
                 .gap_1()
-                .flex_wrap()
-                .child(flip_button(
-                    "import-subfolder-none",
-                    "不建".into(),
-                    subfolder == ImportSubfolder::None,
-                    |import| import.subfolder = ImportSubfolder::None,
-                    cx,
-                ))
-                .child(flip_button(
-                    "import-subfolder-dash",
-                    "YYYY-MM-DD".into(),
-                    subfolder == ImportSubfolder::DateDash,
-                    |import| import.subfolder = ImportSubfolder::DateDash,
-                    cx,
-                ))
-                .child(flip_button(
-                    "import-subfolder-slash",
-                    "YYYY/MM/DD".into(),
-                    subfolder == ImportSubfolder::DateSlash,
-                    |import| import.subfolder = ImportSubfolder::DateSlash,
-                    cx,
-                ))
-                .child(flip_button(
-                    "import-subfolder-compact",
-                    "YYYYMMDD".into(),
-                    subfolder == ImportSubfolder::DateCompact,
-                    |import| import.subfolder = ImportSubfolder::DateCompact,
-                    cx,
-                )),
-        )
-        .child(
-            h_flex()
-                .w_full()
-                .items_center()
-                .gap_2()
-                .child(
+                .child(div().text_xs().font_semibold().text_color(muted).child("设备"));
+            if self.devices.is_empty() {
+                sec = sec.child(
                     div()
-                        .w(px(48.))
+                        .px_2()
+                        .py_1()
                         .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child("重命名"),
-                )
-                .when_some(state.import_rename_input.clone(), |this, input| {
-                    this.child(div().flex_1().min_w_0().child(Input::new(&input).small().w_full()))
-                }),
-        )
-        .child(
-            div()
-                .text_size(px(10.))
-                .text_color(cx.theme().muted_foreground)
-                .child(rename_hint(state)),
-        )
-        .child(
-            h_flex()
-                .w_full()
-                .gap_1()
-                .items_center()
-                .child(
-                    div()
-                        .w(px(48.))
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child("冲突"),
-                )
-                .child(flip_button(
-                    "import-policy-skip",
-                    ConflictPolicy::Skip.label().into(),
-                    policy == ConflictPolicy::Skip,
-                    |import| import.policy = ConflictPolicy::Skip,
-                    cx,
-                ))
-                .child(flip_button(
-                    "import-policy-rename",
-                    ConflictPolicy::Rename.label().into(),
-                    policy == ConflictPolicy::Rename,
-                    |import| import.policy = ConflictPolicy::Rename,
-                    cx,
-                ))
-                .child(flip_button(
-                    "import-policy-overwrite",
-                    ConflictPolicy::Overwrite.label().into(),
-                    policy == ConflictPolicy::Overwrite,
-                    |import| import.policy = ConflictPolicy::Overwrite,
-                    cx,
-                )),
-        )
-        .child(
-            h_flex()
-                .w_full()
-                .gap_1()
-                .items_center()
-                .child(
-                    div()
-                        .w(px(48.))
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child("方式"),
-                )
-                .child(flip_button(
-                    "import-mode-copy",
-                    "复制（源保留）".into(),
-                    mode == ImportMode::Copy,
-                    |import| import.mode = ImportMode::Copy,
-                    cx,
-                ))
-                .child(flip_button(
-                    "import-mode-move",
-                    "移动（源删除）".into(),
-                    mode == ImportMode::Move,
-                    |import| import.mode = ImportMode::Move,
-                    cx,
-                )),
-        )
-        .into_any_element()
-}
-
-/// 重命名模板的实时示例（拿第一张候选渲染一遍，别再让用户自己猜占位符）
-fn rename_hint(state: &AppState) -> String {
-    let template = state.import.rename_template.trim();
-    if template.is_empty() {
-        return "留空 = 保留原名；占位符 {name} {date} {seq}".to_string();
-    }
-    match state.import.candidates.first() {
-        Some(cand) => {
-            // 与引擎侧 render_target_name 同一套上下文：{date} 用的是「YYYY-MM-DD」原样
-            // （导入侧不归一为 YYYYMMDD，示例必须和实际落地名字一致）
-            let ctx = photo_engine::template::NameTemplateContext {
-                name: cand
-                    .path
-                    .file_stem()
-                    .map(|s| s.to_string_lossy().to_string())
-                    .unwrap_or_default(),
-                species: None,
-                date: Some(cand.date.clone()),
-                camera: None,
-                seq: 1,
-            };
-            let base = photo_engine::template::render_name_template(template, &ctx);
-            let ext = cand
-                .path
-                .extension()
-                .map(|e| e.to_string_lossy().to_string())
-                .unwrap_or_default();
-            format!("示例：{base}.{ext}")
+                        .text_color(muted.opacity(0.8))
+                        .child("未检测到存储卡"),
+                );
+            } else {
+                for (idx, drive) in self.devices.iter().enumerate() {
+                    let target = drive
+                        .dcim_path
+                        .clone()
+                        .unwrap_or_else(|| PathBuf::from(&drive.path));
+                    let label = drive
+                        .label
+                        .clone()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| format_short_path_tail(std::path::Path::new(&drive.path)));
+                    let mut meta_parts = Vec::new();
+                    if drive.dcim_path.is_some() {
+                        meta_parts.push("DCIM".to_string());
+                    }
+                    if drive.is_read_only {
+                        meta_parts.push("只读".to_string());
+                    }
+                    if let Some(avail) = drive.available_bytes {
+                        meta_parts.push(format!("剩余 {}", format_bytes(avail)));
+                    }
+                    let subtitle = if meta_parts.is_empty() {
+                        None
+                    } else {
+                        Some(meta_parts.join(" / "))
+                    };
+                    let active = self.source.as_ref().is_some_and(|s| {
+                        s == &target || s == std::path::Path::new(&drive.path)
+                    });
+                    sec = sec.child(self.render_source_row(
+                        format!("import-device-{idx}"),
+                        label,
+                        None,
+                        subtitle,
+                        SharedIconName::HardDrive,
+                        target,
+                        active,
+                        cx,
+                    ));
+                }
+            }
+            content = content.child(sec);
         }
-        None => format!("模板：{template}"),
+
+        // 分区 2：收藏
+        if !self.favorites.is_empty() {
+            let mut sec = crate::theme::section(cx)
+                .gap_1()
+                .child(div().text_xs().font_semibold().text_color(muted).child("收藏"));
+            for (idx, path) in self.favorites.iter().enumerate() {
+                let label = format_short_path_tail(path);
+                let parent = parent_dir_name(path);
+                let active = self.source.as_ref() == Some(path);
+                sec = sec.child(self.render_source_row(
+                    format!("import-fav-{idx}"),
+                    label,
+                    (!parent.is_empty()).then_some(parent),
+                    None,
+                    SharedIconName::Star,
+                    path.clone(),
+                    active,
+                    cx,
+                ));
+            }
+            content = content.child(sec);
+        }
+
+        // 分区 3：当前目录（截断路径 + 上一级 + 子目录）
+        if let Some(root) = &self.source {
+            let full_path = root.to_string_lossy().into_owned();
+            let mut sec = crate::theme::section(cx)
+                .gap_1()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_semibold()
+                        .text_color(muted)
+                        .child("当前目录"),
+                )
+                .child({
+                    let tip = full_path.clone();
+                    div()
+                        .id("import-current-source-path")
+                        .w_full()
+                        .px_2()
+                        .py_1()
+                        .rounded(radius)
+                        .bg(surface_muted.opacity(0.45))
+                        .font_family(mono)
+                        .text_xs()
+                        .text_color(fg)
+                        .truncate()
+                        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                        .child(full_path)
+                });
+            if let Some(parent) = root.parent() {
+                sec = sec.child(self.render_source_row(
+                    "import-parent".to_string(),
+                    "上一级".to_string(),
+                    None,
+                    None,
+                    SharedIconName::ChevronUp,
+                    parent.to_path_buf(),
+                    false,
+                    cx,
+                ));
+            }
+            for (idx, path) in self.subdirs.iter().enumerate() {
+                let label = format_short_path_tail(path);
+                sec = sec.child(self.render_source_row(
+                    format!("import-subdir-{idx}"),
+                    label,
+                    None,
+                    None,
+                    SharedIconName::Folder,
+                    path.clone(),
+                    false,
+                    cx,
+                ));
+            }
+            content = content.child(sec);
+        }
+
+        // 分区 4：最近
+        if !self.recents.is_empty() {
+            let mut sec = crate::theme::section(cx)
+                .gap_1()
+                .child(div().text_xs().font_semibold().text_color(muted).child("最近"));
+            for (idx, path) in self.recents.iter().take(6).enumerate() {
+                let label = format_short_path_tail(path);
+                let parent = parent_dir_name(path);
+                let active = self.source.as_ref() == Some(path);
+                sec = sec.child(self.render_source_row(
+                    format!("import-recent-{idx}"),
+                    label,
+                    (!parent.is_empty()).then_some(parent),
+                    None,
+                    SharedIconName::Clock,
+                    path.clone(),
+                    active,
+                    cx,
+                ));
+            }
+            content = content.child(sec);
+        }
+
+        div()
+            .w(px(220.))
+            .flex_shrink_0()
+            .h_full()
+            .bg(sidebar_bg)
+            .border_r_1()
+            .border_color(border)
+            .child(scroll_area_v("import-sources", &self.places_scroll, content))
+            .into_any_element()
     }
-}
 
-/// 文件处理：校验 + 完成后弹出源盘
-fn render_handling_card(state: &AppState, cx: &mut Context<AppState>) -> AnyElement {
-    card(cx)
-        .child(card_title("文件处理", cx))
-        .child(flip_button(
-            "import-verify",
-            format!(
-                "复制后校验大小（{}）",
-                if state.import.verify { "开" } else { "关" }
-            ),
-            state.import.verify,
-            |import| import.verify = !import.verify,
-            cx,
-        ))
-        .child(flip_button(
-            "import-eject",
-            format!(
-                "完成后弹出源盘（{}）",
-                if state.import.eject_after { "开" } else { "关" }
-            ),
-            state.import.eject_after,
-            |import| import.eject_after = !import.eject_after,
-            cx,
-        ))
-        .when(!photo_engine::import::eject_supported(), |this| {
-            this.child(
-                div()
-                    .text_size(px(10.))
-                    .text_color(cx.theme().muted_foreground)
-                    .child("当前平台不支持自动弹出，请手动安全移除"),
+    /// 左对齐来源导航行（对齐 `left_panel.rs::render_dir_row`，禁用居中 Button）。
+    #[allow(clippy::too_many_arguments)]
+    fn render_source_row(
+        &self,
+        id: String,
+        label: String,
+        parent_hint: Option<String>,
+        subtitle: Option<String>,
+        icon: SharedIconName,
+        path: PathBuf,
+        active: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let disabled = self.is_blocked();
+        let theme = cx.theme();
+        let hover_bg = theme.accent;
+        let selection_bg = theme.selection;
+        let fg = theme.foreground;
+        let muted = theme.muted_foreground;
+        let radius = theme.radius;
+        let full_path = path.to_string_lossy().into_owned();
+
+        v_flex()
+            .id(SharedString::from(id))
+            .test_support()
+            .w_full()
+            .px_2()
+            .py_1()
+            .gap_0p5()
+            .rounded(radius)
+            .aria_label(SharedString::from(full_path.clone()))
+            .tooltip(move |window, cx| Tooltip::new(full_path.clone()).build(window, cx))
+            .when(active, |el| el.bg(selection_bg))
+            .when(disabled, |el| el.opacity(0.45))
+            .when(!disabled, |el| {
+                el.cursor_pointer()
+                    .when(!active, |el| el.hover(move |s| s.bg(hover_bg)))
+                    .on_click(cx.listener(move |s, _, window, cx| {
+                        s.set_source(path.clone(), window, cx);
+                        s.focus_grid(window, cx);
+                    }))
+            })
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        Icon::new(icon)
+                            .size(px(14.))
+                            .text_color(if active { fg } else { muted }),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_xs()
+                            .when(active, |d| d.font_medium().text_color(fg))
+                            .when(!active, |d| d.text_color(fg))
+                            .child(label),
+                    )
+                    .when_some(parent_hint, |el, parent| {
+                        el.child(
+                            div()
+                                .flex_shrink_0()
+                                .max_w(px(52.))
+                                .truncate()
+                                .text_xs()
+                                .text_color(muted)
+                                .child(parent),
+                        )
+                    }),
             )
-        })
-        .into_any_element()
-}
+            .when_some(subtitle, |el, sub| {
+                el.child(
+                    div()
+                        .pl(px(22.))
+                        .truncate()
+                        .text_xs()
+                        .text_color(muted)
+                        .child(sub),
+                )
+            })
+            .into_any_element()
+    }
 
-/// 计划明细：跳过清单按类别分组（不截断到 20 条；单类别只预览前 100 条）
-fn render_plan_detail_card(state: &AppState, cx: &mut Context<AppState>) -> AnyElement {
-    let Some(plan) = state.import.plan.as_ref() else {
-        return card(cx)
-            .child(card_title("计划明细", cx))
+    // ── 3. 中央暗房审阅与筛选区 ──
+
+    fn render_photos(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let total = self.visible_len();
+        let cols = self.columns.clamp(2, 6);
+        let rows = total.div_ceil(cols);
+        let list_width = f32::from(self.grid_scroll.viewport_bounds().size.width);
+        let viewport_w = if list_width > 10.0 {
+            list_width
+        } else {
+            self.grid_viewport_width
+        };
+        let edge = import_thumbnail_edge(viewport_w, cols);
+
+        let viewing_bg_cfg = self
+            .parent
+            .upgrade()
+            .map(|p| p.read(cx).app_config.viewing_background)
+            .unwrap_or_default();
+        let canvas = crate::theme::viewing_canvas_style(viewing_bg_cfg, cx);
+
+        let scanning_initial = matches!(self.phase, ImportPhase::Scanning { .. });
+
+        let canvas_body: AnyElement = if scanning_initial || total == 0 {
+            self.render_empty_or_status_canvas(canvas, cx)
+        } else if self.preview_mode {
+            self.render_single_preview(total, canvas, window, cx)
+        } else {
+            self.render_photo_grid(total, cols, rows, edge, canvas, cx)
+        };
+
+        let show_date_bar = self.date_buckets.len() > 1 || self.date_filter.is_some();
+
+        v_flex()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .key_context("ImportGrid")
+            .track_focus(&self.grid_focus)
+            .on_action(cx.listener(|s, _: &Prev, window, cx| {
+                cx.stop_propagation();
+                s.step_active(-1, false, window, cx);
+            }))
+            .on_action(cx.listener(|s, _: &Next, window, cx| {
+                cx.stop_propagation();
+                s.step_active(1, false, window, cx);
+            }))
+            .on_action(cx.listener(|s, _: &PrevMember, window, cx| {
+                cx.stop_propagation();
+                let step = -(s.columns.max(1) as isize);
+                s.step_active(step, false, window, cx);
+            }))
+            .on_action(cx.listener(|s, _: &NextMember, window, cx| {
+                cx.stop_propagation();
+                let step = s.columns.max(1) as isize;
+                s.step_active(step, false, window, cx);
+            }))
+            .on_action(cx.listener(|s, _: &ImportSelectPrev, window, cx| {
+                cx.stop_propagation();
+                s.step_active(-1, true, window, cx);
+            }))
+            .on_action(cx.listener(|s, _: &ImportSelectNext, window, cx| {
+                cx.stop_propagation();
+                s.step_active(1, true, window, cx);
+            }))
+            .on_action(cx.listener(|s, _: &ImportSelectUp, window, cx| {
+                cx.stop_propagation();
+                let step = -(s.columns.max(1) as isize);
+                s.step_active(step, true, window, cx);
+            }))
+            .on_action(cx.listener(|s, _: &ImportSelectDown, window, cx| {
+                cx.stop_propagation();
+                let step = s.columns.max(1) as isize;
+                s.step_active(step, true, window, cx);
+            }))
+            .on_action(cx.listener(|s, _: &Home, window, cx| {
+                cx.stop_propagation();
+                s.activate_visible(0, false, window, cx);
+            }))
+            .on_action(cx.listener(|s, _: &End, window, cx| {
+                cx.stop_propagation();
+                let last = s.visible_len().saturating_sub(1);
+                s.activate_visible(last, false, window, cx);
+            }))
+            .on_action(cx.listener(|s, _: &SelectAll, _, cx| {
+                cx.stop_propagation();
+                s.select_all_visible(cx);
+            }))
+            .on_action(cx.listener(|s, _: &DeselectAll, _, cx| {
+                cx.stop_propagation();
+                s.clear_selection(cx);
+            }))
+            .on_action(cx.listener(|s, _: &ImportInvertSelection, _, cx| {
+                cx.stop_propagation();
+                s.invert_selection_visible(cx);
+            }))
+            .on_action(cx.listener(|s, _: &TogglePlay, window, cx| {
+                cx.stop_propagation();
+                if let Some(pos) = s.active_visible_pos {
+                    s.toggle_select_visible(pos, false, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|s, _: &ImportTogglePreview, window, cx| {
+                cx.stop_propagation();
+                s.toggle_preview(window, cx);
+            }))
+            // 顶部单行 36px 筛选与视图工具条
+            .child(self.render_review_toolbar(total, cols, cx))
+            // 多拍摄日期时展示紧凑日期分桶条
+            .when(show_date_bar, |el| el.child(self.render_date_buckets_bar(cx)))
+            // 主审阅画布（默认跟随当前主题，可在设置中切换固定暗房灰阶）
             .child(
                 div()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child("计划生成后，这里按「已导入 / 冲突 / 源内重复 / 已过滤」分组列出每个文件"),
+                    .w_full()
+                    .flex_1()
+                    .min_h_0()
+                    .bg(canvas.bg)
+                    .child(canvas_body),
             )
-            .into_any_element();
-    };
-
-    let mut body = card(cx).child(card_title("计划明细", cx));
-    let categories = [
-        SkipReason::AlreadyImported,
-        SkipReason::Conflict,
-        SkipReason::SourceDuplicate,
-        SkipReason::Filtered,
-        SkipReason::Other,
-    ];
-    for category in categories {
-        let entries: Vec<&photo_engine::import::ImportSkipped> = plan
-            .skipped
-            .iter()
-            .filter(|entry| entry.category == category)
-            .collect();
-        if entries.is_empty() {
-            continue;
-        }
-        body = body.child(
-            div()
-                .pt_1()
-                .text_size(px(10.))
-                .text_color(if category == SkipReason::Conflict {
-                    cx.theme().warning
-                } else {
-                    cx.theme().muted_foreground
-                })
-                .child(format!("{} {} 个", category.label(), entries.len())),
-        );
-        body = body.child(v_flex().w_full().gap_1().children(
-            entries.iter().take(SKIP_PREVIEW_LIMIT).map(|entry| {
-                let name = entry
-                    .path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().to_string())
-                    .unwrap_or_else(|| entry.path.to_string_lossy().to_string());
-                v_flex()
-                    .w_full()
-                    .gap_1()
-                    .child(
-                        div()
-                            .w_full()
-                            .truncate()
-                            .text_size(px(10.))
-                            .text_color(cx.theme().foreground)
-                            .child(name),
-                    )
-                    .child(
-                        div()
-                            .w_full()
-                            .truncate()
-                            .text_size(px(10.))
-                            .text_color(cx.theme().muted_foreground)
-                            .child(entry.reason.clone()),
-                    )
-            }),
-        ));
-        if entries.len() > SKIP_PREVIEW_LIMIT {
-            body = body.child(
-                div()
-                    .text_size(px(10.))
-                    .text_color(cx.theme().muted_foreground)
-                    .child(format!("…等共 {} 个", entries.len())),
-            );
-        }
+            // 底部选择与快捷键提示条（仅网格态或总有清晰入口）
+            .when(!self.preview_mode, |el| {
+                el.child(self.render_selection_bar(total, cx))
+            })
+            .into_any_element()
     }
-    body.into_any_element()
-}
 
-/// 执行结果：汇总 + 失败逐条 + 警告逐条
-fn render_result_card(state: &AppState, cx: &mut Context<AppState>) -> AnyElement {
-    let Some(result) = state.import.result.clone() else {
-        return v_flex().into_any_element();
-    };
-    let summary = if result.cancelled {
-        format!(
-            "已取消：成功 {} · 跳过 {} · 失败 {} · 未处理 {}",
-            result.imported,
-            result.skipped,
-            result.failed.len(),
-            result.unprocessed
-        )
-    } else {
-        format!(
-            "完成：成功 {} · 跳过 {} · 失败 {}",
-            result.imported,
-            result.skipped,
-            result.failed.len()
-        )
-    };
-    let mut body = card(cx)
-        .child(card_title("导入结果", cx))
-        .child(div().text_xs().text_color(cx.theme().foreground).child(summary));
+    fn render_review_toolbar(
+        &self,
+        total: usize,
+        cols: usize,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme();
+        let border = theme.border;
+        let fg = theme.foreground;
+        let muted = theme.muted_foreground;
+        let popover = theme.popover;
+        let tab_bar = theme.tab_bar;
+        let selection = theme.selection;
+        let primary = theme.primary;
+        let radius = theme.radius;
+        let mono = theme.mono_font_family.clone();
 
-    if !result.failed.is_empty() {
-        body = body.child(
-            div()
-                .text_size(px(10.))
-                .text_color(cx.theme().warning)
-                .child(format!("失败 {} 个：", result.failed.len())),
-        );
-        body = body.child(v_flex().w_full().gap_1().children(
-            result.failed.iter().take(ISSUE_PREVIEW_LIMIT).map(|issue| {
-                v_flex()
-                    .w_full()
-                    .gap_1()
-                    .child(
-                        div()
-                            .w_full()
-                            .truncate()
-                            .text_size(px(10.))
-                            .text_color(cx.theme().foreground)
-                            .child(issue.source.to_string_lossy().to_string()),
-                    )
-                    .child(
-                        div()
-                            .w_full()
-                            .text_size(px(10.))
-                            .text_color(cx.theme().warning)
-                            .child(issue.reason.clone()),
-                    )
-            }),
-        ));
-    }
-    if !result.warnings.is_empty() {
-        body = body.child(
-            div()
-                .text_size(px(10.))
-                .text_color(cx.theme().muted_foreground)
-                .child(format!("警告 {} 条（文件已导入）：", result.warnings.len())),
-        );
-        body = body.child(v_flex().w_full().gap_1().children(
-            result.warnings.iter().take(ISSUE_PREVIEW_LIMIT).map(|issue| {
-                v_flex()
-                    .w_full()
-                    .gap_1()
-                    .child(
-                        div()
-                            .w_full()
-                            .truncate()
-                            .text_size(px(10.))
-                            .text_color(cx.theme().muted_foreground)
-                            .child(issue.target.to_string_lossy().to_string()),
-                    )
-                    .child(
-                        div()
-                            .w_full()
-                            .text_size(px(10.))
-                            .text_color(cx.theme().muted_foreground)
-                            .child(issue.reason.clone()),
-                    )
-            }),
-        ));
-    }
-    body.into_any_element()
-}
+        let format_tabs = [
+            (FormatFilter::All, "import-filter-all", "全部", self.format_counts[0]),
+            (FormatFilter::Jpeg, "import-filter-jpeg", "JPEG", self.format_counts[1]),
+            (FormatFilter::Raw, "import-filter-raw", "RAW", self.format_counts[2]),
+            (FormatFilter::Video, "import-filter-video", "视频", self.format_counts[3]),
+        ];
 
-// ── 底栏 ─────────────────────────────────────────────────────────────────
-
-fn render_footer(state: &AppState, cx: &mut Context<AppState>) -> AnyElement {
-    let running = state.import.running;
-    let has_result = state.import.result.is_some() && !running;
-    let has_failures = state
-        .import
-        .result
-        .as_ref()
-        .is_some_and(|r| !r.failed.is_empty());
-
-    let hint = if running {
-        match state.import.progress.clone() {
-            Some((done, total, current)) => {
-                let name = PathBuf::from(&current)
-                    .file_name()
-                    .map(|n| n.to_string_lossy().to_string())
-                    .unwrap_or(current);
-                format!("{done}/{total} · {name}")
-            }
-            None => "导入中…".to_string(),
-        }
-    } else if state.import.scanning {
-        "正在扫描来源…".to_string()
-    } else {
-        "选源 → 审阅勾选 → 选目标 → 导入".to_string()
-    };
-
-    h_flex()
-        .w_full()
-        .h(px(56.))
-        .flex_shrink_0()
-        .items_center()
-        .justify_between()
-        .px_4()
-        .border_t_1()
-        .border_color(cx.theme().border)
-        .child(
-            div()
-                .text_xs()
-                .text_color(cx.theme().muted_foreground)
-                .child(hint),
-        )
-        .child(
-            h_flex()
-                .gap_2()
-                // 执行中：取消 = 请求停止（剩余文件一个都不动）；空闲时：取消 = 关窗
-                .child(
-                    Button::new("import-cancel")
-                        .ghost()
-                        .small()
-                        .label(if running {
-                            if state.import.is_cancelling() {
-                                "正在取消…"
-                            } else {
-                                "取消导入"
-                            }
+        h_flex()
+            .w_full()
+            .h(px(36.))
+            .flex_shrink_0()
+            .items_center()
+            .px_3()
+            .gap_2()
+            .bg(theme.sidebar)
+            .border_b_1()
+            .border_color(border)
+            // 左侧：格式筛选分段 + 仅已选 + 隐藏重复
+            .child(
+                h_flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .p(px(2.))
+                    .gap(px(2.))
+                    .rounded(radius)
+                    .bg(tab_bar)
+                    .border_1()
+                    .border_color(border)
+                    .children(format_tabs.into_iter().map(|(filter, id, label, count)| {
+                        let active = self.format_filter == filter;
+                        let text = if count > 0 {
+                            format!("{label} {count}")
                         } else {
-                            "取消"
-                        })
-                        .on_click(cx.listener(|state, _, _, cx| {
-                            if state.import.running {
-                                state.import.cancel.store(true, Ordering::Relaxed);
+                            label.to_string()
+                        };
+                        div()
+                            .id(id)
+                            .test_support()
+                            .px_2()
+                            .py_0p5()
+                            .rounded(px(3.))
+                            .cursor_pointer()
+                            .text_xs()
+                            .when(active, |d| {
+                                d.bg(popover)
+                                    .text_color(fg)
+                                    .font_medium()
+                                    .border_1()
+                                    .border_color(border)
+                            })
+                            .when(!active, |d| {
+                                d.border_1()
+                                    .border_color(gpui_kit::rgba(0x0000_0000))
+                                    .text_color(muted)
+                                    .hover(move |s| s.text_color(fg))
+                            })
+                            .on_click(cx.listener(move |s, _, window, cx| {
+                                s.set_format_filter(filter, cx);
+                                s.focus_grid(window, cx);
+                            }))
+                            .child(text)
+                    })),
+            )
+            .child(
+                div()
+                    .id("import-only-selected")
+                    .test_support()
+                    .flex_shrink_0()
+                    .px_2()
+                    .py_0p5()
+                    .rounded(radius)
+                    .cursor_pointer()
+                    .border_1()
+                    .border_color(if self.only_selected {
+                        primary.opacity(0.6)
+                    } else {
+                        border
+                    })
+                    .bg(if self.only_selected {
+                        selection
+                    } else {
+                        gpui_kit::rgba(0x0000_0000).into()
+                    })
+                    .text_xs()
+                    .text_color(if self.only_selected { fg } else { muted })
+                    .hover(move |s| s.text_color(fg))
+                    .on_click(cx.listener(|s, _, window, cx| {
+                        s.set_only_selected(!s.only_selected, cx);
+                        s.focus_grid(window, cx);
+                    }))
+                    .child("仅已选"),
+            )
+            .child(
+                div()
+                    .id("import-hide-duplicates")
+                    .test_support()
+                    .flex_shrink_0()
+                    .px_2()
+                    .py_0p5()
+                    .rounded(radius)
+                    .cursor_pointer()
+                    .border_1()
+                    .border_color(if self.hide_duplicates {
+                        primary.opacity(0.6)
+                    } else {
+                        border
+                    })
+                    .bg(if self.hide_duplicates {
+                        selection
+                    } else {
+                        gpui_kit::rgba(0x0000_0000).into()
+                    })
+                    .text_xs()
+                    .text_color(if self.hide_duplicates { fg } else { muted })
+                    .hover(move |s| s.text_color(fg))
+                    .on_click(cx.listener(|s, _, window, cx| {
+                        s.set_hide_duplicates(!s.hide_duplicates, cx);
+                        s.focus_grid(window, cx);
+                    }))
+                    .child(if self.duplicate_total > 0 {
+                        format!("隐藏重复 ({})", self.duplicate_total)
+                    } else {
+                        "隐藏重复".to_string()
+                    }),
+            )
+            // 流式扫描非阻塞状态或缩略图进度
+            .when(self.scan_in_progress, |el| {
+                el.child(
+                    h_flex()
+                        .flex_shrink_0()
+                        .items_center()
+                        .gap_1()
+                        .px_1p5()
+                        .rounded(radius)
+                        .bg(theme.muted.opacity(0.6))
+                        .child(Icon::new(IconName::RotateCw).size(px(12.)).text_color(muted))
+                        .child(
+                            div()
+                                .font_family(mono.clone())
+                                .text_xs()
+                                .text_color(muted)
+                                .child(format!("发现 {}", self.photos.len())),
+                        )
+                        .child(
+                            Button::new("import-cancel-scan")
+                                .xsmall()
+                                .ghost()
+                                .label("停止")
+                                .on_click(cx.listener(|s, _, window, cx| {
+                                    s.cancel_scan(cx);
+                                    s.focus_grid(window, cx);
+                                })),
+                        ),
+                )
+            })
+            .when(!self.scan_in_progress && self.thumbnails_loading && self.thumb_total > 0, |el| {
+                el.child(
+                    div()
+                        .flex_shrink_0()
+                        .font_family(mono.clone())
+                        .text_xs()
+                        .text_color(muted)
+                        .child(format!("缩略图 {}/{}", self.thumb_done, self.thumb_total)),
+                )
+            })
+            .child(div().flex_1().min_w_0())
+            // 右侧：网格 / 单张 分段切换 + 缩放密度控制（− 缩小增列 / ＋ 放大减列）
+            .child(
+                h_flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .p(px(2.))
+                    .gap(px(2.))
+                    .rounded(radius)
+                    .bg(tab_bar)
+                    .border_1()
+                    .border_color(border)
+                    .child(
+                        div()
+                            .id("import-grid-mode")
+                            .test_support()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .px_2()
+                            .py_0p5()
+                            .rounded(px(3.))
+                            .cursor_pointer()
+                            .text_xs()
+                            .when(!self.preview_mode, |d| {
+                                d.bg(popover)
+                                    .text_color(fg)
+                                    .font_medium()
+                                    .border_1()
+                                    .border_color(border)
+                            })
+                            .when(self.preview_mode, |d| {
+                                d.border_1()
+                                    .border_color(gpui_kit::rgba(0x0000_0000))
+                                    .text_color(muted)
+                                    .hover(move |s| s.text_color(fg))
+                            })
+                            .on_click(cx.listener(|s, _, window, cx| s.exit_preview(window, cx)))
+                            .child(Icon::new(SharedIconName::LayoutGrid).size(px(12.)))
+                            .child("网格"),
+                    )
+                    .child(
+                        div()
+                            .id("import-preview-mode")
+                            .test_support()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .px_2()
+                            .py_0p5()
+                            .rounded(px(3.))
+                            .text_xs()
+                            .when(self.preview_mode, |d| {
+                                d.bg(popover)
+                                    .text_color(fg)
+                                    .font_medium()
+                                    .border_1()
+                                    .border_color(border)
+                            })
+                            .when(!self.preview_mode, |d| {
+                                d.border_1()
+                                    .border_color(gpui_kit::rgba(0x0000_0000))
+                                    .text_color(muted)
+                            })
+                            .when(total == 0, |d| d.opacity(0.4))
+                            .when(total > 0, |d| {
+                                d.cursor_pointer()
+                                    .when(!self.preview_mode, |d| d.hover(move |s| s.text_color(fg)))
+                                    .on_click(cx.listener(|s, _, window, cx| {
+                                        s.enter_preview(None, window, cx);
+                                    }))
+                            })
+                            .child(Icon::new(SharedIconName::Image).size(px(12.)))
+                            .child("单张"),
+                    ),
+            )
+            .when(!self.preview_mode, |el| {
+                el.child(
+                    h_flex()
+                        .flex_shrink_0()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            Button::new("import-thumbs-smaller")
+                                .xsmall()
+                                .ghost()
+                                .icon(IconName::Minus)
+                                .tooltip("缩小缩略图（增加列数）")
+                                .disabled(cols >= 6)
+                                .on_click(cx.listener(|s, _, window, cx| {
+                                    s.set_columns(s.columns + 1, cx);
+                                    s.focus_grid(window, cx);
+                                })),
+                        )
+                        .child(
+                            div()
+                                .font_family(mono)
+                                .text_xs()
+                                .text_color(muted)
+                                .child(format!("{cols} 列")),
+                        )
+                        .child(
+                            Button::new("import-thumbs-larger")
+                                .xsmall()
+                                .ghost()
+                                .icon(IconName::Plus)
+                                .tooltip("放大缩略图（减少列数）")
+                                .disabled(cols <= 2)
+                                .on_click(cx.listener(|s, _, window, cx| {
+                                    s.set_columns(s.columns.saturating_sub(1), cx);
+                                    s.focus_grid(window, cx);
+                                })),
+                        ),
+                )
+            })
+            .into_any_element()
+    }
+
+    fn render_date_buckets_bar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let border = theme.border;
+        let fg = theme.foreground;
+        let muted = theme.muted_foreground;
+        let selection = theme.selection;
+        let primary = theme.primary;
+        let radius = theme.radius;
+        let mono = theme.mono_font_family.clone();
+
+        h_flex()
+            .w_full()
+            .h(px(30.))
+            .flex_shrink_0()
+            .items_center()
+            .px_3()
+            .gap_1p5()
+            .bg(theme.sidebar)
+            .border_b_1()
+            .border_color(border)
+            .overflow_x_hidden()
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_xs()
+                    .text_color(muted)
+                    .child("拍摄日期"),
+            )
+            .child(
+                div()
+                    .id("import-date-all")
+                    .test_support()
+                    .flex_shrink_0()
+                    .px_2()
+                    .py_0p5()
+                    .rounded(radius)
+                    .cursor_pointer()
+                    .text_xs()
+                    .bg(if self.date_filter.is_none() {
+                        selection
+                    } else {
+                        gpui_kit::rgba(0x0000_0000).into()
+                    })
+                    .text_color(if self.date_filter.is_none() { fg } else { muted })
+                    .hover(move |s| s.text_color(fg))
+                    .on_click(cx.listener(|s, _, window, cx| {
+                        s.set_date_filter(None, cx);
+                        s.focus_grid(window, cx);
+                    }))
+                    .child("全部"),
+            )
+            .children(self.date_buckets.iter().take(8).map(|bucket| {
+                let date = bucket.date.clone();
+                let date_for_filter = date.clone();
+                let date_for_toggle = date.clone();
+                let active = self.date_filter.as_deref() == Some(date.as_str());
+                let all_checked =
+                    bucket.total_count > 0 && bucket.selected_count >= bucket.total_count;
+                let count_str = format!("{}/{}", bucket.selected_count, bucket.total_count);
+                h_flex()
+                    .id(SharedString::from(format!("import-date-{date}")))
+                    .test_support()
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap_1()
+                    .px_1p5()
+                    .py_0p5()
+                    .rounded(radius)
+                    .cursor_pointer()
+                    .border_1()
+                    .border_color(if active { primary.opacity(0.65) } else { border })
+                    .bg(if active {
+                        selection
+                    } else {
+                        gpui_kit::rgba(0x0000_0000).into()
+                    })
+                    .on_click(cx.listener(move |s, _, window, cx| {
+                        let next = if s.date_filter.as_deref() == Some(date_for_filter.as_str()) {
+                            None
+                        } else {
+                            Some(date_for_filter.clone())
+                        };
+                        s.set_date_filter(next, cx);
+                        s.focus_grid(window, cx);
+                    }))
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("import-date-toggle-{date}")))
+                            .test_support()
+                            .w(px(14.))
+                            .h(px(14.))
+                            .rounded(px(2.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .border_1()
+                            .border_color(if all_checked { primary } else { muted.opacity(0.6) })
+                            .bg(if all_checked {
+                                primary
                             } else {
-                                state.active_dialog = None;
-                            }
-                            cx.notify();
+                                gpui_kit::rgba(0x0000_0000).into()
+                            })
+                            .tooltip(|window, cx| {
+                                Tooltip::new("勾选或取消勾选此日期全部照片").build(window, cx)
+                            })
+                            .on_click(cx.listener(move |s, _, window, cx| {
+                                cx.stop_propagation();
+                                s.toggle_date_bucket_selection(&date_for_toggle, cx);
+                                s.focus_grid(window, cx);
+                            }))
+                            .when(all_checked, |el| {
+                                el.child(
+                                    Icon::new(SharedIconName::Check)
+                                        .size(px(10.))
+                                        .text_color(theme.primary_foreground),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .font_family(mono.clone())
+                            .text_xs()
+                            .text_color(if active { fg } else { muted })
+                            .child(format!("{date} ({count_str})")),
+                    )
+            }))
+            .into_any_element()
+    }
+
+    /// 5 种空态与异常态（统一使用 `ViewingCanvasStyle` 确保浅色/深色与暗房画布均高对比可读）。
+    fn render_empty_or_status_canvas(
+        &self,
+        canvas: crate::theme::ViewingCanvasStyle,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let ink = canvas.ink;
+        let ink_muted = canvas.ink_muted;
+        let danger = canvas.danger;
+        let blocked = self.is_blocked();
+
+        if let ImportPhase::Scanning { found } = self.phase {
+            return v_flex()
+                .size_full()
+                .items_center()
+                .justify_center()
+                .gap_3()
+                .p_6()
+                .child(Icon::new(IconName::RotateCw).size(px(26.)).text_color(ink_muted))
+                .child(
+                    div()
+                        .text_sm()
+                        .font_medium()
+                        .text_color(ink)
+                        .child(if found > 0 {
+                            format!("正在扫描来源，已发现 {found} 张照片…")
+                        } else {
+                            "正在扫描来源文件夹…".to_string()
+                        }),
+                )
+                .child(
+                    Button::new("import-empty-cancel-scan")
+                        .small()
+                        .secondary()
+                        .label("停止扫描")
+                        .on_click(cx.listener(|s, _, window, cx| {
+                            s.cancel_scan(cx);
+                            s.focus_grid(window, cx);
                         })),
                 )
-                .when(has_failures, |this| {
-                    this.child(
-                        Button::new("import-retry-failed")
-                            .ghost()
-                            .small()
-                            .label("重试失败项")
-                            .on_click(cx.listener(|_state, _, _window, cx| {
-                                let entity = cx.entity();
-                                defer_entity_action(cx, entity, |entity, cx| {
-                                    import::retry_failed(entity, cx)
-                                });
-                            })),
-                    )
-                })
+                .into_any_element();
+        }
+
+        if let Some(err) = self.scan_error.clone() {
+            return v_flex()
+                .size_full()
+                .items_center()
+                .justify_center()
+                .gap_3()
+                .p_6()
                 .child(
-                    Button::new("import-execute")
+                    Icon::new(SharedIconName::TriangleAlert)
+                        .size(px(26.))
+                        .text_color(danger),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .font_semibold()
+                        .text_color(ink)
+                        .child("扫描来源失败"),
+                )
+                .child(
+                    div()
+                        .max_w(px(420.))
+                        .text_xs()
+                        .text_color(ink_muted)
+                        .child(err),
+                )
+                .child(
+                    Button::new("import-retry-scan")
+                        .small()
+                        .secondary()
+                        .label("重试扫描")
+                        .disabled(blocked)
+                        .on_click(cx.listener(|s, _, window, cx| s.retry_scan(window, cx))),
+                )
+                .into_any_element();
+        }
+
+        if self.source.is_none() {
+            return v_flex()
+                .size_full()
+                .items_center()
+                .justify_center()
+                .gap_3()
+                .p_6()
+                .child(
+                    Icon::new(SharedIconName::FolderOpen)
+                        .size(px(28.))
+                        .text_color(ink_muted),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .font_semibold()
+                        .text_color(ink)
+                        .child("选择要导入的照片来源"),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(ink_muted)
+                        .child("从左侧选择存储卡或本机目录，审阅勾选后再复制、移动或直接浏览"),
+                )
+                .child(
+                    Button::new("import-empty-pick-source")
                         .small()
                         .primary()
-                        .label(if running {
-                            "导入中…".to_string()
-                        } else if has_result {
-                            "完成".to_string()
-                        } else {
-                            format!("开始导入（{} 张）", state.import.plan_count())
-                        })
-                        .disabled(running || (!has_result && !state.import.can_execute()))
-                        .on_click(cx.listener(|state, _, _, cx| {
-                            if state.import.result.is_some() && !state.import.running {
-                                state.active_dialog = None;
-                                cx.notify();
-                                return;
-                            }
-                            let entity = cx.entity();
-                            defer_entity_action(cx, entity, |entity, cx| {
-                                import::execute(entity, cx)
-                            });
+                        .icon(SharedIconName::FolderOpen)
+                        .label("选择文件夹…")
+                        .disabled(blocked)
+                        .on_click(cx.listener(|s, _, _, cx| s.pick_source_folder(cx))),
+                )
+                .into_any_element();
+        }
+
+        if !self.photos.is_empty() && self.has_active_filters() {
+            return v_flex()
+                .size_full()
+                .items_center()
+                .justify_center()
+                .gap_3()
+                .p_6()
+                .child(
+                    Icon::new(SharedIconName::SlidersHorizontal)
+                        .size(px(26.))
+                        .text_color(ink_muted),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .font_medium()
+                        .text_color(ink)
+                        .child("当前筛选条件下没有照片"),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(ink_muted)
+                        .child(format!("来源共 {} 组照片被当前筛选条件隐藏", self.photos.len())),
+                )
+                .child(
+                    Button::new("import-reset-filters")
+                        .small()
+                        .secondary()
+                        .label("重置全部筛选")
+                        .on_click(cx.listener(|s, _, window, cx| {
+                            s.reset_filters(cx);
+                            s.focus_grid(window, cx);
                         })),
-                ),
-        )
-        .into_any_element()
-}
+                )
+                .into_any_element();
+        }
 
-// ── 小部件 ───────────────────────────────────────────────────────────────
+        v_flex()
+            .size_full()
+            .items_center()
+            .justify_center()
+            .gap_3()
+            .p_6()
+            .child(
+                Icon::new(SharedIconName::Image)
+                    .size(px(26.))
+                    .text_color(ink_muted),
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .font_medium()
+                    .text_color(ink)
+                    .child("此来源没有可导入的照片"),
+            )
+            .when(!self.recursive, |el| {
+                el.child(
+                    div()
+                        .text_xs()
+                        .text_color(ink_muted)
+                        .child("照片可能位于子目录中"),
+                )
+                .child(
+                    Button::new("import-enable-recursive")
+                        .small()
+                        .secondary()
+                        .label("包含子目录并重新扫描")
+                        .disabled(blocked)
+                        .on_click(cx.listener(|s, _, window, cx| {
+                            s.set_recursive(true, window, cx);
+                            s.focus_grid(window, cx);
+                        })),
+                )
+            })
+            .into_any_element()
+    }
 
-/// 小号卡片容器
-fn card(cx: &mut Context<AppState>) -> gpui_kit::Div {
-    let shadow = crate::theme::panel_card_shadow(cx);
-    v_flex()
-        .w_full()
-        .p_3()
-        .gap_2()
-        .rounded(px(12.))
-        .border_1()
-        .border_color(cx.theme().border.opacity(0.6))
-        .bg(cx.theme().popover)
-        .shadow(shadow)
-}
+    /// 虚拟化无框网格。
+    fn render_photo_grid(
+        &self,
+        total: usize,
+        cols: usize,
+        rows: usize,
+        edge: f32,
+        canvas: crate::theme::ViewingCanvasStyle,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        div()
+            .size_full()
+            .relative()
+            .id("import-grid")
+            .role(Role::Grid)
+            .aria_label(format!(
+                "导入照片：{total} 组，{cols} 列，已选 {} 组",
+                self.selected.len()
+            ))
+            .aria_row_count(rows)
+            .aria_column_count(cols)
+            .test_support()
+            .on_prepaint({
+                let entity = cx.entity();
+                move |bounds, _, cx| {
+                    let width = f32::from(bounds.size.width);
+                    entity.update(cx, |s, cx| {
+                        if width > 10.0 && (s.grid_viewport_width - width).abs() >= 1.0 {
+                            s.grid_viewport_width = width;
+                            cx.notify();
+                        }
+                    });
+                }
+            })
+            .child(
+                uniform_list(
+                    "import-photo-rows",
+                    rows,
+                    cx.processor(move |s, range: std::ops::Range<usize>, _, cx| {
+                        s.prioritize_visible_rows(range.clone());
+                        let total_vis = s.visible_len();
+                        range
+                            .map(|row| {
+                                let row_id = s
+                                    .photo_at_visible(row * cols)
+                                    .map(|(_, p)| p.id)
+                                    .unwrap_or(row as u64);
+                                h_flex()
+                                    .id(("import-row", row_id))
+                                    .role(Role::Row)
+                                    .aria_row_index(row)
+                                    .items_start()
+                                    .w_full()
+                                    .px(px(GRID_PAD_X))
+                                    .py(px(GRID_ROW_GAP * 0.5))
+                                    .gap(px(GRID_GAP))
+                                    .children(
+                                        (row * cols..((row + 1) * cols).min(total_vis)).map(|vis| {
+                                            s.render_import_photo(vis, edge, canvas, cx)
+                                        }),
+                                    )
+                                    .children(
+                                        (0..cols
+                                            .saturating_sub((total_vis - row * cols).min(cols)))
+                                        .map(|_| div().flex_1().min_w_0()),
+                                    )
+                            })
+                            .collect::<Vec<_>>()
+                    }),
+                )
+                .h_full()
+                .track_scroll(&self.grid_scroll),
+            )
+            .child(Scrollbar::vertical(&self.grid_scroll))
+            .into_any_element()
+    }
 
-/// 卡片小标题
-fn card_title(text: &'static str, cx: &mut Context<AppState>) -> gpui_kit::Div {
-    div()
-        .font_medium()
-        .text_xs()
-        .text_color(cx.theme().muted_foreground)
-        .child(text)
-}
+    /// 无框片格：2px 微圆角 + 非侵入 2px 焦点/选中框 + 角落复选/格式/重复标 + 固定高透明页脚。
+    fn render_import_photo(
+        &self,
+        vis: usize,
+        edge: f32,
+        canvas: crate::theme::ViewingCanvasStyle,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some((ix, photo)) = self.photo_at_visible(vis) else {
+            return div().flex_1().min_w_0().into_any_element();
+        };
+        let photo_id = photo.id;
+        let label = photo.display_name.clone();
+        let size_label = photo.size_label.clone();
+        let badge = photo.format_badge.clone();
+        let is_video = photo.primary.format.is_other();
+        let show_format_badge = is_video || photo.paired_raw.is_some() || badge.as_ref() != "JPG";
+        let is_active = self.active_visible_pos == Some(vis);
+        let is_selected = self.selected.contains(&ix);
+        let is_duplicate = photo.is_duplicate;
+        let is_symlink = photo.is_symlink;
+        let thumb = photo.thumb.clone();
+        let thumb_size = photo.thumb_size;
 
-/// 分诊条上的一个小计数胶囊
-fn stat_chip(label: &str, value: u32, color: gpui_kit::Hsla, cx: &mut Context<AppState>) -> AnyElement {
-    h_flex()
-        .gap_1()
-        .px_2()
-        .py_1()
-        .rounded(px(8.))
-        .bg(cx.theme().background)
-        .border_1()
-        .border_color(cx.theme().border)
-        .text_xs()
-        .child(
-            div()
-                .text_color(cx.theme().muted_foreground)
-                .child(label.to_string()),
-        )
-        .child(div().text_color(color).child(value.to_string()))
-        .into_any_element()
-}
+        let mono = cx.theme().mono_font_family.clone();
+        let busy = self.is_busy();
+        let ink = canvas.ink;
+        let ink_muted = canvas.ink_muted;
 
-/// 开关型选项按钮（点击即取反 + 立即重算计划）
-fn flip_button(
-    id: &'static str,
-    label: String,
-    selected: bool,
-    toggle: impl Fn(&mut import::ImportState) + 'static,
-    cx: &mut Context<AppState>,
-) -> Button {
-    // Arc 包一层：listener 是 Fn，可能被多次调用，不能把 toggle 直接 move 出去
-    let toggle = std::sync::Arc::new(toggle);
-    Button::new(id)
-        .small()
-        .selected(selected)
-        .label(label)
-        .on_click(cx.listener(move |_state, _, _window, cx| {
-            let entity = cx.entity();
-            let toggle = toggle.clone();
-            import::update_import(entity, cx, move |import| toggle(import));
-        }))
+        let ring_color: Hsla = if is_active {
+            canvas.accent
+        } else if is_selected {
+            canvas.accent.opacity(0.6)
+        } else {
+            gpui_kit::rgba(0x0000_0000).into()
+        };
+        let hover_ring: Hsla = if is_active {
+            canvas.accent
+        } else {
+            canvas.hover_border
+        };
+
+        let tooltip_text = if let Some(ref date) = photo.capture_date {
+            format!("{label}  {size_label}  {date}")
+        } else {
+            format!("{label}  {size_label}")
+        };
+
+        v_flex()
+            .id(SharedString::from(format!("import-photo-{photo_id}")))
+            .role(Role::GridCell)
+            .aria_label(label.clone())
+            .aria_selected(is_selected)
+            .test_support()
+            .flex_1()
+            .min_w_0()
+            .tooltip(move |window, cx| Tooltip::new(tooltip_text.clone()).build(window, cx))
+            // ── 1. 正方形无框缩略图区（精确 edge × edge，绝不被 img 撑爆） ──
+            .child(
+                div()
+                    .id(SharedString::from(format!("import-activate-{photo_id}")))
+                    .test_support()
+                    .w(px(edge))
+                    .h(px(edge))
+                    .self_center()
+                    .flex_shrink_0()
+                    .relative()
+                    .overflow_hidden()
+                    .rounded(px(2.))
+                    .bg(canvas.tile_well)
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |s, event: &ClickEvent, window, cx| {
+                        if event.click_count() >= 2 {
+                            s.enter_preview(Some(vis), window, cx);
+                        } else if event.modifiers().control || event.modifiers().platform {
+                            s.toggle_select_visible(vis, false, window, cx);
+                        } else {
+                            s.activate_visible(vis, event.modifiers().shift, window, cx);
+                        }
+                    }))
+                    // 图片层或视频/加载占位层
+                    .child(if is_video {
+                        v_flex()
+                            .size_full()
+                            .items_center()
+                            .justify_center()
+                            .gap_1()
+                            .text_color(ink_muted)
+                            .child(Icon::new(IconName::Play).size(px(24.)))
+                            .child(div().text_xs().font_medium().child("视频"))
+                            .into_any_element()
+                    } else if let Some(thumb_path) = thumb {
+                        let (fit_w, fit_h) = thumb_size
+                            .map(|sz| fit_thumbnail(edge, sz))
+                            .unwrap_or((edge, edge));
+                        div()
+                            .size_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .when(!is_selected && !is_active, |d| d.opacity(0.84))
+                            .child(
+                                img(thumb_path)
+                                    .image_cache(&self.thumb_cache)
+                                    .w(px(fit_w))
+                                    .h(px(fit_h))
+                                    .object_fit(gpui_kit::ObjectFit::Contain)
+                                    .id(SharedString::from(format!(
+                                        "import-thumbnail-{photo_id}"
+                                    )))
+                                    .test_support(),
+                            )
+                            .into_any_element()
+                    } else {
+                        div()
+                            .size_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                Icon::new(SharedIconName::Image)
+                                    .size(px(20.))
+                                    .text_color(ink_muted.opacity(0.45)),
+                            )
+                            .into_any_element()
+                    })
+                    // 非侵入 2px 焦点/选中描边叠加层（不压缩内部 edge×edge 图片空间）
+                    .child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .rounded(px(2.))
+                            .border_2()
+                            .border_color(ring_color)
+                            .hover(move |s| s.border_color(hover_ring)),
+                    )
+                    // 左上角：复选角标（点击直接勾选/Shift 连选，阻断冒泡）
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("import-check-{photo_id}")))
+                            .role(Role::CheckBox)
+                            .aria_label(format!("勾选 {label}"))
+                            .aria_selected(is_selected)
+                            .test_support()
+                            .absolute()
+                            .top_1p5()
+                            .left_1p5()
+                            .w(px(20.))
+                            .h(px(20.))
+                            .rounded(px(3.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .border_1()
+                            .border_color(if is_selected {
+                                canvas.accent
+                            } else {
+                                canvas.checkbox_unchecked_border
+                            })
+                            .bg(if is_selected {
+                                canvas.accent
+                            } else {
+                                canvas.checkbox_unchecked_bg
+                            })
+                            .when(busy || is_symlink, |d| d.opacity(0.45))
+                            .when(!busy && !is_symlink, |d| {
+                                d.cursor_pointer().on_click(cx.listener(
+                                    move |s, event: &ClickEvent, window, cx| {
+                                        cx.stop_propagation();
+                                        s.toggle_select_visible(
+                                            vis,
+                                            event.modifiers().shift,
+                                            window,
+                                            cx,
+                                        );
+                                    },
+                                ))
+                            })
+                            .when(is_selected, |d| {
+                                d.child(
+                                    Icon::new(SharedIconName::Check)
+                                        .size(px(12.))
+                                        .text_color(canvas.accent_fg),
+                                )
+                            }),
+                    )
+                    // 右上角：软链接 / 已导入重复徽标
+                    .when(is_symlink || is_duplicate, |el| {
+                        el.child(
+                            div()
+                                .absolute()
+                                .top_1p5()
+                                .right_1p5()
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded(px(2.))
+                                .bg(gpui_kit::rgba(0x0d0d_0fd0))
+                                .text_xs()
+                                .font_medium()
+                                .text_color(if is_symlink {
+                                    canvas.badge_danger
+                                } else {
+                                    canvas.badge_warning
+                                })
+                                .child(if is_symlink { "软链接" } else { "已导入" }),
+                        )
+                    })
+                    // 左下角：格式徽标（JPG+RAW / NEF / CR3 / MP4 等）
+                    .when(show_format_badge, |el| {
+                        el.child(
+                            div()
+                                .absolute()
+                                .bottom_1p5()
+                                .left_1p5()
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded(px(2.))
+                                .bg(gpui_kit::rgba(0x0d0d_0fc8))
+                                .font_family(mono.clone())
+                                .text_xs()
+                                .font_medium()
+                                .text_color(gpui_kit::white())
+                                .child(badge),
+                        )
+                    }),
+            )
+            // ── 2. 透明固定高页脚（26px）：单行截断文件名 + 等宽体积 ──
+            .child(
+                h_flex()
+                    .w(px(edge))
+                    .self_center()
+                    .h(px(TILE_FOOTER_H))
+                    .flex_shrink_0()
+                    .items_center()
+                    .justify_between()
+                    .pt_1()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_xs()
+                            .when(is_active || is_selected, |d| d.font_medium().text_color(ink))
+                            .when(!is_active && !is_selected, |d| d.text_color(ink.opacity(0.86)))
+                            .child(label),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .font_family(mono)
+                            .text_xs()
+                            .text_color(ink_muted)
+                            .child(size_label),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// 单张高清预览：按 `on_prepaint` 实测舞台尺寸调用 `fit_in_rect` 显式给 `.w().h()` 避开 GPUI 陷阱，
+    /// 母版就绪即卸载缩略图，底部控制条落在主题 `sidebar` 面确保亮/暗双主题清晰可读。
+    fn render_single_preview(
+        &self,
+        total: usize,
+        canvas: crate::theme::ViewingCanvasStyle,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let ink = canvas.ink;
+        let ink_muted = canvas.ink_muted;
+        let active = self.active_photo();
+        let active_vis = self.active_visible_pos.unwrap_or(0);
+        let active_is_video = active.is_some_and(|(_, p)| p.primary.format.is_other());
+        let active_name = active
+            .map(|(_, p)| p.display_name.to_string())
+            .unwrap_or_default();
+        let active_badge = active.map(|(_, p)| p.format_badge.clone()).unwrap_or_default();
+        let active_size = active.map(|(_, p)| p.size_label.clone()).unwrap_or_default();
+        let active_date = active.and_then(|(_, p)| p.capture_date.clone());
+        let active_selected = active.is_some_and(|(ix, _)| self.selected.contains(&ix));
+        let active_symlink = active.is_some_and(|(_, p)| p.is_symlink);
+
+        let master_asset = active.and_then(|(_, photo)| {
+            self.preview
+                .as_ref()
+                .filter(|p| p.source_path == photo.primary.path)
+                .cloned()
+        });
+        let thumb_info = active.and_then(|(_, p)| p.thumb.clone().map(|path| (path, p.thumb_size)));
+
+        // 首帧兜底舞台尺寸：一旦 prepaint 跑过即使用精确 `preview_viewport_size`。
+        let fallback_w = (self.grid_viewport_width.max(480.0) - 24.0).max(120.0);
+        let fallback_h = (f32::from(window.viewport_size().height) - 240.0).max(160.0);
+        let stage_size = if self.preview_viewport_size.0 > 10.0 && self.preview_viewport_size.1 > 10.0
+        {
+            self.preview_viewport_size
+        } else {
+            (fallback_w, fallback_h)
+        };
+
+        let image_el: Option<AnyElement> = if active_is_video {
+            Some(
+                v_flex()
+                    .items_center()
+                    .justify_center()
+                    .gap_2()
+                    .text_color(ink_muted)
+                    .child(Icon::new(IconName::Play).size(px(36.)))
+                    .child(div().text_sm().text_color(ink).child(active_name.clone()))
+                    .child(div().text_xs().text_color(ink_muted).child("视频文件不解码单张预览"))
+                    .into_any_element(),
+            )
+        } else if let Some(asset) = master_asset {
+            let (fit_w, fit_h) = fit_in_rect(stage_size, asset.dimensions);
+            Some(
+                img(asset.master_path)
+                    .image_cache(&self.preview_cache)
+                    .w(px(fit_w))
+                    .h(px(fit_h))
+                    .object_fit(gpui_kit::ObjectFit::Contain)
+                    .id("import-preview-image")
+                    .test_support()
+                    .into_any_element(),
+            )
+        } else if let Some((thumb_path, thumb_dims)) = thumb_info {
+            let (fit_w, fit_h) = fit_in_rect(stage_size, thumb_dims.unwrap_or((4, 3)));
+            Some(
+                img(thumb_path)
+                    .image_cache(&self.thumb_cache)
+                    .w(px(fit_w))
+                    .h(px(fit_h))
+                    .object_fit(gpui_kit::ObjectFit::Contain)
+                    .id("import-preview-image")
+                    .test_support()
+                    .into_any_element(),
+            )
+        } else {
+            None
+        };
+
+        let theme = cx.theme();
+        let border = theme.border;
+        let muted = theme.muted_foreground;
+        let danger = canvas.danger;
+        let radius_lg = theme.radius_lg;
+        let mono = theme.mono_font_family.clone();
+
+        v_flex()
+            .size_full()
+            .min_h_0()
+            // ── 预览舞台（严格 overflow_hidden + 居中 + 实测宽高） ──
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .p_3()
+                    .child(
+                        div()
+                            .id("import-preview-stage")
+                            .test_support()
+                            .size_full()
+                            .relative()
+                            .overflow_hidden()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .on_prepaint({
+                                let entity = cx.entity();
+                                move |bounds, _, cx| {
+                                    let w = f32::from(bounds.size.width);
+                                    let h = f32::from(bounds.size.height);
+                                    entity.update(cx, |s, cx| {
+                                        s.set_preview_viewport_size((w, h), cx);
+                                    });
+                                }
+                            })
+                            .when_some(image_el, |el, child| el.child(child))
+                            .when(self.preview_loading, |el| {
+                                el.child(
+                                    div()
+                                        .absolute()
+                                        .bottom_3()
+                                        .px_3()
+                                        .py_1p5()
+                                        .rounded(radius_lg)
+                                        .bg(canvas.hud_bg)
+                                        .border_1()
+                                        .border_color(canvas.hud_border)
+                                        .shadow(crate::theme::floating_toolbar_shadow(cx))
+                                        .child(
+                                            h_flex()
+                                                .items_center()
+                                                .gap_1p5()
+                                                .child(
+                                                    Icon::new(IconName::RotateCw)
+                                                        .size(px(12.))
+                                                        .text_color(ink),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(ink)
+                                                        .child("正在载入高清预览…"),
+                                                ),
+                                        ),
+                                )
+                            })
+                            .when_some(self.preview_error.clone(), |el, err| {
+                                el.child(
+                                    div()
+                                        .absolute()
+                                        .top_3()
+                                        .px_3()
+                                        .py_1p5()
+                                        .rounded(radius_lg)
+                                        .bg(canvas.hud_bg)
+                                        .border_1()
+                                        .border_color(danger.opacity(0.6))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(danger)
+                                                .child(format!("预览加载失败：{err}")),
+                                        ),
+                                )
+                            }),
+                    ),
+            )
+            // ── 预览底部独立控制条（独立 sidebar 底，彻底隔绝暗画布与浅主题文字冲突） ──
+            .child(
+                h_flex()
+                    .id("import-preview-bar")
+                    .test_support()
+                    .w_full()
+                    .h(px(40.))
+                    .flex_shrink_0()
+                    .items_center()
+                    .justify_between()
+                    .px_3()
+                    .gap_3()
+                    .bg(theme.sidebar)
+                    .border_t_1()
+                    .border_color(border)
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .font_family(mono.clone())
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child(format!("{} / {}", active_vis + 1, total)),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .font_family(mono.clone())
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child(active_badge),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .font_family(mono)
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child(active_size),
+                            )
+                            .when_some(active_date, |el, date| {
+                                el.child(
+                                    div()
+                                        .truncate()
+                                        .text_xs()
+                                        .text_color(muted)
+                                        .child(date),
+                                )
+                            }),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_shrink_0()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                Button::new("import-preview-prev")
+                                    .small()
+                                    .ghost()
+                                    .icon(IconName::ChevronLeft)
+                                    .label("上一张")
+                                    .disabled(active_vis == 0)
+                                    .on_click(cx.listener(|s, _, window, cx| {
+                                        s.step_preview(-1, window, cx);
+                                    })),
+                            )
+                            .child(
+                                div().max_w(px(220.)).overflow_hidden().child(
+                                    Checkbox::new("import-preview-check")
+                                        .label(active_name)
+                                        .checked(active_selected)
+                                        .disabled(self.is_busy() || active_symlink)
+                                        .on_click(cx.listener(move |s, _, window, cx| {
+                                            s.toggle_select_visible(active_vis, false, window, cx);
+                                        })),
+                                ),
+                            )
+                            .child(
+                                Button::new("import-preview-next")
+                                    .small()
+                                    .ghost()
+                                    .icon(IconName::ChevronRight)
+                                    .label("下一张")
+                                    .disabled(active_vis + 1 >= total)
+                                    .on_click(cx.listener(|s, _, window, cx| {
+                                        s.step_preview(1, window, cx);
+                                    })),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .justify_end()
+                            .child(
+                                Button::new("import-preview-back")
+                                    .small()
+                                    .ghost()
+                                    .label("返回网格 (Esc)")
+                                    .on_click(cx.listener(|s, _, window, cx| {
+                                        s.exit_preview(window, cx);
+                                    })),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// 网格底选择条（34px）：全选 / 反选 / 清空 + 轻快捷键提示。
+    fn render_selection_bar(&self, total: usize, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let border = theme.border;
+        let muted = theme.muted_foreground;
+        let busy = self.is_busy();
+
+        h_flex()
+            .w_full()
+            .h(px(34.))
+            .flex_shrink_0()
+            .items_center()
+            .px_3()
+            .gap_2()
+            .bg(theme.sidebar)
+            .border_t_1()
+            .border_color(border)
+            .child(
+                Button::new("import-select-all")
+                    .xsmall()
+                    .ghost()
+                    .label("全选")
+                    .tooltip("勾选当前筛选列表全部照片 (Ctrl+A)")
+                    .disabled(busy || total == 0)
+                    .on_click(cx.listener(|s, _, window, cx| {
+                        s.select_all_visible(cx);
+                        s.focus_grid(window, cx);
+                    })),
+            )
+            .child(
+                Button::new("import-invert-selection")
+                    .xsmall()
+                    .ghost()
+                    .label("反选")
+                    .tooltip("反选当前筛选列表 (Ctrl+I)")
+                    .disabled(busy || total == 0)
+                    .on_click(cx.listener(|s, _, window, cx| {
+                        s.invert_selection_visible(cx);
+                        s.focus_grid(window, cx);
+                    })),
+            )
+            .child(
+                Button::new("import-select-none")
+                    .xsmall()
+                    .ghost()
+                    .label("清空")
+                    .tooltip("取消全部勾选 (Ctrl+D)")
+                    .disabled(busy || self.selected.is_empty())
+                    .on_click(cx.listener(|s, _, window, cx| {
+                        s.clear_selection(cx);
+                        s.focus_grid(window, cx);
+                    })),
+            )
+            .child(div().flex_1().min_w_0())
+            .child(
+                h_flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap_3()
+                    .overflow_hidden()
+                    .child(div().text_xs().text_color(muted).child("方向键 移动"))
+                    .child(div().text_xs().text_color(muted).child("空格 勾选"))
+                    .child(div().text_xs().text_color(muted).child("Enter 预览"))
+                    .child(div().text_xs().text_color(muted).child("Shift 连选"))
+                    .child(div().text_xs().text_color(muted).child("Esc 返回")),
+            )
+            .into_any_element()
+    }
+
+    // ── 4. 右侧目标与规则栏（292px） ──
+
+    fn render_options(&self, cx: &mut Context<Self>) -> AnyElement {
+        let disabled = self.is_busy() || self.mode == ImportMode::Add;
+        let theme = cx.theme();
+        let sidebar_bg = theme.sidebar;
+        let border = theme.border;
+        let fg = theme.foreground;
+        let muted = theme.muted_foreground;
+        let primary = theme.primary;
+        let selection = theme.selection;
+        let danger = theme.danger;
+        let warning = theme.warning;
+        let success = theme.success;
+        let radius = theme.radius;
+        let surface_muted = theme.muted;
+        let popover = theme.popover;
+        let mono = theme.mono_font_family.clone();
+
+        let finished_summary = match &self.phase {
+            ImportPhase::Finished(summary) => Some(summary.clone()),
+            _ => None,
+        };
+
+        let mut content = v_flex().w_full().p_3().gap_3();
+
+        // 完成结果结构化卡置顶展示（仅 Finished 态显示；无失败时绝不留空失败标题）
+        if let Some(summary) = finished_summary {
+            content = content.child(self.render_completion_card(&summary, popover, cx));
+        }
+
+        if self.mode == ImportMode::Add {
+            content = content.child(
+                crate::theme::section_first(cx)
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(fg)
+                            .child("直接浏览原目录"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(muted)
+                            .child("不复制也不移动任何照片，打开来源目录并将当前勾选的照片设为选中集。"),
+                    )
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_1p5()
+                            .pt_1()
+                            .child(
+                                Icon::new(SharedIconName::ShieldCheck)
+                                    .size(px(14.))
+                                    .text_color(success),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child("存储卡源目录保持只读，不创建 .pt 缓存"),
+                            ),
+                    ),
+            );
+        } else {
+            // ① 目标文件夹 + 最近目标 + 磁盘空间条
+            let mut dest_sec = crate::theme::section_first(cx)
+                .gap_2()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_semibold()
+                        .text_color(fg)
+                        .child("目标文件夹"),
+                )
+                .child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            div().flex_1().min_w_0().child(
+                                Input::new(&self.dest_input)
+                                    .id("import-destination")
+                                    .small()
+                                    .disabled(disabled),
+                            ),
+                        )
+                        .child(
+                            Button::new("import-pick-destination")
+                                .small()
+                                .secondary()
+                                .flex_shrink_0()
+                                .icon(SharedIconName::FolderOpen)
+                                .label("选择…")
+                                .disabled(disabled || self.picker_open)
+                                .on_click(cx.listener(|s, _, _, cx| s.pick_dest_folder(cx))),
+                        ),
+                );
+
+            if !self.recent_destinations.is_empty() {
+                dest_sec = dest_sec.child(
+                    h_flex()
+                        .w_full()
+                        .flex_wrap()
+                        .gap_1()
+                        .children(self.recent_destinations.iter().take(4).enumerate().map(
+                            |(idx, path)| {
+                                let name = format_short_path_tail(path);
+                                let full = path.to_string_lossy().into_owned();
+                                let target = path.clone();
+                                div()
+                                    .id(SharedString::from(format!("import-recent-dest-{idx}")))
+                                    .test_support()
+                                    .max_w(px(124.))
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded(radius)
+                                    .border_1()
+                                    .border_color(border)
+                                    .bg(surface_muted.opacity(0.45))
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .truncate()
+                                    .tooltip(move |window, cx| {
+                                        Tooltip::new(full.clone()).build(window, cx)
+                                    })
+                                    .when(!disabled, |d| {
+                                        d.cursor_pointer()
+                                            .hover(move |s| s.text_color(fg))
+                                            .on_click(cx.listener(move |s, _, window, cx| {
+                                                s.apply_recent_destination(
+                                                    target.clone(),
+                                                    window,
+                                                    cx,
+                                                );
+                                            }))
+                                    })
+                                    .child(name)
+                            },
+                        )),
+                );
+            }
+
+            // 磁盘剩余空间条
+            if let Some(avail) = self.plan.available_bytes {
+                let need = self.plan.total_bytes;
+                let ratio = if avail == 0 {
+                    1.0
+                } else {
+                    (need as f64 / avail as f64).clamp(0.0, 1.0) as f32
+                };
+                let bar_color = if self.plan.insufficient_space {
+                    danger
+                } else if ratio > 0.85 {
+                    warning
+                } else {
+                    primary
+                };
+                dest_sec = dest_sec.child(
+                    v_flex()
+                        .w_full()
+                        .gap_1()
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .font_family(mono.clone())
+                                        .text_xs()
+                                        .text_color(if self.plan.insufficient_space {
+                                            danger
+                                        } else {
+                                            muted
+                                        })
+                                        .child(format!("可用 {}", format_bytes(avail))),
+                                )
+                                .child(
+                                    div()
+                                        .font_family(mono.clone())
+                                        .text_xs()
+                                        .text_color(if self.plan.insufficient_space {
+                                            danger
+                                        } else {
+                                            muted
+                                        })
+                                        .child(format!("需要 {}", format_bytes(need))),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .h(px(4.))
+                                .rounded(px(2.))
+                                .bg(border)
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .rounded(px(2.))
+                                        .bg(bar_color)
+                                        .w(gpui_kit::relative(ratio)),
+                                ),
+                        ),
+                );
+            }
+            content = content.child(dest_sec);
+
+            // ② 目录组织规则（ALL_SUBDIR_RULES）
+            content = content.child(
+                crate::theme::section(cx)
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(fg)
+                            .child("目录组织"),
+                    )
+                    .child(
+                        h_flex().w_full().flex_wrap().gap_1().children(
+                            ALL_SUBDIR_RULES.into_iter().map(|rule| {
+                                let selected = self.subdir_rule == rule;
+                                let id = SharedString::from(format!(
+                                    "import-subdir-rule-{}",
+                                    subdir_rule_key(rule)
+                                ));
+                                div()
+                                    .id(id)
+                                    .test_support()
+                                    .px_2()
+                                    .py_1()
+                                    .rounded(radius)
+                                    .border_1()
+                                    .border_color(if selected {
+                                        primary.opacity(0.75)
+                                    } else {
+                                        border
+                                    })
+                                    .bg(if selected {
+                                        selection
+                                    } else {
+                                        gpui_kit::rgba(0x0000_0000).into()
+                                    })
+                                    .text_xs()
+                                    .when(selected, |d| d.font_medium().text_color(fg))
+                                    .when(!selected, |d| d.text_color(muted))
+                                    .when(disabled, |d| d.opacity(0.45))
+                                    .when(!disabled, |d| {
+                                        d.cursor_pointer()
+                                            .when(!selected, |d| d.hover(move |s| s.text_color(fg)))
+                                            .on_click(cx.listener(move |s, _, window, cx| {
+                                                s.set_subdir_rule(rule, cx);
+                                                s.focus_grid(window, cx);
+                                            }))
+                                    })
+                                    .child(subdir_rule_label(rule))
+                            }),
+                        ),
+                    ),
+            );
+
+            // ③ 文件命名 + 完整目标路径实时预览
+            let mut naming_sec = crate::theme::section(cx)
+                .gap_2()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_semibold()
+                        .text_color(fg)
+                        .child("文件命名"),
+                )
+                .child(
+                    Input::new(&self.template_input)
+                        .id("import-template")
+                        .small()
+                        .disabled(disabled),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(muted)
+                        .child("占位符：{name} 原名 / {seq} 序号 / {date} 日期 / {camera} 机型"),
+                );
+
+            if let Some(sample) = self.plan.sample_destination.clone() {
+                let full_sample = sample.clone();
+                naming_sec = naming_sec.child(
+                    v_flex()
+                        .id("import-sample-destination")
+                        .test_support()
+                        .w_full()
+                        .px_2()
+                        .py_1p5()
+                        .gap_0p5()
+                        .rounded(radius)
+                        .bg(surface_muted.opacity(0.5))
+                        .border_1()
+                        .border_color(border)
+                        .tooltip(move |window, cx| {
+                            Tooltip::new(full_sample.clone()).build(window, cx)
+                        })
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(muted)
+                                .child("目标路径预览"),
+                        )
+                        .child(
+                            div()
+                                .font_family(mono.clone())
+                                .text_xs()
+                                .text_color(fg)
+                                .child(sample),
+                        ),
+                );
+            }
+            content = content.child(naming_sec);
+
+            // ④ 配对、去重与完成后动作
+            content = content.child(
+                crate::theme::section(cx)
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(fg)
+                            .child("文件与去重"),
+                    )
+                    .child(
+                        Checkbox::new("import-pair-raw")
+                            .label("同时处理配对 RAW 与 XMP")
+                            .checked(self.pair_raw_and_xmp)
+                            .disabled(disabled)
+                            .on_click(cx.listener(|s, value, window, cx| {
+                                s.set_pair_raw_and_xmp(*value, cx);
+                                s.focus_grid(window, cx);
+                            })),
+                    )
+                    .child(
+                        Checkbox::new("import-skip-duplicates")
+                            .label("跳过已导入或内容相同的文件")
+                            .checked(self.skip_duplicates)
+                            .disabled(disabled)
+                            .on_click(cx.listener(|s, value, window, cx| {
+                                s.set_skip_duplicates(*value, cx);
+                                s.focus_grid(window, cx);
+                            })),
+                    )
+                    .child(
+                        Checkbox::new("import-auto-open")
+                            .label("完成后自动打开目标目录")
+                            .checked(self.auto_open_destination)
+                            .disabled(disabled)
+                            .on_click(cx.listener(|s, value, window, cx| {
+                                s.set_auto_open_destination(*value, cx);
+                                s.focus_grid(window, cx);
+                            })),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(muted)
+                            .child("同名不同内容自动加 _1 后缀，绝不覆盖已有文件"),
+                    ),
+            );
+
+            // ⑤ 计划摘要（仅勾选非空时展示）
+            if !self.selected.is_empty() {
+                let mut plan_sec = crate::theme::section(cx)
+                    .gap_1p5()
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_semibold()
+                                    .text_color(fg)
+                                    .child("计划摘要"),
+                            )
+                            .when(self.plan.computing, |el| {
+                                el.child(div().text_xs().text_color(muted).child("计算中…"))
+                            }),
+                    );
+
+                if let Some(err) = self.plan.error.clone() {
+                    plan_sec = plan_sec.child(div().text_xs().text_color(danger).child(err));
+                } else if self.dest_input.read(cx).value().trim().is_empty() {
+                    plan_sec = plan_sec.child(
+                        div()
+                            .text_xs()
+                            .text_color(muted)
+                            .child("选择目标目录后自动计算计划、去重与空间预估"),
+                    );
+                } else {
+                    plan_sec = plan_sec
+                        .child(self.render_kv_row(
+                            "预计写入",
+                            format!(
+                                "{} 组 ({} 文件)",
+                                self.plan.to_write_groups, self.plan.to_write_files
+                            ),
+                            fg,
+                            cx,
+                        ))
+                        .child(self.render_kv_row(
+                            "预计体积",
+                            format_bytes(self.plan.total_bytes),
+                            fg,
+                            cx,
+                        ))
+                        .when(self.plan.duplicate_count > 0, |el| {
+                            el.child(self.render_kv_row(
+                                "跳过重复",
+                                format!("{} 个", self.plan.duplicate_count),
+                                muted,
+                                cx,
+                            ))
+                        })
+                        .when(self.plan.conflict_rename_count > 0, |el| {
+                            el.child(self.render_kv_row(
+                                "同名改名",
+                                format!("{} 个", self.plan.conflict_rename_count),
+                                warning,
+                                cx,
+                            ))
+                        })
+                        .when(self.plan.skipped_symlink_count > 0, |el| {
+                            el.child(self.render_kv_row(
+                                "跳过软链接",
+                                format!("{} 个", self.plan.skipped_symlink_count),
+                                warning,
+                                cx,
+                            ))
+                        });
+                }
+                content = content.child(plan_sec);
+            }
+        }
+
+        div()
+            .w(px(292.))
+            .flex_shrink_0()
+            .h_full()
+            .bg(sidebar_bg)
+            .border_l_1()
+            .border_color(border)
+            .child(scroll_area_v("import-options", &self.options_scroll, content))
+            .into_any_element()
+    }
+
+    fn render_kv_row(
+        &self,
+        label: &'static str,
+        value: String,
+        value_color: Hsla,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme();
+        h_flex()
+            .w_full()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(div().text_xs().text_color(theme.muted_foreground).child(label))
+            .child(
+                div()
+                    .font_family(theme.mono_font_family.clone())
+                    .text_xs()
+                    .text_color(value_color)
+                    .child(value),
+            )
+            .into_any_element()
+    }
+
+    fn render_completion_card(
+        &self,
+        summary: &ImportCompletionSummary,
+        surface: Hsla,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme();
+        let border = theme.border;
+        let fg = theme.foreground;
+        let muted = theme.muted_foreground;
+        let success = theme.success;
+        let warning = theme.warning;
+        let danger = theme.danger;
+        let radius = theme.radius;
+
+        let title = if summary.cancelled {
+            "导入已取消"
+        } else if summary.has_failures() {
+            "导入完成（含失败项）"
+        } else {
+            "导入已完成"
+        };
+        let title_color = if summary.has_failures() || summary.cancelled {
+            warning
+        } else {
+            success
+        };
+
+        let mut card = v_flex()
+            .id("import-results-summary")
+            .test_support()
+            .w_full()
+            .p_2p5()
+            .gap_2()
+            .rounded(radius)
+            .bg(surface)
+            .border_1()
+            .border_color(border)
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(title_color)
+                            .child(title),
+                    )
+                    .child(
+                        Button::new("import-dismiss-results")
+                            .xsmall()
+                            .ghost()
+                            .label("收起")
+                            .on_click(cx.listener(|s, _, window, cx| {
+                                s.dismiss_results(cx);
+                                s.focus_grid(window, cx);
+                            })),
+                    ),
+            )
+            .child(self.render_kv_row(
+                "成功处理",
+                format!("{} 个文件", summary.succeeded_files),
+                success,
+                cx,
+            ))
+            .when(summary.skipped_duplicates > 0, |el| {
+                el.child(self.render_kv_row(
+                    "跳过重复",
+                    format!("{} 个", summary.skipped_duplicates),
+                    muted,
+                    cx,
+                ))
+            })
+            .child(self.render_kv_row(
+                "传输体积",
+                format_bytes(summary.transferred_bytes),
+                fg,
+                cx,
+            ));
+
+        // 严格守卫：仅真正存在失败项时才渲染失败标题与明细
+        if summary.has_failures() {
+            let extra = summary.failed.len().saturating_sub(30);
+            card = card.child(
+                v_flex()
+                    .id("import-failures-section")
+                    .test_support()
+                    .w_full()
+                    .pt_2()
+                    .gap_1p5()
+                    .border_t_1()
+                    .border_color(border)
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(danger)
+                            .child(format!("失败明细 ({})", summary.failed.len())),
+                    )
+                    .children(summary.failed.iter().take(30).map(|item| {
+                        div()
+                            .text_xs()
+                            .text_color(danger)
+                            .child(format!("{}：{}", item.display_name, item.reason))
+                    }))
+                    .when(extra > 0, |el| {
+                        el.child(
+                            div()
+                                .text_xs()
+                                .text_color(muted)
+                                .child(format!("另有 {extra} 项未展开，请复制明细查看完整列表")),
+                        )
+                    })
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .pt_1()
+                            .gap_2()
+                            .child(
+                                Button::new("import-retry-failed")
+                                    .xsmall()
+                                    .secondary()
+                                    .label("重试失败项")
+                                    .on_click(cx.listener(|s, _, _, cx| s.retry_failed(cx))),
+                            )
+                            .child(
+                                Button::new("import-copy-failures")
+                                    .xsmall()
+                                    .ghost()
+                                    .label("复制明细")
+                                    .on_click(cx.listener(|s, _, _, cx| s.copy_failure_log(cx))),
+                            ),
+                    ),
+            );
+        }
+
+        card.into_any_element()
+    }
+
+    // ── 5. 底部固定区：实时进度条带 / 移动确认条 + 单槽 Footer（零 O(N)） ──
+
+    fn render_bottom_dock(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let border = theme.border;
+        let fg = theme.foreground;
+        let muted = theme.muted_foreground;
+        let warning = theme.warning;
+        let danger = theme.danger;
+        let success = theme.success;
+        let mono = theme.mono_font_family.clone();
+
+        let notice = self.footer_notice(cx);
+        let notice_color = match notice.tone {
+            NoticeTone::Muted => muted,
+            NoticeTone::Warning => warning,
+            NoticeTone::Danger => danger,
+            NoticeTone::Success => success,
+        };
+
+        let active_progress: Option<(&ImportProgressView, bool)> = match &self.phase {
+            ImportPhase::Running(p) => Some((p, false)),
+            ImportPhase::Cancelling(p) => Some((p, true)),
+            _ => None,
+        };
+        let confirm_move = matches!(self.phase, ImportPhase::ConfirmMove);
+        let can_open_target = matches!(
+            &self.phase,
+            ImportPhase::Finished(summary) if summary.can_open_destination()
+        );
+        let has_paired_files = self.selected_file_count > self.selected.len();
+        let submit_label = match &self.phase {
+            ImportPhase::Running(p) | ImportPhase::Cancelling(p) => {
+                format!("{} / {}", p.done_files, p.total_files)
+            }
+            _ if has_paired_files => format!("{} {} 组", self.mode.label(), self.selected.len()),
+            _ => format!("{} {} 张", self.mode.label(), self.selected.len()),
+        };
+
+        let footer_sub_text = if active_progress.is_some() {
+            "写入期间请勿拔出存储卡，完成后可在主工作区按 Ctrl+Z 撤销".to_string()
+        } else {
+            notice.text
+        };
+        let footer_sub_color = if active_progress.is_some() {
+            muted
+        } else {
+            notice_color
+        };
+
+        let stats_text = if has_paired_files {
+            format!(
+                "已选 {} / {} 组  {} 个文件  {}",
+                self.selected.len(),
+                self.photos.len(),
+                self.selected_file_count,
+                format_bytes(self.selected_bytes)
+            )
+        } else {
+            format!(
+                "已选 {} / {} 张  {}",
+                self.selected.len(),
+                self.photos.len(),
+                format_bytes(self.selected_bytes)
+            )
+        };
+
+        v_flex()
+            .w_full()
+            .flex_shrink_0()
+            .bg(theme.sidebar)
+            // 执行中固定进度条带（永不滚出视口）
+            .when_some(active_progress, |el, (progress, cancelling)| {
+                el.child(self.render_progress_strip(progress, cancelling, cx))
+            })
+            // 移动二次确认警示条
+            .when(confirm_move, |el| {
+                el.child(
+                    h_flex()
+                        .w_full()
+                        .px_4()
+                        .py_2p5()
+                        .gap_3()
+                        .items_center()
+                        .bg(warning.opacity(0.12))
+                        .border_t_1()
+                        .border_color(warning.opacity(0.35))
+                        .child(
+                            Icon::new(SharedIconName::TriangleAlert)
+                                .size(px(15.))
+                                .text_color(warning),
+                        )
+                        .child(div().flex_1().min_w_0().text_xs().text_color(fg).child(
+                            format!(
+                                "确认移动勾选的 {} 组照片（{} 个文件）？成功后源文件将离开来源位置。",
+                                self.selected.len(),
+                                self.selected_file_count
+                            ),
+                        ))
+                        .child(
+                            Button::new("import-back-from-confirm")
+                                .small()
+                                .ghost()
+                                .label("返回")
+                                .on_click(cx.listener(|s, _, window, cx| {
+                                    s.cancel_move_confirm(cx);
+                                    s.focus_grid(window, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("import-confirm-move")
+                                .small()
+                                .danger()
+                                .label("确认移动")
+                                .on_click(cx.listener(|s, _, _, cx| s.confirm_move(cx))),
+                        ),
+                )
+            })
+            // 底部主 Footer（单行等宽统计 + 单槽提示 + 操作按钮，无冗余关闭按钮）
+            .child(
+                h_flex()
+                    .w_full()
+                    .min_h(px(54.))
+                    .items_center()
+                    .px_4()
+                    .py_2()
+                    .gap_3()
+                    .border_t_1()
+                    .border_color(border)
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .font_family(mono)
+                                    .text_xs()
+                                    .font_medium()
+                                    .text_color(fg)
+                                    .truncate()
+                                    .child(stats_text),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(footer_sub_color)
+                                    .truncate()
+                                    .child(footer_sub_text),
+                            ),
+                    )
+                    .when(can_open_target, |el| {
+                        el.child(
+                            Button::new("import-open-target")
+                                .small()
+                                .secondary()
+                                .icon(SharedIconName::FolderOpen)
+                                .label("打开目标")
+                                .on_click(cx.listener(|s, _, window, cx| {
+                                    s.open_completed_destination(window, cx);
+                                })),
+                        )
+                    })
+                    .child(
+                        Button::new("import-submit")
+                            .small()
+                            .primary()
+                            .label(submit_label)
+                            .disabled(!self.can_submit(cx))
+                            .on_click(cx.listener(|s, _, window, cx| s.submit(window, cx))),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_progress_strip(
+        &self,
+        progress: &ImportProgressView,
+        cancelling: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme();
+        let border = theme.border;
+        let fg = theme.foreground;
+        let muted = theme.muted_foreground;
+        let warning = theme.warning;
+        let mono = theme.mono_font_family.clone();
+        let pct = progress.percent();
+
+        let mut metrics = vec![
+            format!("{} / {}", progress.done_files, progress.total_files),
+            format!(
+                "{} / {}",
+                format_bytes(progress.done_bytes),
+                format_bytes(progress.total_bytes)
+            ),
+            format!("{pct:.0}%"),
+        ];
+        if let Some(speed) = format_speed(progress.speed_bps) {
+            metrics.push(speed);
+        }
+        if let Some(eta) = format_eta(progress.eta_secs) {
+            metrics.push(eta);
+        }
+
+        let current_label = if cancelling {
+            "正在安全停止，等待当前文件落盘…".to_string()
+        } else if progress.current_file.is_empty() {
+            format!("正在{}照片…", self.mode.label())
+        } else {
+            format!("正在{} {}", self.mode.label(), progress.current_file)
+        };
+
+        v_flex()
+            .id("import-progress-strip")
+            .test_support()
+            .w_full()
+            .flex_shrink_0()
+            .px_4()
+            .py_2()
+            .gap_1p5()
+            .bg(theme.popover)
+            .border_t_1()
+            .border_color(border)
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_xs()
+                            .text_color(if cancelling { warning } else { fg })
+                            .child(current_label),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_shrink_0()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .font_family(mono)
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child(metrics.join("  ")),
+                            )
+                            .child(
+                                Button::new("import-cancel")
+                                    .xsmall()
+                                    .secondary()
+                                    .disabled(cancelling)
+                                    .label(if cancelling { "正在停止…" } else { "停止" })
+                                    .on_click(cx.listener(|s, _, _, cx| s.cancel_import(cx))),
+                            ),
+                    ),
+            )
+            .child(Progress::new("import-progress").value(pct))
+            .into_any_element()
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::review_grid_metrics;
+    use super::{
+        GRID_GAP, GRID_PAD_X, fit_in_rect, fit_thumbnail, format_eta, format_speed,
+        import_thumbnail_edge,
+    };
 
-    /// 审阅网格必须**正好填满**可用宽度（列数 × 边长 + 间距 == 可用宽 − 容器 padding）。
-    ///
-    /// 钉的是「可用宽度公式」与「列数/边长公式」同步：2026-09-25 把左栏来源合并成顶部
-    /// 来源条时，available 里就得去掉 LEFT_COL_W——两边任一处忘了改，网格要么露一大片白、
-    /// 要么溢出被裁。以后再加/减一列（右栏改宽、来源挪回左栏）同样先撞这条。
     #[test]
-    fn test_review_grid_fills_available_width() {
-        for dialog_width in [900.0f32, 1000.0, 1120.0, 1240.0, 1352.0, 1600.0] {
-            let (cols, edge) = review_grid_metrics(dialog_width);
-            let inner = dialog_width - super::RIGHT_COL_W - super::MIDDLE_PAD - 16.0;
-            let gaps = cols.saturating_sub(1) as f32 * 8.0;
-            let used = cols as f32 * edge + gaps;
+    fn test_fit_thumbnail_keeps_ratio_and_stays_inside_preview() {
+        for size in [(320, 240), (240, 320), (480, 240), (100, 100)] {
+            let (width, height) = fit_thumbnail(373.0, size);
             assert!(
-                (used - inner).abs() < 0.51,
-                "弹窗宽 {dialog_width}: {cols} 列 × {edge} + {gaps} 间距 = {used}，可用 {inner}"
+                width <= 373.0 + 0.01 && height <= 373.0 + 0.01,
+                "{size:?} 超出预览区"
             );
-            assert!(cols >= 2, "两列是最小可读密度（宽 {dialog_width}）");
+            assert!(
+                (width - 373.0).abs() < 0.01 || (height - 373.0).abs() < 0.01,
+                "{size:?} 没铺满"
+            );
+            assert!(
+                (width / height - size.0 as f32 / size.1 as f32).abs() < 0.001,
+                "{size:?} 比例不保"
+            );
         }
+    }
+
+    #[test]
+    fn test_fit_in_rect_covers_portrait_landscape_and_degenerate_viewports() {
+        // 宽屏舞台放竖图：高贴满 500，宽按 2:3 缩放为 333.33
+        let (w, h) = fit_in_rect((800.0, 500.0), (2000, 3000));
+        assert!((h - 500.0).abs() < 0.01);
+        assert!((w - 500.0 * 2.0 / 3.0).abs() < 0.05);
+        assert!(w <= 800.0);
+
+        // 窄舞台放超宽图：宽贴满 600，高按 2:1 缩放为 300
+        let (w, h) = fit_in_rect((600.0, 500.0), (4000, 2000));
+        assert!((w - 600.0).abs() < 0.01);
+        assert!((h - 300.0).abs() < 0.01);
+
+        // 零或负尺寸安全兜底
+        assert_eq!(fit_in_rect((0.0, 500.0), (320, 240)), (1.0, 1.0));
+        assert_eq!(fit_in_rect((800.0, -1.0), (320, 240)), (1.0, 1.0));
+    }
+
+    #[test]
+    fn test_import_thumbnail_edge_fits_viewport_across_columns() {
+        for viewport in [400.0, 780.0, 950.0, 1500.0] {
+            for columns in 2..=6 {
+                let edge = import_thumbnail_edge(viewport, columns);
+                let total_row =
+                    edge * columns as f32 + (columns - 1) as f32 * GRID_GAP + GRID_PAD_X * 2.0;
+                assert!(
+                    total_row <= viewport + 0.01,
+                    "总宽不应超出视口：{total_row} > {viewport}"
+                );
+                assert!(
+                    viewport - total_row <= columns as f32 + 0.01,
+                    "地板舍入损耗应小于列数：{total_row} vs {viewport}"
+                );
+            }
+        }
+        assert!(import_thumbnail_edge(1500.0, 4) > import_thumbnail_edge(780.0, 4));
+        assert!(import_thumbnail_edge(950.0, 3) > import_thumbnail_edge(950.0, 5));
+    }
+
+    #[test]
+    fn test_import_thumbnail_edge_unlaid_out_viewport_is_positive() {
+        assert_eq!(import_thumbnail_edge(0.0, 4), 1.0);
+        assert_eq!(import_thumbnail_edge(10.0, 4), 1.0);
+    }
+
+    #[test]
+    fn test_format_speed_and_eta_helpers() {
+        assert_eq!(format_speed(0.0), None);
+        assert_eq!(format_speed(500.0), None);
+        assert_eq!(format_speed(52.5 * 1024.0 * 1024.0).as_deref(), Some("52.5 MB/s"));
+        assert_eq!(format_eta(None), None);
+        assert_eq!(format_eta(Some(18)).as_deref(), Some("剩余约 18 秒"));
+        assert_eq!(format_eta(Some(125)).as_deref(), Some("剩余约 2 分 05 秒"));
+        assert_eq!(format_eta(Some(3665)).as_deref(), Some("剩余约 1 时 01 分"));
     }
 }

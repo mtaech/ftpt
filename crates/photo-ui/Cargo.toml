@@ -8,7 +8,7 @@ name = "ftpt"
 path = "src/main.rs"
 
 [dependencies]
-gpui-kit = "0.6.1"
+gpui-kit = "0.12.0"
 photo-domain = { path = "../photo-domain" }
 photo-engine = { path = "../photo-engine" }
 photo-config = { path = "../photo-config" }
@@ -45,4 +45,4 @@ x11rb = "0.13"
 # 无头冒烟读 a11y 语义要用 gpui-base 的观察点（ElementSnapshot 能读 role /
 # aria_label / selected），它由 gpui-kit 的 test-support 特性开启。
 # dev-dependencies 的特性只在测试/示例构建里生效，正常 cargo build 不带它。
-gpui-kit = { version = "0.6.1", features = ["test-support"] }
+gpui-kit = { version = "0.12.0", features = ["test-support"] }

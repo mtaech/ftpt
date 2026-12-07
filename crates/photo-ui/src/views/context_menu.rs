@@ -129,9 +129,9 @@ pub fn render_photo_context_menu(
                 .w(px(MENU_W))
                 .h(px(height))
                 .bg(cx.theme().popover)
-                .rounded(px(10.))
+                .rounded(cx.theme().radius_lg)
                 .border_1()
-                .border_color(cx.theme().border.opacity(0.7))
+                .border_color(cx.theme().border)
                 .shadow(crate::theme::overlay_shadow())
                 .overflow_hidden()
                 .child(h_flex().size_full().child(

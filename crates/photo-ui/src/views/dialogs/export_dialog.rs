@@ -1,6 +1,6 @@
 //! 导出对话框（对应手册 §9.10 与 §10.6）。
 //!
-//! 三态（与导入弹窗同一套「不可关闭的进度」规格）：
+//! 三态（「不可关闭的进度」规格）：
 //! 1. **参数态**：预设 + 目标目录 + 长边 + JPEG 质量滑杆 + 命名模板（实时预览第一张）；
 //! 2. **进度态**：`n/m · 当前文件` + 细进度条 + 取消（进行中不可关闭）；
 //! 3. **结果态**：成功 / 失败计数 + 逐文件失败原因（**真实错误**，不再只报成功）。
@@ -49,9 +49,9 @@ pub fn render_export_dialog(
                 .w(px(560.))
                 .h(px(560.))
                 .bg(cx.theme().sidebar)
-                .rounded(px(20.))
+                .rounded(cx.theme().radius_lg)
                 .border_1()
-                .border_color(cx.theme().border.opacity(0.6))
+                .border_color(cx.theme().border)
                 .shadow(crate::theme::overlay_shadow())
                 .overflow_hidden()
                 // ── 顶栏 ──
@@ -110,18 +110,16 @@ pub fn render_export_dialog(
         )
 }
 
-/// 小号卡片容器（与导入弹窗同一规格）。
+/// 小号卡片容器。
 fn card(cx: &mut Context<AppState>) -> gpui_kit::Div {
-    let shadow = crate::theme::panel_card_shadow(cx);
     v_flex()
         .w_full()
         .p_3()
         .gap_2()
-        .rounded(px(12.))
+        .rounded(cx.theme().radius)
         .border_1()
-        .border_color(cx.theme().border.opacity(0.6))
+        .border_color(cx.theme().border)
         .bg(cx.theme().popover)
-        .shadow(shadow)
 }
 
 /// 卡片小标题。
@@ -320,10 +318,10 @@ fn render_controls(state: &AppState, cx: &mut Context<AppState>) -> AnyElement {
                         div()
                             .px_1p5()
                             .py_0p5()
-                            .rounded(px(6.))
+                            .rounded(cx.theme().radius)
                             .bg(cx.theme().muted.opacity(0.7))
                             .font_family(cx.theme().mono_font_family.clone())
-                            .text_size(px(11.))
+                            .text_xs()
                             .text_color(cx.theme().primary)
                             .child(draft.quality_label()),
                     )
@@ -360,7 +358,7 @@ fn render_controls(state: &AppState, cx: &mut Context<AppState>) -> AnyElement {
                 div()
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
-                    .child("占位符：{name} 原名 · {species} 物种 · {date} 拍摄日期 · {seq} 序号 · {camera} 机型"),
+                    .child("占位符：{name} 原名 / {species} 物种 / {date} 拍摄日期 / {seq} 序号 / {camera} 机型"),
             ),
     );
 
@@ -413,13 +411,13 @@ fn render_progress(state: &AppState, cx: &mut Context<AppState>) -> AnyElement {
         .child(
             div()
                 .w(px(BAR_W))
-                .h(px(6.))
-                .rounded_full()
+                .h(px(4.))
+                .rounded(px(2.))
                 .bg(cx.theme().border)
                 .child(
                     div()
                         .h_full()
-                        .rounded_full()
+                        .rounded(px(2.))
                         .bg(cx.theme().primary)
                         .w(px(BAR_W * ratio)),
                 ),
@@ -468,7 +466,7 @@ fn render_results(state: &AppState, cx: &mut Context<AppState>) -> AnyElement {
             div()
                 .text_xs()
                 .text_color(cx.theme().foreground)
-                .child(format!("成功 {success} 张 · 失败 {failed} 张 → {dest}")),
+                .child(format!("成功 {success} 张，失败 {failed} 张 → {dest}")),
         );
 
     if failed > 0 {

@@ -16,12 +16,13 @@ use gpui_kit::component::{
     input::Input,
     select::Select,
     tag::Tag,
+    switch::Switch,
     v_flex,
 };
 use gpui_kit::{
     App, Axis, Context, Entity, IntoElement, SharedString, Window, div, prelude::*, px,
 };
-use photo_config::{DetectionSource, StackMode};
+use photo_config::{DetectionSource, StackMode, TileDetectionMode, ViewingBackground};
 
 use crate::state::AppState;
 pub use crate::state::SettingsTab;
@@ -73,19 +74,19 @@ pub fn render_settings_dialog(
         .child(
             // 弹窗本体 (现代化圆角卡片)
             v_flex()
-                .w(px(960.))
-                .h(px(660.))
+                .w(px(920.))
+                .h(px(640.))
                 .bg(cx.theme().sidebar)
-                .rounded(px(16.))
+                .rounded(cx.theme().radius_lg)
                 .border_1()
-                .border_color(cx.theme().border.opacity(0.8))
+                .border_color(cx.theme().border)
                 .shadow(crate::theme::overlay_shadow())
                 .overflow_hidden()
                 // ── 弹窗顶栏 ──
                 .child(
                     h_flex()
                         .w_full()
-                        .h(px(46.))
+                        .h(px(42.))
                         .items_center()
                         .justify_between()
                         .px_4()
@@ -98,7 +99,7 @@ pub fn render_settings_dialog(
                                 .gap_2()
                                 .child(
                                     Icon::new(IconName::Settings)
-                                        .size(px(17.))
+                                        .size(px(16.))
                                         .text_color(cx.theme().primary),
                                 )
                                 .child(
@@ -107,11 +108,6 @@ pub fn render_settings_dialog(
                                         .text_sm()
                                         .text_color(cx.theme().foreground)
                                         .child("偏好设置"),
-                                )
-                                .child(
-                                    Tag::secondary()
-                                        .small()
-                                        .child("Preferences"),
                                 ),
                         )
                         .child(
@@ -120,8 +116,11 @@ pub fn render_settings_dialog(
                                 .small()
                                 .icon(IconName::Close)
                                 .tooltip("关闭 (Esc)")
-                                .on_click(cx.listener(|state, _, _, cx| {
+                                .on_click(cx.listener(|state, _, window, cx| {
                                     state.active_dialog = None;
+                                    if let Some(focus) = state.focus_handle.clone() {
+                                        window.on_next_frame(move |window, cx| focus.focus(window, cx));
+                                    }
                                     cx.notify();
                                 })),
                         ),
@@ -142,6 +141,53 @@ pub fn render_settings_dialog(
 // 页面 1：通用与外观
 // ─────────────────────────────────────────────────────────────────────────────
 
+fn build_culling_group(app: &Entity<AppState>) -> SettingGroup {
+    SettingGroup::new().title("浏览与筛片").items(vec![
+        SettingItem::new(
+            "标记后自动下一张",
+            SettingField::render({
+                let app = app.clone();
+                move |options: &RenderOptions, _window: &mut Window, cx: &mut App| {
+                    let checked = app.read(cx).app_config.auto_advance_after_mark;
+                    let app = app.clone();
+                    Switch::new("auto-advance-after-mark")
+                        .accessibility_label("标记后自动下一张")
+                        .with_size(options.size())
+                        .checked(checked)
+                        .on_change(move |value, _window, cx| {
+                            app.update(cx, |state, cx| {
+                                state.set_auto_advance_after_mark(*value, cx)
+                            })
+                        })
+                }
+            }),
+        )
+        .description("仅预览单选，按堆叠组前进；清除标记和多选不前进")
+        .keywords(["筛片", "评分", "自动", "前进", "advance"]),
+        SettingItem::new(
+            "记住浏览位置",
+            SettingField::render({
+                let app = app.clone();
+                move |options: &RenderOptions, _window: &mut Window, cx: &mut App| {
+                    let checked = app.read(cx).app_config.remember_browse_position;
+                    let app = app.clone();
+                    Switch::new("remember-browse-position")
+                        .accessibility_label("记住浏览位置")
+                        .with_size(options.size())
+                        .checked(checked)
+                        .on_change(move |value, _window, cx| {
+                            app.update(cx, |state, cx| {
+                                state.set_remember_browse_position(*value, cx)
+                            })
+                        })
+                }
+            }),
+        )
+        .description("恢复各目录的照片、视图和子目录范围；关闭后清除位置记录")
+        .keywords(["浏览", "位置", "恢复", "进度", "resume"]),
+    ])
+}
+
 fn build_general_page(
     app: &Entity<AppState>,
     state: &AppState,
@@ -154,11 +200,12 @@ fn build_general_page(
         .description("自定义应用外观主题、照片网格布局与文件扫描方式")
         .default_open(true)
         .resettable(false)
+        .group(build_culling_group(app))
         // ── 分组 1：界面风格与主题色 ──
         .group(
             SettingGroup::new()
                 .title("外观与主题")
-                .description("界面明暗对比度与 Material You 动态调色板")
+                .description("界面明暗对比度与强调色配置")
                 .items(vec![
                     SettingItem::new(
                         "深色模式",
@@ -231,11 +278,11 @@ fn build_general_page(
                                             })
                                             .child(
                                                 div()
-                                                    .size(px(28.))
-                                                    .rounded_full()
+                                                    .size(px(26.))
+                                                    .rounded(cx.theme().radius)
                                                     .bg(swatch)
                                                     .border_2()
-                                                    .border_color(if selected { primary } else { border.opacity(0.4) })
+                                                    .border_color(if selected { primary } else { border.opacity(0.6) })
                                                     .flex()
                                                     .items_center()
                                                     .justify_center()
@@ -250,7 +297,7 @@ fn build_general_page(
                                             )
                                             .child(
                                                 div()
-                                                    .text_size(px(10.))
+                                                    .text_xs()
                                                     .font_medium()
                                                     .text_color(if selected { foreground } else { muted })
                                                     .child(preset.name),
@@ -260,7 +307,7 @@ fn build_general_page(
                         }),
                     )
                     .layout(Axis::Vertical)
-                    .description("基于 Material You 色彩算法预设的协调色彩种子")
+                    .description("表面保持纯中性灰阶，强调色仅作用于焦点与激活状态")
                     .keywords(["主题色", "调色板", "颜色", "色彩", "palette", "accent", "color"]),
 
                     SettingItem::new(
@@ -404,6 +451,53 @@ fn build_general_page(
                     .layout(Axis::Vertical)
                     .description("聚类模式下堆叠组底部提供格式徽标，可用 Q / E 键或点击直达激活特定文件")
                     .keywords(["堆叠", "连拍", "同名合并", "RAW", "JPG", "聚类", "stack", "cluster"]),
+
+                    SettingItem::new(
+                        "观片背景",
+                        SettingField::render({
+                            let app = app.clone();
+                            move |options: &RenderOptions, _window: &mut Window, cx: &mut App| {
+                                let current = app.read(cx).app_config.viewing_background;
+                                let choices = [
+                                    (ViewingBackground::FollowTheme, "跟随主题"),
+                                    (ViewingBackground::Black, "纯黑"),
+                                    (ViewingBackground::Charcoal, "深炭灰"),
+                                    (ViewingBackground::MidGray, "中灰"),
+                                    (ViewingBackground::Gray18, "18% 灰"),
+                                ];
+                                h_flex()
+                                    .gap_1()
+                                    .p_0p5()
+                                    .rounded_lg()
+                                    .bg(cx.theme().muted.opacity(0.35))
+                                    .border_1()
+                                    .border_color(cx.theme().border.opacity(0.5))
+                                    .children(choices.map(|(bg, label)| {
+                                        let is_active = bg == current;
+                                        let app = app.clone();
+                                        Button::new(format!("viewing-bg-{label}"))
+                                            .small()
+                                            .with_size(options.size())
+                                            .when(is_active, |b| b.secondary())
+                                            .when(!is_active, |b| b.ghost())
+                                            .label(label)
+                                            .on_click(move |_, _, cx| {
+                                                app.update(cx, |state, cx| {
+                                                    state.set_viewing_background(bg, cx);
+                                                });
+                                            })
+                                    }))
+                            }
+                        }),
+                    )
+                    .layout(Axis::Vertical)
+                    .description(
+                        "默认跟随当前明暗主题；需要看高光或对曝光时可手动切换纯黑 / 深炭灰 / 中灰 / 18% 灰",
+                    )
+                    .keywords([
+                        "观片", "背景", "底色", "跟随", "主题", "18%", "中性灰", "高光", "曝光",
+                        "auto", "follow", "theme", "canvas", "background",
+                    ]),
                 ]),
         )
         // ── 分组 3：目录扫描 ──
@@ -448,6 +542,44 @@ fn build_general_page(
                     )
                     .description("开启后递归扫描当前文件夹及其所有嵌套子文件夹中的照片，关闭时仅扫描当前单层")
                     .keywords(["子目录", "递归", "扫描", "文件夹", "subdirectories", "scan"]),
+                    SettingItem::new(
+                        "可移动设备上跳过 RAW",
+                        SettingField::switch(
+                            {
+                                let app = app.clone();
+                                move |cx: &App| app.read(cx).app_config.skip_raw_on_removable
+                            },
+                            {
+                                let app = app.clone();
+                                move |val: bool, cx: &mut App| {
+                                    app.update(cx, |state, cx| {
+                                        state.app_config.skip_raw_on_removable = val;
+                                        state.save_config();
+                                        // 立刻按新值重扫当前视图（沿用视图的递归模式，不读配置默认值）
+                                        if let Some(dir) = state.current_dir.clone() {
+                                            let recursive = state.scan_recursive;
+                                            let entity = cx.entity().clone();
+                                            crate::state::engine_ops::defer_entity_action(
+                                                cx,
+                                                entity,
+                                                move |entity, cx| {
+                                                    crate::state::engine_ops::start_scan(
+                                                        entity, dir, recursive, cx,
+                                                    );
+                                                },
+                                            );
+                                        }
+                                        cx.notify();
+                                    });
+                                }
+                            },
+                        )
+                        .default_value(true),
+                    )
+                    .description(
+                        "SD 卡 / CF / CFexpress / 读卡器等可移动设备上打开目录时默认不扫描 RAW，只浏览 JPG（卡上 RAW 解码与缩略图很慢，且多只是 JPG 的备份）；固定盘不受影响",
+                    )
+                    .keywords(["RAW", "SD卡", "CF", "CFexpress", "读卡器", "跳过", "removable", "card", "jpg"]),
                 ]),
         )
 }
@@ -586,9 +718,9 @@ fn build_typography_page(
                                 .p_4()
                                 .gap_3()
                                 .bg(bg)
-                                .rounded(px(10.))
+                                .rounded(cx.theme().radius)
                                 .border_1()
-                                .border_color(border.opacity(0.6))
+                                .border_color(border)
                                 .font_family(font_family_sh)
                                 .child(
                                     h_flex()
@@ -611,7 +743,7 @@ fn build_typography_page(
                                             div()
                                                 .text_xs()
                                                 .text_color(muted)
-                                                .child("Material 3 字体排印标尺"),
+                                                .child("字体排印标尺"),
                                         ),
                                 )
                                 .child(
@@ -620,7 +752,7 @@ fn build_typography_page(
                                         .gap_3()
                                         .child(
                                             div()
-                                                .text_size(px(28.))
+                                                .text_2xl()
                                                 .font_bold()
                                                 .text_color(fg)
                                                 .child("永"),
@@ -630,7 +762,7 @@ fn build_typography_page(
                                                 .text_base()
                                                 .font_semibold()
                                                 .text_color(fg)
-                                                .child("红嘴蓝鹊在苍翠枝头欢快啼鸣 · 鸟羽光泽明暗分明"),
+                                                .child("红嘴蓝鹊在苍翠枝头啼鸣，鸟羽光泽明暗分明"),
                                         ),
                                 )
                                 .child(
@@ -645,7 +777,7 @@ fn build_typography_page(
                                         .gap_3()
                                         .py_1p5()
                                         .px_2p5()
-                                        .rounded(px(6.))
+                                        .rounded(cx.theme().radius)
                                         .bg(cx.theme().background.opacity(0.6))
                                         .child(
                                             div()
@@ -659,7 +791,7 @@ fn build_typography_page(
                                                 .text_xs()
                                                 .font_medium()
                                                 .text_color(fg)
-                                                .child("1/2000s  ·  f/2.8  ·  ISO 400  ·  400mm  ·  +0.7 EV"),
+                                                .child("1/2000s / f/2.8 / ISO 400 / 400mm / +0.7 EV"),
                                         )
                                         .child(
                                             div()
@@ -752,8 +884,356 @@ fn build_recognition_page(app: &Entity<AppState>) -> SettingPage {
                         }),
                     )
                     .layout(Axis::Vertical)
-                    .description("设置后识别候选只保留「该省有出现记录」的鸟种：本地没有的鸟不会再被推荐。非鸟标签与分布数据缺失的鸟种恒不过滤；拍摄地不在该省（出差/旅行）时请切回全国。地区在下次识别时生效（会释放常驻识别器重装，约 1-2 秒）")
+                    .description("设置后识别候选只保留「该省有出现记录」的鸟种：本地没有的鸟不会再被推荐。非鸟标签与分布数据缺失的鸟种恒不过滤；拍摄地不在该省（出差/旅行）时请切回全国。切换地区即时生效，无需重新加载模型")
                     .keywords(["识别", "地区", "省份", "分布", "地理", "region", "province", "鸟"]),
+
+                    SettingItem::new(
+                        "群鸟切片检测",
+                        SettingField::render({
+                            let app = app.clone();
+                            move |options: &RenderOptions, _window: &mut Window, cx: &mut App| {
+                                let current = app.read(cx).app_config.tile_detection;
+                                let modes = [
+                                    (TileDetectionMode::Auto, "自动"),
+                                    (TileDetectionMode::Always, "始终"),
+                                    (TileDetectionMode::Off, "关闭"),
+                                ];
+                                h_flex()
+                                    .flex_wrap()
+                                    .gap_1()
+                                    .p_0p5()
+                                    .rounded(cx.theme().radius)
+                                    .bg(cx.theme().muted.opacity(0.35))
+                                    .border(px(0.5))
+                                    .border_color(cx.theme().border.opacity(0.6))
+                                    .children(modes.map(|(mode, label)| {
+                                        let is_active = mode == current;
+                                        let app = app.clone();
+                                        Button::new(format!("tile-det-{mode:?}"))
+                                            .small()
+                                            .with_size(options.size())
+                                            .when(is_active, |b| b.secondary())
+                                            .when(!is_active, |b| b.ghost())
+                                            .label(label)
+                                            .on_click(move |_, _, cx| {
+                                                app.update(cx, |state, cx| {
+                                                    state.app_config.tile_detection = mode;
+                                                    state.save_config();
+                                                    cx.notify();
+                                                });
+                                            })
+                                    }))
+                            }
+                        }),
+                    )
+                    .layout(Axis::Vertical)
+                    .description("自动模式仅在多主体、小目标或大图时切片，单鸟照不增加耗时")
+                    .keywords(["群鸟", "切片", "检测", "tile", "flock", "自动", "始终", "关闭"]),
+
+                    SettingItem::new(
+                        "自动识别主体上限",
+                        SettingField::render({
+                            let app = app.clone();
+                            move |options: &RenderOptions, _window: &mut Window, cx: &mut App| {
+                                let current = app.read(cx).app_config.recognition_max_subjects;
+                                let app_dec = app.clone();
+                                let app_inc = app.clone();
+                                h_flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        h_flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .p_0p5()
+                                            .rounded(cx.theme().radius)
+                                            .bg(cx.theme().muted.opacity(0.35))
+                                            .border(px(0.5))
+                                            .border_color(cx.theme().border.opacity(0.6))
+                                            .child(
+                                                Button::new("max-subjects-dec")
+                                                    .small()
+                                                    .ghost()
+                                                    .with_size(options.size())
+                                                    .disabled(current <= 1)
+                                                    .label("-")
+                                                    .on_click(move |_, _, cx| {
+                                                        app_dec.update(cx, |state, cx| {
+                                                            state.app_config.recognition_max_subjects =
+                                                                state.app_config.recognition_max_subjects
+                                                                    .saturating_sub(1)
+                                                                    .clamp(1, 64);
+                                                            state.save_config();
+                                                            cx.notify();
+                                                        });
+                                                    }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .min_w(px(48.))
+                                                    .text_center()
+                                                    .text_xs()
+                                                    .font_medium()
+                                                    .text_color(cx.theme().foreground)
+                                                    .child(format!("{current} 只")),
+                                            )
+                                            .child(
+                                                Button::new("max-subjects-inc")
+                                                    .small()
+                                                    .ghost()
+                                                    .with_size(options.size())
+                                                    .disabled(current >= 64)
+                                                    .label("+")
+                                                    .on_click(move |_, _, cx| {
+                                                        app_inc.update(cx, |state, cx| {
+                                                            state.app_config.recognition_max_subjects =
+                                                                (state.app_config.recognition_max_subjects + 1)
+                                                                    .clamp(1, 64);
+                                                            state.save_config();
+                                                            cx.notify();
+                                                        });
+                                                    }),
+                                            ),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .flex_wrap()
+                                            .gap_1()
+                                            .children([4usize, 8, 16, 32, 64].map(|preset| {
+                                                let active = current == preset;
+                                                let app = app.clone();
+                                                Button::new(format!("max-subjects-{preset}"))
+                                                    .small()
+                                                    .with_size(options.size())
+                                                    .when(active, |b| b.secondary())
+                                                    .when(!active, |b| b.ghost())
+                                                    .label(format!("{preset}"))
+                                                    .on_click(move |_, _, cx| {
+                                                        app.update(cx, |state, cx| {
+                                                            state.app_config.recognition_max_subjects =
+                                                                preset;
+                                                            state.save_config();
+                                                            cx.notify();
+                                                        });
+                                                    })
+                                            })),
+                                    )
+                            }
+                        }),
+                    )
+                    .layout(Axis::Vertical)
+                    .description("单张整图上限（1–64）；切片触发时本轮放宽至 32")
+                    .keywords(["主体", "上限", "数量", "群鸟", "max", "subjects"]),
+
+                    SettingItem::new(
+                        "复核相似度阈值",
+                        SettingField::render({
+                            let app = app.clone();
+                            move |options: &RenderOptions, _window: &mut Window, cx: &mut App| {
+                                let current = app.read(cx).app_config.recognition_review_threshold;
+                                let app_dec = app.clone();
+                                let app_inc = app.clone();
+                                h_flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        h_flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .p_0p5()
+                                            .rounded(cx.theme().radius)
+                                            .bg(cx.theme().muted.opacity(0.35))
+                                            .border(px(0.5))
+                                            .border_color(cx.theme().border.opacity(0.6))
+                                            .child(
+                                                Button::new("review-thresh-dec")
+                                                    .small()
+                                                    .ghost()
+                                                    .with_size(options.size())
+                                                    .disabled(current <= 0.0)
+                                                    .label("-")
+                                                    .on_click(move |_, _, cx| {
+                                                        app_dec.update(cx, |state, cx| {
+                                                            let next = (state.app_config.recognition_review_threshold - 5.0)
+                                                                .clamp(0.0, 100.0);
+                                                            state.app_config.recognition_review_threshold = next;
+                                                            state.criteria.review_threshold = next;
+                                                            state.recompute_pipeline();
+                                                            state.save_config();
+                                                            cx.notify();
+                                                        });
+                                                    }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .min_w(px(48.))
+                                                    .text_center()
+                                                    .text_xs()
+                                                    .font_medium()
+                                                    .text_color(cx.theme().foreground)
+                                                    .child(format!("{current:.0}%")),
+                                            )
+                                            .child(
+                                                Button::new("review-thresh-inc")
+                                                    .small()
+                                                    .ghost()
+                                                    .with_size(options.size())
+                                                    .disabled(current >= 100.0)
+                                                    .label("+")
+                                                    .on_click(move |_, _, cx| {
+                                                        app_inc.update(cx, |state, cx| {
+                                                            let next = (state.app_config.recognition_review_threshold + 5.0)
+                                                                .clamp(0.0, 100.0);
+                                                            state.app_config.recognition_review_threshold = next;
+                                                            state.criteria.review_threshold = next;
+                                                            state.recompute_pipeline();
+                                                            state.save_config();
+                                                            cx.notify();
+                                                        });
+                                                    }),
+                                            ),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .flex_wrap()
+                                            .gap_1()
+                                            .children([30.0f32, 40.0, 50.0, 60.0, 70.0].map(|preset| {
+                                                let active = (current - preset).abs() < 0.05;
+                                                let app = app.clone();
+                                                Button::new(format!("review-thresh-{preset:.0}"))
+                                                    .small()
+                                                    .with_size(options.size())
+                                                    .when(active, |b| b.secondary())
+                                                    .when(!active, |b| b.ghost())
+                                                    .label(format!("{preset:.0}%"))
+                                                    .on_click(move |_, _, cx| {
+                                                        app.update(cx, |state, cx| {
+                                                            state.app_config.recognition_review_threshold = preset;
+                                                            state.criteria.review_threshold = preset;
+                                                            state.recompute_pipeline();
+                                                            state.save_config();
+                                                            cx.notify();
+                                                        });
+                                                    })
+                                            })),
+                                    )
+                            }
+                        }),
+                    )
+                    .layout(Axis::Vertical)
+                    .description("未确认主体相似度低于此值时进入待复核队列（即时生效）")
+                    .keywords(["复核", "校核", "相似度", "阈值", "review", "threshold", "confidence"]),
+
+                    SettingItem::new(
+                        "复核间隔阈值",
+                        SettingField::render({
+                            let app = app.clone();
+                            move |options: &RenderOptions, _window: &mut Window, cx: &mut App| {
+                                let current =
+                                    app.read(cx).app_config.recognition_review_gap_threshold;
+                                let app_dec = app.clone();
+                                let app_inc = app.clone();
+                                h_flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        h_flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .p_0p5()
+                                            .rounded(cx.theme().radius)
+                                            .bg(cx.theme().muted.opacity(0.35))
+                                            .border(px(0.5))
+                                            .border_color(cx.theme().border.opacity(0.6))
+                                            .child(
+                                                Button::new("review-gap-dec")
+                                                    .small()
+                                                    .ghost()
+                                                    .with_size(options.size())
+                                                    .disabled(current <= 0.0)
+                                                    .label("-")
+                                                    .on_click(move |_, _, cx| {
+                                                        app_dec.update(cx, |state, cx| {
+                                                            let next = (state.app_config.recognition_review_gap_threshold - 1.0)
+                                                                .clamp(0.0, 100.0);
+                                                            state.app_config.recognition_review_gap_threshold = next;
+                                                            state.criteria.review_gap_threshold = next;
+                                                            state.recompute_pipeline();
+                                                            state.save_config();
+                                                            cx.notify();
+                                                        });
+                                                    }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .min_w(px(48.))
+                                                    .text_center()
+                                                    .text_xs()
+                                                    .font_medium()
+                                                    .text_color(cx.theme().foreground)
+                                                    .child(if current <= 0.0 {
+                                                        "关闭".to_string()
+                                                    } else {
+                                                        format!("{current:.0}%")
+                                                    }),
+                                            )
+                                            .child(
+                                                Button::new("review-gap-inc")
+                                                    .small()
+                                                    .ghost()
+                                                    .with_size(options.size())
+                                                    .disabled(current >= 100.0)
+                                                    .label("+")
+                                                    .on_click(move |_, _, cx| {
+                                                        app_inc.update(cx, |state, cx| {
+                                                            let next = (state.app_config.recognition_review_gap_threshold + 1.0)
+                                                                .clamp(0.0, 100.0);
+                                                            state.app_config.recognition_review_gap_threshold = next;
+                                                            state.criteria.review_gap_threshold = next;
+                                                            state.recompute_pipeline();
+                                                            state.save_config();
+                                                            cx.notify();
+                                                        });
+                                                    }),
+                                            ),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .flex_wrap()
+                                            .gap_1()
+                                            .children([0.0f32, 2.0, 3.0, 5.0, 10.0].map(|preset| {
+                                                let active = (current - preset).abs() < 0.05;
+                                                let app = app.clone();
+                                                Button::new(format!("review-gap-{preset:.0}"))
+                                                    .small()
+                                                    .with_size(options.size())
+                                                    .when(active, |b| b.secondary())
+                                                    .when(!active, |b| b.ghost())
+                                                    .label(if preset <= 0.0 {
+                                                        "关闭".to_string()
+                                                    } else {
+                                                        format!("{preset:.0}%")
+                                                    })
+                                                    .on_click(move |_, _, cx| {
+                                                        app.update(cx, |state, cx| {
+                                                            state.app_config.recognition_review_gap_threshold = preset;
+                                                            state.criteria.review_gap_threshold = preset;
+                                                            state.recompute_pipeline();
+                                                            state.save_config();
+                                                            cx.notify();
+                                                        });
+                                                    })
+                                            })),
+                                    )
+                            }
+                        }),
+                    )
+                    .layout(Axis::Vertical)
+                    .description("Top-1 与 Top-2 相似度差低于此值进入待复核队列（0 为关闭）")
+                    .keywords(["复核", "校核", "间隔", "冠亚军", "gap", "review", "threshold"]),
 
                 ]),
         )
@@ -846,11 +1326,13 @@ fn build_recognition_page(app: &Entity<AppState>) -> SettingPage {
                     SettingItem::new(
                         "主体检测定位网络",
                         SettingField::render(|_options, _window, _cx| {
-                            Tag::secondary().small().child("YOLOE-26s (org_det.onnx)")
+                            Tag::secondary()
+                                .small()
+                                .child("YOLOv8s-OIV7 + YOLO11s (org_det + bird_det)")
                         }),
                     )
-                    .description("轻量高效卷积神经网络，毫秒级快速提取画面主体边界框")
-                    .keywords(["YOLO", "detect", "检测", "模型"]),
+                    .description("双检测器融合：OpenImages V7 生物检测（花/虫/菌/哺乳/植物）+ 专职鸟类与哺乳动物高召回定位，等比 LetterBox 与自动切片救场")
+                    .keywords(["YOLO", "OIV7", "detect", "检测", "模型", "bird_det", "org_det"]),
 
                     SettingItem::new(
                         "物种分类网络",
@@ -864,7 +1346,7 @@ fn build_recognition_page(app: &Entity<AppState>) -> SettingPage {
                     SettingItem::new(
                         "离线物种标签包",
                         SettingField::render(|_options, _window, _cx| {
-                            Tag::secondary().small().child("data/taxon/ (93,484 类 · 含家养/外来)")
+                            Tag::secondary().small().child("data/taxon/ (93,484 类 / 含家养与外来)")
                         }),
                     )
                     .description(
@@ -1012,16 +1494,138 @@ fn build_shortcuts_page() -> SettingPage {
                         &["侧边栏", "折叠", "展开", "面板", "dock", "sidebar"],
                     ),
                     shortcut_item(
+                        "熄灯模式",
+                        "L",
+                        "淡出顶栏与侧栏，只留照片（再按一次恢复；不重排布局，画面尺寸不变）",
+                        &["熄灯", "暗房", "沉浸", "lights out", "dim", "L"],
+                    ),
+                    shortcut_item(
+                        "主体框放大居中",
+                        "Z",
+                        "把识别出的主体框放大到视口 70% 并居中（网格态先切单图；无检测框时只提示）",
+                        &["主体", "检测框", "居中", "放大", "审焦", "subject", "Z"],
+                    ),
+                    shortcut_item(
                         "重新扫描目录",
                         "F5",
                         "刷新并重新扫描当前照片目录与元数据缓存",
                         &["刷新", "重扫", "重新扫描", "rescan", "refresh", "F5"],
                     ),
                     shortcut_item(
+                        "打开导入工作区",
+                        "Ctrl+Shift+I",
+                        "打开三栏极简暗房导入窗口，支持存储卡扫描、筛选、去重与复制/移动/添加",
+                        &["导入", "存储卡", "复制", "移动", "import", "Ctrl+Shift+I"],
+                    ),
+                    shortcut_item(
                         "关闭弹窗 / 优先级取消",
                         "Esc",
                         "关闭当前设置弹窗、取消框选或退出全屏模式",
                         &["退出", "取消", "关闭", "esc", "escape"],
+                    ),
+                ]),
+        )
+        .group(
+            SettingGroup::new()
+                .title("导入工作区（ImportDialog / ImportGrid）")
+                .description("导入窗口独立键盘上下文，支持全键盘审阅、连选与四层 Esc 退出")
+                .items(vec![
+                    shortcut_item(
+                        "定位照片（网格 / 预览）",
+                        "← / → / ↑ / ↓ / Home / End",
+                        "在导入网格或单张预览中移动焦点照片，Home / End 跳转首尾",
+                        &["导入", "方向键", "导航", "定位", "import", "left", "right", "up", "down"],
+                    ),
+                    shortcut_item(
+                        "区间连选",
+                        "Shift + 方向键 / Shift + 点击",
+                        "从锚点位置连续勾选到目标照片（或点击复选角标批量勾选区间）",
+                        &["导入", "连选", "多选", "区间", "import", "Shift"],
+                    ),
+                    shortcut_item(
+                        "切换当前项勾选",
+                        "Space",
+                        "勾选或取消勾选当前聚焦的照片组（含配对 RAW 与 XMP）",
+                        &["导入", "勾选", "空格", "import", "space"],
+                    ),
+                    shortcut_item(
+                        "切换单张高清预览",
+                        "Enter / G / 双击",
+                        "在导入网格与单张高清预览之间切换，支持原比例适配与预取下一张",
+                        &["导入", "预览", "单张", "双击", "import", "Enter", "G"],
+                    ),
+                    shortcut_item(
+                        "全选 / 清空 / 反选",
+                        "Ctrl+A / Ctrl+D / Ctrl+I",
+                        "对当前筛选结果执行全选、清空或反选（仅影响可见照片）",
+                        &["导入", "全选", "清空", "反选", "import", "Ctrl+A", "Ctrl+D", "Ctrl+I"],
+                    ),
+                    shortcut_item(
+                        "执行导入 / 确认移动",
+                        "Ctrl+Enter",
+                        "按当前模式提交导入（移动模式先进入安全确认条，再按确认）",
+                        &["导入", "提交", "开始", "执行", "import", "Ctrl+Enter"],
+                    ),
+                    shortcut_item(
+                        "四层渐进退出",
+                        "Esc",
+                        "依次执行：输入框失焦回网格 / 取消移动确认 / 退出单张预览 / 取消导入或关闭窗口",
+                        &["导入", "退出", "取消", "返回", "import", "Esc"],
+                    ),
+                ]),
+        )
+        .group(
+            SettingGroup::new()
+                .title("主体校核台（SubjectReview）")
+                .description("校核面板聚焦时启用独立键位上下文，数字键不修改照片星级")
+                .items(vec![
+                    shortcut_item(
+                        "打开主体校核",
+                        "R",
+                        "打开或聚焦右侧主体校核面板",
+                        &["校核", "主体", "复核", "review", "R"],
+                    ),
+                    shortcut_item(
+                        "切换主体",
+                        "← / →",
+                        "在校核台内切换上一只或下一只主体",
+                        &["校核", "主体", "切换", "上一只", "下一只", "subject", "left", "right"],
+                    ),
+                    shortcut_item(
+                        "选定 Top-5 候选",
+                        "1–5",
+                        "直接改判为对应候选物种并标为已确认",
+                        &["校核", "候选", "改判", "top5", "1", "2", "3", "4", "5"],
+                    ),
+                    shortcut_item(
+                        "确认当前主体",
+                        "Enter",
+                        "标为已确认并跳至下一只待复核主体",
+                        &["校核", "确认", "verified", "Enter"],
+                    ),
+                    shortcut_item(
+                        "删除当前主体",
+                        "Delete",
+                        "删除误检主体（确认后支持 Ctrl+Z 撤销）",
+                        &["校核", "删除", "误检", "Delete"],
+                    ),
+                    shortcut_item(
+                        "名录搜索手定",
+                        "/",
+                        "打开名录搜索，按中文名或学名手动指定物种",
+                        &["校核", "名录", "搜索", "手定", "catalog", "/"],
+                    ),
+                    shortcut_item(
+                        "复核队列翻页",
+                        "N / P",
+                        "跳至复核队列下一张或上一张照片",
+                        &["校核", "复核队列", "下一张", "上一张", "N", "P"],
+                    ),
+                    shortcut_item(
+                        "退出校核台焦点",
+                        "Esc",
+                        "退出校核台焦点并返回照片浏览态",
+                        &["校核", "退出", "返回", "Esc"],
                     ),
                 ]),
         )
@@ -1039,7 +1643,7 @@ fn shortcut_item(
             div()
                 .px_2()
                 .py_0p5()
-                .rounded(px(5.))
+                .rounded(cx.theme().radius)
                 .bg(cx.theme().muted.opacity(0.35))
                 .border_1()
                 .border_color(cx.theme().border)
@@ -1100,7 +1704,7 @@ fn build_about_page() -> SettingPage {
                                     .text_sm()
                                     .text_color(cx.theme().muted_foreground)
                                     .child(
-                                        "高性能鸟类照片快速筛选与 AI 智能识别工具 · 基于 GPUI 原生架构",
+                                        "高性能照片快速筛选与 AI 智能识别工具（基于 GPUI 原生架构）",
                                     ),
                             ),
                     )

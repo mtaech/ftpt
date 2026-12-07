@@ -18,9 +18,7 @@ use std::time::Duration;
 use gpui_kit::component::dock::DockPlacement;
 use gpui_kit::{AppContext as _, Bounds, Point, WindowBounds, WindowOptions, px, size};
 
-use photo_engine::import::ImportSubfolder;
 use photo_ui::actions::{Escape, OpenSettings, Rescan, Stats, ToggleLeftPanel, ToggleRightPanel};
-use photo_ui::state::import;
 use photo_ui::state::{ActiveDialog, AppState, SettingsTab, ViewMode};
 
 /// 在窗口上派发一个动作（与视图里 `window.dispatch_action(...)` 同一条路径）。
@@ -163,43 +161,6 @@ fn main() {
                     })
                 );
 
-                // 导入弹窗：open_import_dialog 建 Input、检测可移动盘、预填目标目录
-                let _ = async_cx.update(|cx| {
-                    let _ = handle.update(cx, |_view, window, cx| {
-                        task_state.update(cx, |state, cx| {
-                            state.open_import_dialog(window, cx);
-                        });
-                    });
-                });
-                pump(async_cx, 250).await;
-                check!(
-                    "导入弹窗打开",
-                    async_cx.update(|cx| matches!(
-                        task_state.read(cx).active_dialog,
-                        Some(ActiveDialog::Import)
-                    ))
-                );
-                check!(
-                    "导入弹窗目标目录预填",
-                    async_cx.update(|cx| !task_state.read(cx).import.dest_root.trim().is_empty())
-                );
-                fire(async_cx, handle, Box::new(Escape));
-                pump(async_cx, 250).await;
-                check!(
-                    "Esc 不关导入弹窗",
-                    async_cx.update(|cx| matches!(
-                        task_state.read(cx).active_dialog,
-                        Some(ActiveDialog::Import)
-                    ))
-                );
-                let _ = async_cx.update(|cx| {
-                    task_state.update(cx, |state, cx| {
-                        state.active_dialog = None;
-                        cx.notify();
-                    });
-                });
-                pump(async_cx, 120).await;
-
                 // 设置弹窗（用户报 "window not found" 的那个按钮）；钉到「识别与性能」页，
                 // 连「识别地区」下拉的渲染一起过一遍（该页有 SettingField::render 闭包）
                 let region_select_ready = async_cx.update(|cx| {
@@ -235,67 +196,6 @@ fn main() {
                 );
                 fire(async_cx, handle, Box::new(Escape));
                 pump(async_cx, 250).await;
-
-                // 导入端到端：扫描 → 计划 → 执行（临时目录，不碰真实照片）
-                let src = std::env::temp_dir().join("pt_lease_smoke_src");
-                let dst = std::env::temp_dir().join("pt_lease_smoke_dst");
-                let _ = std::fs::remove_dir_all(&src);
-                let _ = std::fs::remove_dir_all(&dst);
-                let _ = std::fs::create_dir_all(&src);
-                for name in ["a.jpg", "b.jpg"] {
-                    let _ = std::fs::write(src.join(name), b"not-a-real-jpeg");
-                }
-                let dst_text = dst.to_string_lossy().to_string();
-                let _ = async_cx.update(|cx| {
-                    let _ = handle.update(cx, |_view, window, cx| {
-                        task_state.update(cx, |state, cx| {
-                            state.import.source = Some(src.clone());
-                            state.import.dest_root = dst_text.clone();
-                            state.import.subfolder = ImportSubfolder::None;
-                            state.import.candidates.clear();
-                            state.import.plan = None;
-                            state.import.result = None;
-                            if let Some(input) = state.import_dest_input.clone() {
-                                input.update(cx, |input_state, cx| {
-                                    input_state.set_value(dst_text.clone(), window, cx);
-                                });
-                            }
-                            cx.notify();
-                        });
-                    });
-                });
-                async_cx.update(|cx| import::scan_source(task_state.clone(), cx));
-                pump(async_cx, 500).await;
-                check!(
-                    "导入源扫描",
-                    async_cx.update(|cx| task_state.read(cx).import.candidates.len() == 2)
-                );
-
-                async_cx.update(|cx| import::generate_plan(task_state.clone(), cx));
-                pump(async_cx, 500).await;
-                check!(
-                    "导入计划生成",
-                    async_cx.update(|cx| task_state.read(cx).import.plan_count() == 2)
-                );
-
-                async_cx.update(|cx| import::execute(task_state.clone(), cx));
-                pump(async_cx, 1800).await;
-                check!(
-                    "导入执行完成",
-                    async_cx.update(|cx| task_state
-                        .read(cx)
-                        .import
-                        .result
-                        .as_ref()
-                        .map(|r| (r.imported, r.failed.is_empty()))
-                        == Some((2, true)))
-                );
-                check!(
-                    "导入文件落盘",
-                    dst.join("a.jpg").exists() && dst.join("b.jpg").exists()
-                );
-                // 导入成功后会自动重扫结果目录，等它收敛
-                pump(async_cx, 500).await;
 
                 // 刷新：既验证按钮通路，也验证不会双重租借
                 let gen_before = async_cx.update(|cx| task_state.read(cx).scan_generation);

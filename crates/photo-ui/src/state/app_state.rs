@@ -1,7 +1,7 @@
 //! 应用主状态定义与状态机（对应 §3、§5、§8）。
 
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -15,7 +15,7 @@ use photo_engine::undo::OpJournal;
 
 use gpui_kit::component::combobox::ComboboxState;
 use gpui_kit::component::dock::{DockArea, DockEvent, DockPlacement};
-use gpui_kit::component::input::InputState;
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::slider::{SliderEvent, SliderState};
 use gpui_kit::component::searchable_list::{SearchableListItem, SearchableVec};
 use gpui_kit::component::select::SelectState;
@@ -24,8 +24,7 @@ use gpui_kit::{
     UniformListScrollHandle, Window,
 };
 
-use super::import::ImportState;
-use crate::image::{ImageManager, source_file_of};
+use crate::image::{ImageManager, LruImageCache, source_file_of};
 use crate::model::adjust::{
     AdjustField, adjust_targets, describe_adjust, preset_chip_label, preset_from_params,
     preset_index_for_params, previous_in_order,
@@ -38,6 +37,11 @@ use crate::model::sort::apply_filter_and_sort;
 use crate::model::stacks::{
     STACK_TIME_GAP_MS, StackGroup, group_by_time, group_singles, group_stacks,
 };
+
+/// 右侧停靠栏宽度约束（与 photo-config 保持一致：240–480px，默认 268px）。
+pub const RIGHT_PANEL_MIN_WIDTH: f32 = 240.0;
+pub const RIGHT_PANEL_MAX_WIDTH: f32 = 480.0;
+pub const RIGHT_PANEL_DEFAULT_WIDTH: f32 = 268.0;
 
 /// 视图模式（§3.3）
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -52,8 +56,8 @@ pub enum ViewMode {
 /// 活动弹窗类型（§9.10）
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ActiveDialog {
-    Settings,
     Import,
+    Settings,
     Export,
     Duplicates,
     BurstConfirm,
@@ -223,6 +227,61 @@ pub struct PhotoContextMenu {
     pub selected: usize,
 }
 
+/// 「保存到电脑」的复制范围口径。
+///
+/// - `Selected`：只复制当前选中的照片（`selected_indices`）；
+/// - `VisibleRange`：复制当前全部可见照片（`display_order`，已含筛选/排序结果）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CopyScope {
+    /// 当前选中的照片
+    Selected,
+    /// 当前可见范围（筛选后的全部照片）
+    VisibleRange,
+}
+
+/// 「保存到电脑」面板的草稿状态（目标目录 / 是否配对 RAW / 预览计数）。
+///
+/// `preview_*` 全部由 `engine_ops::refresh_copy_preview` 计算，配对与冲突口径
+/// 与执行阶段完全一致（都走 `photo_engine::copy::build_copy_plan`），
+/// 避免 UI 自己另写一套 RAW 配对逻辑产生漂移。
+#[derive(Debug, Clone)]
+pub struct CopyDraft {
+    /// 复制范围
+    pub scope: CopyScope,
+    /// 是否给主照片配对同目录同 stem 的 RAW
+    pub pair_raw: bool,
+    /// 目标文件夹（记忆在 `AppConfig.copy_dir`）
+    pub dest_dir: Option<PathBuf>,
+    /// 预览：预计复制的文件数（含配对的 RAW）
+    pub preview_files: usize,
+    /// 预览：预计复制的字节数
+    pub preview_bytes: u64,
+    /// 预览：目标同名但内容不同、将改名另存 `_1` 的数量（来自 `CopyPlan.conflicts`）
+    pub preview_conflicts: usize,
+    /// 预览：目标同名且内容相同、将跳过的数量（来自 `CopyPlan.skipped_same`）
+    pub preview_skipped_same: usize,
+    /// 后台异步预览刷新世代号（防过期后台结果覆盖最新状态）
+    pub preview_generation: u64,
+    /// 最近一次已调度/完成的预览状态指纹（防扫描/渲染/选中恢复重复刷盘）
+    pub preview_fingerprint: Option<u64>,
+}
+
+/// 单个计划条目的复制结果（完成态计数与失败清单都从这里来）。
+///
+/// 为什么不是一个 `Result`：`Ok` 既可能是「真的复制了」也可能是「目标内容相同所以跳过」，
+/// 面板完成态据此分不出 copied / skipped（上一版「跳过」恒为 0 就是这个原因）。
+/// 引擎的 `CopyReport` 本来就把两者分在 `copied` / `skipped` 两个列表里，
+/// 这里按同一口径落成三态，数字才是真的。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CopyOutcome {
+    /// 真正写出到磁盘（目标路径；冲突时是改名后的 `stem_1.ext`）
+    Copied(String),
+    /// 目标已有同名且逐字节相同，跳过、不重写（目标路径）
+    Skipped(String),
+    /// 失败（真实错误文案）
+    Failed(String),
+}
+
 /// 应用核心权威与派生状态
 pub struct AppState {
     pub settings_tab: SettingsTab,
@@ -235,7 +294,15 @@ pub struct AppState {
     pub recognizer: SharedRecognizer,
     pub app_config: AppConfig,
     pub image_manager: ImageManager,
+    /// 有界缩略图解码缓存（网格 / 胶片条 / 统计 / 查重 / 预览与幻灯片占位，上限 256）
+    pub thumb_image_cache: Option<Entity<LruImageCache>>,
+    /// 有界原图解码缓存（预览直出原图兜底路径，上限 2）
+    pub preview_original_cache: Option<Entity<LruImageCache>>,
     pub op_journal: OpJournal,
+    pub(crate) browse_loaded_generation: Option<u64>,
+    pub(crate) browse_save_seq: u64,
+    pub(crate) browse_dirty: bool,
+    pub(crate) _browse_observer: Option<Subscription>,
     /// 批量移动/复制的目标目录（点左栏按钮时先选目录，再弹确认框）
     pub batch_target_dir: Option<PathBuf>,
     /// 批量重命名弹窗的模板输入框（首次打开弹窗时懒创建）
@@ -313,6 +380,9 @@ pub filmstrip_synced: std::cell::Cell<Option<(u64, Option<usize>)>>,
     pub show_bbox: bool,
     pub show_focus: bool,
     pub show_clipping: bool,
+    /// 熄灯模式（L）：淡出顶栏/侧栏/活动栏/状态栏，只留中央画面。
+    /// 只改不透明度不重排布局——和隐藏面板（Ctrl+[ / Ctrl+]）是两件事。
+    pub lights_out: bool,
     /// 预览视口实际容器尺寸 (width, height)；由视口容器 prepaint 动态更新
     pub preview_viewport_size: Option<(f64, f64)>,
     /// 图片显示 div 在**窗口**里的 bounds `(x, y, w, h)`（该 div 自己的 `on_prepaint` 实测）。
@@ -391,20 +461,12 @@ pub filmstrip_synced: std::cell::Cell<Option<(u64, Option<usize>)>>,
     /// 首帧为空时按窗口与停靠区宽度估算。
     pub grid_viewport_size: Option<(f64, f64)>,
     /// 列表滚动句柄（GPUI 溢出容器不画滚动条，必须 track_scroll + 叠 Scrollbar；
-    /// 规格统一在 `views/scroll_area.rs`）：统计页左栏物种榜 / 右栏照片网格 /
-    /// 导入弹窗内容 / 胶片条。
+    /// 规格统一在 `views/scroll_area.rs`）：统计页左栏物种榜 / 右栏照片网格 / 胶片条。
     pub stats_species_scroll: ScrollHandle,
     pub stats_photos_scroll: ScrollHandle,
-    pub import_scroll: ScrollHandle,
-    /// 导入弹窗三列里「审阅网格」的滚动句柄（与主网格同规格：track_scroll + Scrollbar）
-    pub import_review_scroll: UniformListScrollHandle,
-    /// 导入审阅用的独立 ImageManager：缩略图缓存写**配置目录**，不往卡上写 .pt
-    pub import_preview: Option<ImageManager>,
-    /// 导入弹窗两个输入框的变更订阅（文本一变就重排实时计划）
-    pub _import_input_subs: Vec<Subscription>,
-    /// 导入弹窗正在拖拽调整大小：(按下时的鼠标窗口坐标 x, y, 起始宽, 起始高)
-    pub import_resize_drag: Option<(f32, f32, f32, f32)>,
     pub filmstrip_scroll: ScrollHandle,
+    /// 胶片条虚拟列表的固定栅格尺寸：数量未变时复用，不在每帧重建全量元素。
+    pub filmstrip_item_sizes: std::rc::Rc<Vec<gpui_kit::Size<gpui_kit::Pixels>>>,
     /// 拖宽去抖保存的世代号（350ms 内多次变更只落盘一次）
     layout_save_generation: u64,
     /// Dock 布局事件订阅（drop 即取消，必须持有）
@@ -419,16 +481,26 @@ pub filmstrip_synced: std::cell::Cell<Option<(u64, Option<usize>)>>,
     pub scan_cancel: Arc<AtomicBool>,
     /// 当前视图的扫描模式（递归与否），由 start_scan 记录，**不复读配置**。
     ///
-    /// 为什么要有它：include_subdirectories 只是「打开新目录时的默认值」；导入的
-    /// 「仅添加并浏览」等入口会显式递归扫描（弹窗上写着「递归」）。而删除 / 撤销 /
-    /// 批量操作 / F5 后的重扫以前一律读配置——于是「递归打开、配置未勾」的视图在一次
-    /// 操作后被退回单层扫描，子目录里的照片全部从列表里消失（用户报的「多选删除后
-    /// 所有图片都不显示了」就是这个）。
+    /// 为什么要有它：include_subdirectories 只是「打开新目录时的默认值」；「打开一个
+    /// 顶层没有照片的目录」这类入口会自愈成显式递归扫描。而删除 / 撤销 / 批量操作 /
+    /// F5 后的重扫以前一律读配置——于是「递归打开、配置未勾」的视图在一次操作后被退回
+    /// 单层扫描，子目录里的照片全部从列表里消失（用户报的「多选删除后所有图片都不显示了」
+    /// 就是这个）。
     pub scan_recursive: bool,
+    /// 本次扫描是否跳过了 RAW（可移动设备 + `skip_raw_on_removable` 开启）。
+    /// 状态栏用它解释「为什么卡上没有 RAW」——不给一句话，用户会以为是丢文件。
+    pub scan_skip_raw: bool,
+    /// 触发跳过 RAW 的设备（挂载点 / 盘符根，见 `removable::drive_of_path`）；
+    /// None = 本次没跳过 RAW（固定盘，或用户关了开关）。
+    pub scan_removable_device: Option<String>,
 
     // ── 缩略图后台生成管线（§7.1）──
     pub thumb_done: usize,
     pub thumb_total: usize,
+    /// 视口优先缩略图调度器句柄（当前扫描世代运行中为 Some）
+    pub thumb_scheduler: Option<photo_engine::thumbnail_scheduler::ThumbnailScheduler>,
+    /// 最近一次上报给调度器的视口键 `(scan_generation, tag, a, b)`，避免每帧重复推送
+    pub(crate) last_thumb_viewport_key: std::cell::Cell<(u64, u8, usize, usize)>,
 
     pub is_recognizing: bool,
     pub recognize_done: u32,
@@ -438,6 +510,7 @@ pub filmstrip_synced: std::cell::Cell<Option<(u64, Option<usize>)>>,
 
     pub status_message: Option<(String, Instant)>,
     pub active_dialog: Option<ActiveDialog>,
+    pub import_session: Option<Entity<super::import_session::ImportSession>>,
 
     // ── 历史/收藏目录 ──
     pub favorite_dirs: Vec<PathBuf>,
@@ -464,13 +537,6 @@ pub filmstrip_synced: std::cell::Cell<Option<(u64, Option<usize>)>>,
     /// 地区选择器确认事件订阅
     pub _recognition_region_select_sub: Option<Subscription>,
 
-    // ── 导入弹窗（SD 卡 / 目录）──
-    pub import: ImportState,
-    /// 目标根目录输入框（创建需要 Window）
-    pub import_dest_input: Option<Entity<InputState>>,
-    /// 重命名模板输入框（创建需要 Window）
-    pub import_rename_input: Option<Entity<InputState>>,
-
     // ── 导出（Batch 1.1：engine + UI 接线）──
     /// 导出草稿：目标目录 / 长边 / 质量 / 命名模板
     pub export: ExportDraft,
@@ -492,6 +558,27 @@ pub filmstrip_synced: std::cell::Cell<Option<(u64, Option<usize>)>>,
     /// 逐文件结果（显示名 → 成功路径 / 失败真实错误）；导出完成后对话框展示
     pub export_results: Vec<(String, Result<String, String>)>,
 
+    // ── 「保存到电脑」（方案 C：来源导航 + 保存到电脑面板；T3 只做状态层）──
+    /// 复制草稿：范围 / 配对 RAW / 目标目录 / 预览计数
+    pub copy: CopyDraft,
+    /// 复制进行中（驱动面板进度与「取消」按钮）
+    pub is_copying: bool,
+    /// 已处理条目数（含跳过 / 失败）
+    pub copy_done: u32,
+    /// 计划条目总数
+    pub copy_total: u32,
+    /// 当前处理的文件名
+    pub copy_current: String,
+    /// 本次复制的取消令牌。新一次 start_copy 会把旧标志置位并换新 Arc（照抄 start_scan）；
+    /// 任务回主线程写状态前用 `Arc::ptr_eq` 校验自己那一代仍是当前的。
+    pub copy_cancel: Arc<AtomicBool>,
+    /// 最近一次复制是否被取消（来自引擎 `CopyReport.cancelled`；完成态文案据此措辞）
+    pub copy_cancelled: bool,
+    /// 逐文件结果（相对路径 → Copied / Skipped / Failed）
+    pub copy_results: Vec<(String, CopyOutcome)>,
+    /// 当前挂载的可移动设备（来源导航展示；由 `refresh_removable_drives` 刷新）
+    pub removable_drives: Vec<photo_engine::removable::DriveInfo>,
+
     // ── 重复/相似照片检测（docs/todo.md #2：引擎 phash 早已就绪，这里接线）──
     /// 汉明距离阈值（对话框可调，落在 `model::duplicates::THRESHOLD_OPTIONS` 里）
     pub dup_threshold: u32,
@@ -508,6 +595,52 @@ pub filmstrip_synced: std::cell::Cell<Option<(u64, Option<usize>)>>,
     pub dup_scroll: ScrollHandle,
     /// 正在二次确认「其余移入回收站」的组下标（None = 无待确认）
     pub dup_pending_group: Option<usize>,
+
+    // ── 群鸟多主体校核台（§6.1 / §6.3 / §6.5 / §6.6）──
+    /// 当前选中主体序号（对应 `SubjectSummary.index`；切图时复位）
+    pub selected_subject_index: Option<u32>,
+    /// 是否处于「校核台」键位上下文（true 时 1–5 改判候选，绝不触发照片评分）
+    pub subject_review_focus: bool,
+    /// 校核台面板焦点句柄（激活面板时聚焦以挂入 `SubjectReview` key_context）
+    pub subject_review_focus_handle: Option<gpui_kit::FocusHandle>,
+    /// 当前选中主体的放大裁片缓存：`(primary_path, subject_index, crop)`
+    pub subject_crop_image: Option<(String, u32, crate::image::SubjectCrop)>,
+    /// 主裁片在途去重键
+    pub subject_crop_request: Option<(String, u32)>,
+    /// 单张同种聚合核对态展开的物种展示名（None = 单只校核态）
+    pub subject_cluster_species: Option<String>,
+    /// 同种聚合裁片墙缩略裁片缓存（键 = `subject.index`，切图清空）
+    pub subject_cluster_crops: HashMap<u32, crate::image::SubjectCrop>,
+    /// 同种聚合裁片墙在途去重键 `(primary_path, species)`
+    pub subject_cluster_crop_request: Option<(String, String)>,
+    /// 名录搜索区是否展开
+    pub catalog_search_open: bool,
+    /// 名录搜索当前输入文本
+    pub catalog_search_query: String,
+    /// 名录搜索结果（中文名 + 学名双行展示）
+    pub catalog_search_results: Vec<photo_domain::TaxonMatch>,
+    /// 名录搜索输入框实体（懒创建，需要 Window）
+    pub catalog_search_input: Option<Entity<InputState>>,
+    /// 名录搜索输入框变更订阅
+    pub _catalog_search_sub: Option<Subscription>,
+    /// 名录搜索去抖世代号
+    pub catalog_search_seq: u64,
+    /// 删除主体轻量二次确认（`Some(subject_index)` = 待确认删除）
+    pub subject_delete_confirm: Option<u32>,
+    /// 校核面板滚动句柄
+    pub review_scroll: ScrollHandle,
+    /// 右栏「信息」面板滚动句柄
+    pub info_scroll: ScrollHandle,
+    /// 右栏「调整」面板滚动句柄
+    pub adjust_scroll: ScrollHandle,
+    /// 右栏「保存」面板滚动句柄（统一收归 AppState，替代原 thread_local!）
+    pub copy_scroll: ScrollHandle,
+    /// 右栏「信息」面板扩展拍摄参数（机身/镜头/时间/GPS/对焦点）是否展开
+    pub info_exif_expanded: bool,
+    /// 无 Window 入口调用 `open_subject_review` 后，排到下一帧切到右栏「校核」tab 并聚焦
+    pub(crate) pending_activate_review_panel: bool,
+    /// 退出校核态后下一帧将焦点归还根视图（恢复 `PhotoBrowser` 键位）
+    pub(crate) pending_focus_root: bool,
 }
 
 /// 调整 tab 的三条滑杆实体 + 事件订阅。
@@ -989,12 +1122,12 @@ impl AppState {
         self.adjust_preview_16bit = false;
         self.adjust_dirty = false;
         self.adjust_before_change = None;
+        self.reset_subject_review_for_photo();
     }
 
     /// Ctrl+Z 的统一入口：带 folder_db 撤销（调整参数类 op 要写回库；文件类 op 不受影响）
     pub fn undo_last_op(&mut self) -> Vec<photo_engine::undo::UndoOutcome> {
-        let ops = self.op_journal.take();
-        photo_engine::undo::undo_ops_with_db(&ops, self.folder_db.as_ref())
+        self.op_journal.take().undo(self.folder_db.as_ref())
     }
 
     /// 单张改动的撤销快照：一次「未落盘的连续改动」开始时记下改前值。
@@ -1088,6 +1221,8 @@ impl AppState {
 impl Drop for AppState {
     /// 退出前兜底：350ms 去抖还没到期就关窗时，未落盘的一笔在这里写回。
     fn drop(&mut self) {
+        self.remember_current_browse_position();
+        self.flush_browse_position();
         self.flush_adjustments();
     }
 }
@@ -1101,28 +1236,49 @@ pub fn load_app_config() -> AppConfig {
         .unwrap_or_default()
 }
 
-/// 定位模型/名录库/全局索引库的数据根目录
+/// 定位只读资产根目录（`models/`、`data/bird_catalog.db`、`data/taxon/`）。
+///
+/// 定位优先级：
+/// 1. `PHOTO_DATA_DIR` 环境变量（AppImage 的 `AppRun` 与无头冒烟显式指定）
+/// 2. 便携布局：`exe_dir/models/`
+/// 3. AppImage / FHS 布局：`exe_dir/../share/ftpt/models/`
+/// 4. 开发回退：从 `CARGO_MANIFEST_DIR` / `cwd` 向上查找同时含 `models/` 与 `data/bird_catalog.db` 的仓库根
 pub fn data_root() -> Option<PathBuf> {
-    if let Some(dir) = std::env::var_os("PHOTO_DATA_DIR").filter(|v| !v.is_empty()) {
-        return Some(PathBuf::from(dir));
-    }
-    if let Some(exe_dir) = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
-    {
-        if exe_dir.join("models").exists() {
-            return Some(exe_dir);
-        }
-    }
-    let mut starts: Vec<PathBuf> = Vec::new();
+    let env_dir = std::env::var_os("PHOTO_DATA_DIR");
+    let exe = std::env::current_exe().ok();
+    let mut dev_starts: Vec<PathBuf> = Vec::new();
     if let Ok(manifest) = std::env::var("CARGO_MANIFEST_DIR") {
-        starts.push(PathBuf::from(manifest));
+        dev_starts.push(PathBuf::from(manifest));
     }
     if let Ok(cwd) = std::env::current_dir() {
-        starts.push(cwd);
+        dev_starts.push(cwd);
     }
-    for start in starts {
-        let mut dir = Some(start);
+    data_root_from(env_dir, exe.as_deref(), &dev_starts)
+}
+
+/// `data_root` 的纯逻辑实现（显式传入环境与路径，便于单测）。
+fn data_root_from(
+    env_dir: Option<std::ffi::OsString>,
+    current_exe: Option<&std::path::Path>,
+    dev_starts: &[PathBuf],
+) -> Option<PathBuf> {
+    if let Some(dir) = env_dir.filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(dir));
+    }
+    if let Some(exe_dir) = current_exe.and_then(|p| p.parent()) {
+        if exe_dir.join("models").exists() {
+            return Some(exe_dir.to_path_buf());
+        }
+        // AppImage / FHS 布局兜底：<prefix>/bin/ftpt → <prefix>/share/ftpt/models
+        if let Some(prefix) = exe_dir.parent() {
+            let share_dir = prefix.join("share").join("ftpt");
+            if share_dir.join("models").exists() {
+                return Some(share_dir);
+            }
+        }
+    }
+    for start in dev_starts {
+        let mut dir = Some(start.clone());
         for _ in 0..6 {
             let Some(d) = dir else { break };
             if d.join("models").exists() && d.join("data").join("bird_catalog.db").exists() {
@@ -1132,6 +1288,36 @@ pub fn data_root() -> Option<PathBuf> {
         }
     }
     None
+}
+
+/// 全局物种索引库（`global.db`）的存储目录。
+///
+/// 统一落在可写用户配置目录（`photo_config::config_dir()`，默认 `~/.config/pt`，
+/// 遵循 `PHOTO_CONFIG_DIR` / `XDG_CONFIG_HOME`），绝不写入 `data_root()`：
+/// AppImage 运行时 `$APPDIR` 为只读 SquashFS，往 `data_root()/data` 建库会触发 EROFS。
+pub fn global_db_dir() -> Option<PathBuf> {
+    photo_config::config_dir().ok()
+}
+
+/// 在指定可写目录打开全局物种索引库（失败仅记日志并降级返回 `None`，不阻塞启动）。
+pub(crate) fn open_global_db_in(dir: &std::path::Path) -> Option<GlobalDb> {
+    match GlobalDb::open(dir) {
+        Ok(db) => Some(db),
+        Err(e) => {
+            tracing::warn!("打开全局索引库失败 ({}/global.db): {e}", dir.display());
+            None
+        }
+    }
+}
+
+fn open_global_db() -> Option<GlobalDb> {
+    match photo_config::config_dir() {
+        Ok(dir) => open_global_db_in(&dir),
+        Err(e) => {
+            tracing::warn!("无法定位全局索引库目录（config_dir 失败）: {e}");
+            None
+        }
+    }
 }
 
 impl AppState {
@@ -1144,11 +1330,19 @@ impl AppState {
             .map(PathBuf::from)
             .collect();
         let left_panel_width = app_config.left_panel_width.clamp(200, 480) as f32;
-        let right_panel_width = app_config.right_panel_width.clamp(200, 480) as f32;
+        let right_panel_width = (app_config.right_panel_width as f32)
+            .clamp(RIGHT_PANEL_MIN_WIDTH, RIGHT_PANEL_MAX_WIDTH);
 
-        let global_db = data_root().and_then(|r| GlobalDb::open(&r.join("data")).ok());
+        let global_db = open_global_db();
         // 视图扫描模式的初值 = 配置默认（真正权威的值由 start_scan 每次记录）
         let scan_recursive = app_config.include_subdirectories;
+        // 「保存到电脑」目标目录记忆（T2 的 AppConfig.copy_dir）：None 就保持未选择，
+        // 首次使用必须由用户显式挑一个目录，不替用户默认写回扫描源附近。
+        let copy_dest = app_config.copy_dir.clone().map(PathBuf::from);
+
+        let mut criteria = default_filter_criteria();
+        criteria.review_threshold = app_config.recognition_review_threshold;
+        criteria.review_gap_threshold = app_config.recognition_review_gap_threshold;
 
         Self {
             settings_tab: SettingsTab::General,
@@ -1159,7 +1353,13 @@ impl AppState {
             recognizer: Arc::new(parking_lot::Mutex::new(None)),
             app_config,
             image_manager: ImageManager::new(None),
+            thumb_image_cache: None,
+            preview_original_cache: None,
             op_journal: OpJournal::new(),
+            browse_loaded_generation: None,
+            browse_save_seq: 0,
+            browse_dirty: false,
+            _browse_observer: None,
             batch_target_dir: None,
             rename_template_input: None,
             batch_ignore_filter: false,
@@ -1173,7 +1373,7 @@ impl AppState {
             context_menu: None,
             context_menu_scroll: ScrollHandle::new(),
 
-            criteria: default_filter_criteria(),
+            criteria,
             sort_by: SortBy::FileName,
             sort_direction: SortDirection::Ascending,
             display_order: Vec::new(),
@@ -1202,6 +1402,7 @@ impl AppState {
             show_bbox: true,
             show_focus: false,
             show_clipping: false,
+            lights_out: false,
             preview_viewport_size: None,
             preview_image_rect: None,
             preview_drag_start: None,
@@ -1243,12 +1444,8 @@ impl AppState {
             grid_viewport_size: None,
             stats_species_scroll: ScrollHandle::new(),
             stats_photos_scroll: ScrollHandle::new(),
-            import_scroll: ScrollHandle::new(),
-            import_review_scroll: UniformListScrollHandle::new(),
-            import_preview: None,
-            _import_input_subs: Vec::new(),
-            import_resize_drag: None,
             filmstrip_scroll: ScrollHandle::new(),
+            filmstrip_item_sizes: std::rc::Rc::new(Vec::new()),
             filmstrip_synced: std::cell::Cell::new(None),
             dup_scroll: ScrollHandle::new(),
             layout_save_generation: 0,
@@ -1261,9 +1458,13 @@ impl AppState {
             scan_total: 0,
             scan_cancel: Arc::new(AtomicBool::new(false)),
             scan_recursive,
+            scan_skip_raw: false,
+            scan_removable_device: None,
 
             thumb_done: 0,
             thumb_total: 0,
+            thumb_scheduler: None,
+            last_thumb_viewport_key: std::cell::Cell::new((0, 0, 0, 0)),
 
             is_recognizing: false,
             recognize_done: 0,
@@ -1273,6 +1474,7 @@ impl AppState {
 
             status_message: None,
             active_dialog: None,
+            import_session: None,
 
             favorite_dirs,
             recent_dirs,
@@ -1288,9 +1490,6 @@ impl AppState {
             _grid_cols_select_sub: None,
             recognition_region_select: None,
             _recognition_region_select_sub: None,
-            import: ImportState::default(),
-            import_dest_input: None,
-            import_rename_input: None,
             export: ExportDraft::default(),
             export_dest_input: None,
             export_template_input: None,
@@ -1304,6 +1503,27 @@ impl AppState {
             export_cancel: Arc::new(AtomicBool::new(false)),
             export_results: Vec::new(),
 
+            copy: CopyDraft {
+                // 默认「可见范围」：不选中也能整目录保存，符合卡 → 电脑的常见动线
+                scope: CopyScope::VisibleRange,
+                pair_raw: true,
+                dest_dir: copy_dest,
+                preview_files: 0,
+                preview_bytes: 0,
+                preview_conflicts: 0,
+                preview_skipped_same: 0,
+                preview_generation: 0,
+                preview_fingerprint: None,
+            },
+            is_copying: false,
+            copy_done: 0,
+            copy_total: 0,
+            copy_current: String::new(),
+            copy_cancel: Arc::new(AtomicBool::new(false)),
+            copy_cancelled: false,
+            copy_results: Vec::new(),
+            removable_drives: Vec::new(),
+
             dup_threshold: crate::model::duplicates::DEFAULT_THRESHOLD,
             is_detecting_duplicates: false,
             dup_done: 0,
@@ -1312,70 +1532,49 @@ impl AppState {
             dup_groups: Vec::new(),
             dup_computed_at: None,
             dup_pending_group: None,
-        }
-    }
 
-    /// 打开导入弹窗：复位状态、刷新可移动盘、把目标目录预填进输入框。
-    pub fn open_import_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let current = self.current_dir.clone();
-        self.import_resize_drag = None;
-        self.import.reset(current.as_deref());
-        // 导入配方（Phase 4）：子目录/命名/方式/过滤/策略/校验/弹出 全套复用上次的取值
-        let recipe = self.app_config.import_recipe.clone();
-        super::import::apply_recipe(&mut self.import, &recipe);
-        // 目标目录记忆（#14 导入侧）：配方里的目标 → 上次导入用过的 → 当前浏览目录。
-        // 注意 reset() 已经把「当前浏览目录」写进 dest_root 了，所以判空永远不成立——
-        // 这里按「配方有没有指定目标」来决定要不要动用 import_dir 记忆。
-        if recipe.dest_root.is_none()
-            && let Some(saved) = self
-                .app_config
-                .import_dir
-                .clone()
-                .filter(|s| !s.trim().is_empty())
-        {
-            self.import.dest_root = saved;
+            selected_subject_index: None,
+            subject_review_focus: false,
+            subject_review_focus_handle: None,
+            subject_crop_image: None,
+            subject_crop_request: None,
+            subject_cluster_species: None,
+            subject_cluster_crops: HashMap::new(),
+            subject_cluster_crop_request: None,
+            catalog_search_open: false,
+            catalog_search_query: String::new(),
+            catalog_search_results: Vec::new(),
+            catalog_search_input: None,
+            _catalog_search_sub: None,
+            catalog_search_seq: 0,
+            subject_delete_confirm: None,
+            review_scroll: ScrollHandle::new(),
+            info_scroll: ScrollHandle::new(),
+            adjust_scroll: ScrollHandle::new(),
+            copy_scroll: ScrollHandle::new(),
+            info_exif_expanded: false,
+            pending_activate_review_panel: false,
+            pending_focus_root: false,
         }
-        let dest = self.import.dest_root.clone();
-        if let Some(input) = self.import_dest_input.clone() {
-            input.update(cx, |input_state, cx| {
-                input_state.set_value(dest.clone(), window, cx);
-            });
-        }
-        let template = self.import.rename_template.clone();
-        if let Some(input) = self.import_rename_input.clone() {
-            input.update(cx, |input_state, cx| {
-                input_state.set_value(template.clone(), window, cx);
-            });
-        }
-        self.active_dialog = Some(ActiveDialog::Import);
-        cx.notify();
-    }
-
-    /// 取（必要时新建）导入审阅用的 ImageManager。
-    ///
-    /// 缓存目录随源变化而切换：配置目录下的 `import_preview/<源路径哈希>/`——**绝不写源盘**
-    /// （现在浏览卡会在卡上生成 .pt/thumbs，导入审阅再往卡上写千张缩略图既慢又脏）。
-    pub fn import_preview_manager(&mut self, source_root: &Path) -> ImageManager {
-        let dir = super::import::preview_cache_dir(source_root);
-        let current_matches = self
-            .import_preview
-            .as_ref()
-            .and_then(ImageManager::thumbnail_cache)
-            .map(|cache| cache.cache_dir() == dir.as_path())
-            .unwrap_or(false);
-        if !current_matches {
-            self.import_preview = Some(ImageManager::new(Some(dir)));
-        }
-        self.import_preview
-            .clone()
-            .expect("刚创建过 import_preview")
     }
 
     // ── 导出弹窗（§9.10：预设 / 长边 / 质量 / 命名模板 / 目标目录）──
 
+    /// 统一弹窗打开入口：当独立导入工作区处于打开态时，禁止其他模态弹窗将其覆写摘离渲染树。
+    pub fn try_open_dialog(&mut self, dialog: ActiveDialog) -> bool {
+        if self.active_dialog == Some(ActiveDialog::Import) && dialog != ActiveDialog::Import {
+            return false;
+        }
+        self.active_dialog = Some(dialog);
+        true
+    }
+
     /// 打开导出弹窗：预填目标目录（配置记忆 → 否则 `<当前目录>/exports`）与草稿参数。
     /// 目录里一张照片都没有时只提示，不开空弹窗。
     pub fn open_export_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_dialog == Some(ActiveDialog::Import) {
+            return;
+        }
         if self.items.is_empty() {
             self.set_status_message("导出失败：当前目录没有照片");
             cx.notify();
@@ -1398,7 +1597,7 @@ impl AppState {
         self.export_results.clear();
         self.ensure_export_quality_slider(window, cx);
         self.sync_export_inputs(window, cx);
-        self.active_dialog = Some(ActiveDialog::Export);
+        self.try_open_dialog(ActiveDialog::Export);
         cx.notify();
     }
 
@@ -1407,6 +1606,9 @@ impl AppState {
     /// 打开批量重命名弹窗：没有照片时只提示，不开空弹窗。
     /// 模板输入框懒创建（需要 Window），默认给一个能直接跑通的模板。
     pub fn open_rename_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_dialog == Some(ActiveDialog::Import) {
+            return;
+        }
         if self.items.is_empty() {
             self.set_status_message("重命名失败：当前目录没有照片");
             cx.notify();
@@ -1417,13 +1619,13 @@ impl AppState {
                 InputState::new(window, cx).placeholder("{name}_{date}_{seq}（留空 = 不做任何改动）")
             }));
         }
-        // 每次打开都重置成默认模板：上一次的输入不带到新一次（与导入/导出口径一致）
+        // 每次打开都重置成默认模板：上一次的输入不带到新一次（与导出口径一致）
         if let Some(input) = self.rename_template_input.clone() {
             input.update(cx, |input_state, cx| {
                 input_state.set_value("", window, cx);
             });
         }
-        self.active_dialog = Some(ActiveDialog::Rename);
+        self.try_open_dialog(ActiveDialog::Rename);
         cx.notify();
     }
 
@@ -1431,9 +1633,12 @@ impl AppState {
 
     /// 打开重复检测弹窗：先把上次落盘的结果读回来（派生缓存，重启/切回目录不用重算）。
     pub fn open_duplicates_dialog(&mut self, cx: &mut Context<Self>) {
+        if self.active_dialog == Some(ActiveDialog::Import) {
+            return;
+        }
         self.reload_persisted_duplicates();
         self.dup_pending_group = None;
-        self.active_dialog = Some(ActiveDialog::Duplicates);
+        self.try_open_dialog(ActiveDialog::Duplicates);
         cx.notify();
     }
 
@@ -1544,11 +1749,13 @@ impl AppState {
     /// 不在选中集里 → 单选到它。anchor 必须跟着走，否则「在预览中打开」「复制图片到
     /// 剪贴板」这类只作用于一张的动作会落到选中集里另一张（anchor ?? 末尾）身上。
     pub fn focus_selection_on(&mut self, item_idx: usize) {
+        let previous_primary = self.primary_selected_index();
         if self.selected_indices.contains(&item_idx) {
             self.anchor_index = Some(item_idx);
         } else {
             self.select_single(item_idx);
         }
+        self.sync_region_overlay_to_selection(previous_primary);
     }
 
     /// 右键菜单上**批量动作会作用于几张照片**：命中项已在选中集里 = 整个选中集，
@@ -1685,10 +1892,13 @@ impl AppState {
             window,
             cx,
         );
-        // 拖宽/折叠 → 宽度回写配置（350ms 去抖落盘）
+        // 拖宽/折叠/切 Tab → 宽度回写配置（350ms 去抖落盘）并同步校核焦点上下文
         let subscription = cx.subscribe(&area, |this, area, event, cx| {
             if matches!(event, DockEvent::LayoutChanged) {
                 this.sync_dock_sizes(&area, cx);
+            }
+            if this.sync_review_focus_to_dock(&area, cx) {
+                cx.notify();
             }
         });
         self._dock_subscription = Some(subscription);
@@ -1708,6 +1918,29 @@ impl AppState {
         area.update(cx, |area, cx| area.toggle_dock(placement, window, cx));
     }
 
+    /// 右栏折叠或切离「校核」Tab 时自动退出 `SubjectReview` 键盘上下文并排程归还焦点至主浏览器，
+    /// 彻底消除「切回信息/调整/保存后按 `1–5` 仍误改判物种而非评分」隐患。
+    /// 返回是否发生了状态变更（便于事件回调决定是否 `cx.notify()`）。
+    pub(crate) fn sync_review_focus_to_dock(
+        &mut self,
+        area: &Entity<DockArea>,
+        cx: &App,
+    ) -> bool {
+        if !self.subject_review_focus || self.pending_activate_review_panel {
+            return false;
+        }
+        let right_open = area.read(cx).is_dock_open(DockPlacement::Right);
+        let active = crate::views::dock_panels::active_right_panel(area, cx);
+        if !right_open || active != Some(crate::views::dock_panels::DockPanelKind::SubjectReview) {
+            self.subject_review_focus = false;
+            self.close_catalog_search();
+            self.subject_delete_confirm = None;
+            self.pending_focus_root = true;
+            return true;
+        }
+        false
+    }
+
     /// 把 Dock 当前宽度同步进配置：内存即时，落盘去抖（拖拽期间每帧都会触发事件）。
     fn sync_dock_sizes(&mut self, area: &Entity<DockArea>, cx: &mut Context<Self>) {
         let (left, right) = {
@@ -1723,11 +1956,35 @@ impl AppState {
             self.app_config.left_panel_width = value as u32;
         }
         if let Some(size) = right {
-            let value = f32::from(size).round().clamp(200.0, 480.0);
+            let value = f32::from(size)
+                .round()
+                .clamp(RIGHT_PANEL_MIN_WIDTH, RIGHT_PANEL_MAX_WIDTH);
             self.right_panel_width = value;
             self.app_config.right_panel_width = value as u32;
         }
         self.schedule_layout_save(cx);
+    }
+
+    /// 返回指定照片路径对应的（当前直方图, 原图基线直方图）。
+    ///
+    /// 仅当 `preview_image` 正好指向 `primary_path` 时才返回，防止网格切换选中图后
+    /// 将上一张预览图的直方图错画到当前照片上（信息 / 调整两面板共用同一真源）。
+    pub fn histogram_for(
+        &self,
+        primary_path: &str,
+    ) -> (Option<&HistogramData>, Option<&HistogramData>) {
+        let matches = self
+            .preview_image
+            .as_ref()
+            .is_some_and(|(p, _)| p == primary_path);
+        if matches {
+            (
+                self.preview_histogram.as_ref(),
+                self.preview_base_histogram.as_ref(),
+            )
+        } else {
+            (None, None)
+        }
     }
 
     /// 350ms 去抖后落盘（期间又有拖宽则本世代作废，只保存最后一次）。
@@ -1819,6 +2076,73 @@ impl AppState {
         cx.notify();
     }
 
+    /// 设置观片背景灰度（写回配置；网格 / 单图 / 幻灯片的画布底色）。
+    pub fn set_viewing_background(
+        &mut self,
+        bg: photo_config::ViewingBackground,
+        cx: &mut Context<Self>,
+    ) {
+        if self.app_config.viewing_background == bg {
+            return;
+        }
+        self.app_config.viewing_background = bg;
+        self.save_config();
+        cx.notify();
+    }
+
+    /// Z「主体框放大居中」：把当前照片的检测框放大到视口 70% 并居中。
+    ///
+    /// 网格态先切到单图（该键的语义是看焦点，和双击进单图一致）；
+    /// 无检测框 / 视口或原图尺寸未知时只给状态栏提示，不动当前缩放。
+    pub fn center_on_subject(&mut self, cx: &mut Context<Self>) {
+        if self.view_mode != ViewMode::Preview {
+            self.view_before_slideshow = self.view_mode;
+            self.view_mode = ViewMode::Preview;
+        }
+        let Some(meta) = self.primary_selected_meta() else {
+            self.set_status_message("未选中照片");
+            cx.notify();
+            return;
+        };
+        let bbox = self
+            .selected_subject_index
+            .and_then(|idx| meta.subjects.iter().find(|s| s.index == idx).map(|s| s.bbox))
+            .or(meta.taxon_bbox);
+        let Some(bbox) = bbox else {
+            self.set_status_message("这张没有识别出的主体框");
+            cx.notify();
+            return;
+        };
+        let Some((container_w, container_h)) = self.preview_viewport_size else {
+            self.set_status_message("预览区尺寸未就绪，稍后再试");
+            cx.notify();
+            return;
+        };
+        // 与预览渲染同一口径（含缺省尺寸），否则 fit 不一致、缩放会跳
+        let natural = (
+            meta.image_width.unwrap_or(4000) as f64,
+            meta.image_height.unwrap_or(3000) as f64,
+        );
+        let fit = crate::model::preview_fit((container_w, container_h), natural);
+        let bbox_f = (
+            bbox.x1 as f64,
+            bbox.y1 as f64,
+            bbox.x2 as f64,
+            bbox.y2 as f64,
+        );
+        let Some((zoom, pan)) =
+            crate::model::subject_center_transform(bbox_f, natural, (container_w, container_h), fit)
+        else {
+            self.set_status_message("主体框尺寸异常，无法居中");
+            cx.notify();
+            return;
+        };
+        self.preview_zoom = zoom;
+        self.preview_pan = pan;
+        self.set_status_message("已放大到主体框（Z）");
+        cx.notify();
+    }
+
     /// 设置网格每行列数（钳制 2–5，写回配置）
     pub fn set_grid_columns(&mut self, cols: usize, cx: &mut Context<Self>) {
         let cols = cols.clamp(2, 5);
@@ -1827,6 +2151,7 @@ impl AppState {
         }
         self.grid_columns = cols;
         self.app_config.grid_columns = cols as u32;
+        self.last_thumb_viewport_key.set((0, 0, 0, 0));
         self.save_config();
         cx.notify();
     }
@@ -1927,6 +2252,98 @@ impl AppState {
         ));
     }
 
+    // ── 预览缩放（§9.6）──
+
+    /// 「适应窗口」的绝对缩放系数（与渲染同一套几何：视口内边距 16px、小图不放大）。
+    /// 视口还没量到尺寸 / 没有选中图时返回 `None`。
+    pub fn preview_fit(&self) -> Option<f64> {
+        let container = self.preview_viewport_size?;
+        let meta = self.primary_selected_meta()?;
+        let natural = (
+            meta.image_width.unwrap_or(4000) as f64,
+            meta.image_height.unwrap_or(3000) as f64,
+        );
+        Some(crate::model::preview_fit(container, natural))
+    }
+
+    /// 缩放一步（工具栏 +/−、键位 =/−）：`factor > 1` 放大。
+    ///
+    /// 哨兵换算见 `model::preview_math::effective_zoom`：`preview_zoom == 0.0` 是
+    /// 「1:1」，真实倍率是 `1 / fit`。旧实现按 1.0 算，于是「在 1:1 按 +」会落到
+    /// `fit × 1.25`——比 1:1 小一大截（图反而缩了）。平移不动，渲染层每帧会收边。
+    pub fn zoom_preview_step(&mut self, factor: f64) {
+        let fit = self.preview_fit().unwrap_or(1.0);
+        self.preview_zoom = crate::model::zoom_step(self.preview_zoom, fit, factor);
+    }
+
+    /// 滚轮缩放（§9.6）：以**光标**为锚点连续放大 / 缩小——滚轮就是缩放，不用按 Ctrl。
+    ///
+    /// `wheel_px` 是纵向滚轮增量（px，正 = 向上滚 = 放大）；`cursor_window` 是鼠标事件的
+    /// **窗口**坐标。视口原点不单独存：图片在窗口里的 bounds（`preview_image_rect`）减去它
+    /// 在容器里的偏移就是视口原点——两者锚在同一元素上，不引入会写错的中间量
+    /// （见 AGENTS「GPUI 鼠标事件给的是窗口坐标」）。返回是否真的缩放了。
+    pub fn zoom_preview_at_cursor(&mut self, wheel_px: f64, cursor_window: (f64, f64)) -> bool {
+        let (Some(rect), Some(container)) = (self.preview_image_rect, self.preview_viewport_size)
+        else {
+            return false;
+        };
+        let disp = (rect.2, rect.3);
+        if disp.0 <= 0.0 || disp.1 <= 0.0 || container.0 <= 0.0 || container.1 <= 0.0 {
+            return false;
+        }
+        // 拖拽会把 pan 留在越界位置（渲染层每帧收边）；先用同一口径收一遍，
+        // 锚点换算才和屏幕上的画面在同一个坐标系里。
+        self.preview_pan = (
+            crate::model::clamp_pan_axis(disp.0, container.0, self.preview_pan.0),
+            crate::model::clamp_pan_axis(disp.1, container.1, self.preview_pan.1),
+        );
+        let origin = (
+            crate::model::preview_center_offset(disp.0, container.0) + self.preview_pan.0,
+            crate::model::preview_center_offset(disp.1, container.1) + self.preview_pan.1,
+        );
+        let cursor = (
+            cursor_window.0 - (rect.0 - origin.0),
+            cursor_window.1 - (rect.1 - origin.1),
+        );
+        let fit = self.preview_fit().unwrap_or(1.0);
+        let Some((zoom, pan)) = crate::model::cursor_zoom(
+            self.preview_zoom,
+            fit,
+            disp,
+            container,
+            self.preview_pan,
+            cursor,
+            crate::model::wheel_zoom_factor(wheel_px),
+        ) else {
+            return false;
+        };
+        self.preview_zoom = zoom;
+        self.preview_pan = pan;
+        true
+    }
+
+    /// 用滚轮滚胶片条（§9.6）：把滚轮增量（px，gpui 口径）落到横向偏移上。
+    ///
+    /// 为什么需要它：胶片条只有横向可滚，而 `h_virtual_list` 内部
+    /// `.overflow_scroll().lock_scroll_axis()` **锁死滚动轴**——普通滚轮（不按 Shift）
+    /// 只给纵向增量，纵向增量不会转成横向，胶片条纹丝不动（用户报「单张视图底部的
+    /// 缩略图列表，我希望能鼠标滚轮滚动，不要加 shift」）。映射规则见
+    /// `model::filmstrip::wheel_scroll_offset`；返回是否真的滚动了（调用方据此 notify）。
+    pub fn scroll_filmstrip_by_wheel(&mut self, delta_x: f32, delta_y: f32) -> bool {
+        let current = f32::from(self.filmstrip_scroll.offset().x);
+        let max_offset = f32::from(self.filmstrip_scroll.max_offset().x);
+        let Some(next) =
+            crate::model::filmstrip::wheel_scroll_offset(current, max_offset, delta_x, delta_y)
+        else {
+            return false;
+        };
+        self.filmstrip_scroll.set_offset(gpui_kit::point(
+            gpui_kit::px(next),
+            self.filmstrip_scroll.offset().y,
+        ));
+        true
+    }
+
     /// 切换某目录的收藏状态（左栏目录行的星号）。返回切换**之后**是否已收藏。
     ///
     /// 收藏与最近打开以前只有「读」：`favorite_dirs` 只拿来渲染、`recent_dirs` 没有移除
@@ -2000,8 +2417,152 @@ impl AppState {
         }
     }
 
+    // ── 缩略图视口优先调度（§7.1）──
+
+    /// 将指定源文件列表推入缩略图调度器的高优队列。
+    pub fn prioritize_sources(&self, sources: Vec<photo_domain::SourceFile>) {
+        if sources.is_empty() {
+            return;
+        }
+        if let Some(scheduler) = &self.thumb_scheduler {
+            scheduler.prioritize_viewport(sources);
+        }
+    }
+
+    /// 网格可视行优先调度：先排当前可视行激活成员，再补前后 2 行预取（tag=1 去重）。
+    pub fn prioritize_grid_thumbnails(&self, row_range: std::ops::Range<usize>, cols: usize) {
+        let Some(scheduler) = &self.thumb_scheduler else {
+            return;
+        };
+        if cols == 0 || self.stack_groups.is_empty() || row_range.is_empty() {
+            return;
+        }
+        let key = (self.scan_generation, 1u8, row_range.start, row_range.end);
+        if self.last_thumb_viewport_key.get() == key {
+            return;
+        }
+        self.last_thumb_viewport_key.set(key);
+
+        let total_groups = self.stack_groups.len();
+        let row_count = total_groups.div_ceil(cols);
+        let vis_start = row_range.start.min(row_count);
+        let vis_end = row_range.end.min(row_count);
+        let pre_start = vis_start.saturating_sub(2);
+        let pre_end = (vis_end + 2).min(row_count);
+
+        let mut sources = Vec::new();
+        let mut push_rows = |rows: std::ops::Range<usize>| {
+            for row in rows {
+                let start = row * cols;
+                let end = (start + cols).min(total_groups);
+                for group in &self.stack_groups[start..end] {
+                    if let Some(meta) = self.items.get(group.active)
+                        && let Some(src) = source_file_of(meta)
+                        && !src.format.is_other()
+                    {
+                        sources.push(src);
+                    }
+                }
+            }
+        };
+        push_rows(vis_start..vis_end);
+        push_rows(vis_end..pre_end);
+        push_rows(pre_start..vis_start);
+
+        if !sources.is_empty() {
+            scheduler.prioritize_viewport(sources);
+        }
+    }
+
+    /// 胶片条可视区优先调度：先排可视项，再补前后 6 项预取（tag=2 去重）。
+    pub fn prioritize_filmstrip_thumbnails(&self, item_range: std::ops::Range<usize>) {
+        let Some(scheduler) = &self.thumb_scheduler else {
+            return;
+        };
+        let total = self.display_order.len();
+        if total == 0 || item_range.is_empty() {
+            return;
+        }
+        let key = (self.scan_generation, 2u8, item_range.start, item_range.end);
+        if self.last_thumb_viewport_key.get() == key {
+            return;
+        }
+        self.last_thumb_viewport_key.set(key);
+
+        let vis_start = item_range.start.min(total);
+        let vis_end = item_range.end.min(total);
+        let pre_start = vis_start.saturating_sub(6);
+        let pre_end = (vis_end + 6).min(total);
+
+        let mut sources = Vec::new();
+        let mut push_positions = |positions: std::ops::Range<usize>| {
+            for pos in positions {
+                if let Some(&item_idx) = self.display_order.get(pos)
+                    && let Some(meta) = self.items.get(item_idx)
+                    && let Some(src) = source_file_of(meta)
+                    && !src.format.is_other()
+                {
+                    sources.push(src);
+                }
+            }
+        };
+        push_positions(vis_start..vis_end);
+        push_positions(vis_end..pre_end);
+        push_positions(pre_start..vis_start);
+
+        if !sources.is_empty() {
+            scheduler.prioritize_viewport(sources);
+        }
+    }
+
+    /// 当前主选中项及其前后 `radius` 张优先调度（tag=3 去重）。
+    pub fn prioritize_around_active(&self, radius: usize) {
+        let Some(scheduler) = &self.thumb_scheduler else {
+            return;
+        };
+        let Some(active_idx) = self.primary_selected_index() else {
+            return;
+        };
+        let Some(pos) = self.display_order.iter().position(|&i| i == active_idx) else {
+            return;
+        };
+        let key = (self.scan_generation, 3u8, pos, radius);
+        if self.last_thumb_viewport_key.get() == key {
+            return;
+        }
+        self.last_thumb_viewport_key.set(key);
+
+        let total = self.display_order.len();
+        let mut sources = Vec::new();
+        let mut push_pos = |p: usize| {
+            if let Some(&item_idx) = self.display_order.get(p)
+                && let Some(meta) = self.items.get(item_idx)
+                && let Some(src) = source_file_of(meta)
+                && !src.format.is_other()
+            {
+                sources.push(src);
+            }
+        };
+        push_pos(pos);
+        for d in 1..=radius {
+            if pos + d < total {
+                push_pos(pos + d);
+            }
+            if let Some(prev) = pos.checked_sub(d) {
+                push_pos(prev);
+            }
+        }
+
+        if !sources.is_empty() {
+            scheduler.prioritize_viewport(sources);
+        }
+    }
+
     /// 重算派生管线（§3.2 顺序不可换）
     pub fn recompute_pipeline(&mut self) {
+        self.last_thumb_viewport_key.set((0, 0, 0, 0));
+        self.criteria.review_threshold = self.app_config.recognition_review_threshold;
+        self.criteria.review_gap_threshold = self.app_config.recognition_review_gap_threshold;
         // 筛选一变就撤销「对全目录执行」的显式确认：解锁状态不能跨筛选条件存活，
         // 否则用户上次解锁过、这次清空筛选后会**在没有二次确认的情况下**拿到全目录批量操作权限
         if has_active_filters(&self.criteria) {
@@ -2015,6 +2576,18 @@ impl AppState {
             self.sort_by,
             self.sort_direction,
         );
+
+        // 胶片条的固定照片栅格几何只在数量变化时生成；切图和每帧渲染不做全量分配。
+        let count = self.display_order.len();
+        if self.filmstrip_item_sizes.len() != count {
+            use crate::model::filmstrip::{THUMB_W, THUMB_GAP};
+            self.filmstrip_item_sizes = std::rc::Rc::new((0..count).map(|pos| {
+                gpui_kit::size(
+                    gpui_kit::px(THUMB_W + if pos + 1 < count { THUMB_GAP } else { 0.0 }),
+                    gpui_kit::px(72.),
+                )
+            }).collect());
+        }
 
         // 2. 堆叠分组
         self.stack_groups = match self.app_config.stack_mode {
@@ -2050,7 +2623,8 @@ impl AppState {
             }
         }
 
-        // 4. 清理不在筛选结果内的选中项
+        // 4. 清理不在筛选结果内的选中项（筛选把当前图筛掉时，框选叠加层也要跟着作废）
+        let previous_primary = self.primary_selected_index();
         let visible_set: HashSet<usize> = self.display_order.iter().copied().collect();
         self.selected_indices.retain(|i| visible_set.contains(i));
         if let Some(anchor) = self.anchor_index {
@@ -2058,19 +2632,255 @@ impl AppState {
                 self.anchor_index = self.selected_indices.last().copied();
             }
         }
+        self.sync_region_overlay_to_selection(previous_primary);
+    }
+
+    /// 选择变化后标记「保存到电脑」预览过期（不在此处同步 stat）。
+    ///
+    /// 只有「范围 = 选中」时才需要重算（可见范围与选择集无关）；
+    /// 真正计算由右侧「保存」面板或显式刷新走后台异步 `schedule_copy_preview_refresh` 执行，
+    /// 避免方向键 / 全选在主线程触发全盘 I/O 卡死界面。
+    fn refresh_copy_preview_after_selection(&mut self) {
+        if self.copy.scope == CopyScope::Selected {
+            self.copy.preview_fingerprint = None;
+        }
+    }
+
+    /// 主选中照片变了就收掉手动框选叠加层。
+    ///
+    /// 框是相对「当时那张图」归一化的（region_bbox_from_drag 输出 0-1 相对坐标）：
+    /// 留到下一张上既画错位置，也会被误读成「这张已经有框选结果」。
+    /// 用户报过「手动切换图片后，手动拖拽的框体没有消失还存在」。
+    fn sync_region_overlay_to_selection(&mut self, previous_primary: Option<usize>) {
+        if crate::model::region::region_overlay_outdated(previous_primary, self.primary_selected_index()) {
+            self.region_drag_start = None;
+            self.region_bbox = None;
+            self.reset_subject_review_for_photo();
+        }
+    }
+
+    // ── 群鸟多主体校核台状态机（§6.1 / §6.3 / §6.5 / §6.6）──
+
+    /// 切图 / 目录重置时清空本张照片专属的主体选中、裁片缓存、聚合墙与名录搜索态。
+    pub fn reset_subject_review_for_photo(&mut self) {
+        self.selected_subject_index = None;
+        self.subject_crop_image = None;
+        self.subject_crop_request = None;
+        self.subject_cluster_species = None;
+        self.subject_cluster_crops.clear();
+        self.subject_cluster_crop_request = None;
+        self.subject_delete_confirm = None;
+        self.close_catalog_search();
+    }
+
+    /// 选中本张照片的某个主体并异步加载其 2560 母版放大裁片（供预览框点选 / 信息栏 / 聚合墙调用）。
+    pub fn select_subject(&mut self, index: u32, cx: &mut Context<Self>) {
+        let changed = self.selected_subject_index != Some(index);
+        self.selected_subject_index = Some(index);
+        self.subject_delete_confirm = None;
+        self.subject_cluster_species = None;
+        if changed {
+            self.subject_crop_request = None;
+        }
+        super::review_ops::request_subject_crop(self, cx);
+        cx.notify();
+    }
+
+    /// 打开并聚焦「主体校核」面板（无 Window 入口，供 `right_panel/info.rs` 等视图调用；
+    /// 实际切 Dock Tab 与聚焦由 `AppState::render` 在下一帧完成）。
+    pub fn open_subject_review(&mut self, cx: &mut Context<Self>) {
+        if self.view_mode == ViewMode::Grid && self.primary_selected_meta().is_some() {
+            self.view_mode = ViewMode::Preview;
+            self.preview_zoom = 1.0;
+            self.preview_pan = (0.0, 0.0);
+            self.preview_drag_start = None;
+        }
+        self.show_bbox = true;
+        self.subject_review_focus = true;
+        self.pending_activate_review_panel = true;
+        self.ensure_valid_selected_subject(cx);
+        cx.notify();
+    }
+
+    /// 带 Window 入口打开「主体校核」面板：立即展开右停靠区、切到「校核」tab 并聚焦面板。
+    pub fn open_subject_review_in_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_subject_review(cx);
+        self.activate_subject_review_panel(window, cx);
+    }
+
+    /// 实际执行右停靠区展开 + 切换 `DockPanelKind::SubjectReview` + 转移焦点到校核面板。
+    pub(crate) fn activate_subject_review_panel(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.pending_activate_review_panel = false;
+        if let Some(area) = self.dock_area.clone() {
+            if !area.read(cx).is_dock_open(DockPlacement::Right) {
+                area.update(cx, |a, cx| {
+                    a.toggle_dock(DockPlacement::Right, window, cx);
+                });
+            }
+            crate::views::dock_panels::activate_panel(
+                &area,
+                crate::views::dock_panels::DockPanelKind::SubjectReview,
+                window,
+                cx,
+            );
+        }
+        if let Some(handle) = self.subject_review_focus_handle.clone() {
+            window.on_next_frame(move |window, cx| handle.focus(window, cx));
+        }
+    }
+
+    /// 确保当前照片有有效的主体选中项（优先跳到首个待复核主体，其次主主体），并触发裁片加载。
+    pub fn ensure_valid_selected_subject(&mut self, cx: &mut Context<Self>) {
+        let threshold = self.app_config.recognition_review_threshold;
+        let gap_threshold = self.app_config.recognition_review_gap_threshold;
+        let valid = self.primary_selected_meta().and_then(|meta| {
+            if let Some(cur) = self.selected_subject_index
+                && meta.subjects.iter().any(|s| s.index == cur)
+            {
+                return Some(cur);
+            }
+            crate::model::subject_review::next_review_subject(
+                &meta.subjects,
+                None,
+                threshold,
+                gap_threshold,
+            )
+            .or_else(|| meta.subjects.first().map(|s| s.index))
+        });
+        self.selected_subject_index = valid;
+        if valid.is_some() {
+            super::review_ops::request_subject_crop(self, cx);
+        }
+    }
+
+    /// 校核台退出链（Esc / `ReviewExit`）：名录搜索 → 删除确认 → 同种聚合墙 → 校核焦点回 `PhotoBrowser`。
+    pub fn exit_subject_review(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
+        if self.catalog_search_open {
+            self.close_catalog_search();
+            if let (Some(win), Some(handle)) = (window, self.subject_review_focus_handle.clone()) {
+                win.on_next_frame(move |w, cx| handle.focus(w, cx));
+            }
+            cx.notify();
+            return;
+        }
+        if self.subject_delete_confirm.is_some() {
+            self.subject_delete_confirm = None;
+            cx.notify();
+            return;
+        }
+        if self.subject_cluster_species.is_some() {
+            self.exit_species_cluster(cx);
+            return;
+        }
+        if self.subject_review_focus {
+            self.subject_review_focus = false;
+            if let (Some(win), Some(root)) = (window, self.focus_handle.clone()) {
+                win.on_next_frame(move |w, cx| root.focus(w, cx));
+            } else {
+                self.pending_focus_root = true;
+            }
+            cx.notify();
+        }
+    }
+
+    /// 懒创建名录搜索输入框并绑定 `InputEvent::Change` 防空去抖搜索。
+    pub fn ensure_catalog_search_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.catalog_search_input.is_some() {
+            return;
+        }
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("输入中文名或学名"));
+        let sub = cx.subscribe(&input, |this, entity, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                let query = entity.read(cx).value().to_string();
+                super::review_ops::schedule_catalog_search(this, query, cx);
+            }
+        });
+        self.catalog_search_input = Some(input);
+        self._catalog_search_sub = Some(sub);
+    }
+
+    /// 打开名录搜索区并聚焦输入框。
+    pub fn open_catalog_search(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
+        self.catalog_search_open = true;
+        self.subject_delete_confirm = None;
+        if let Some(win) = window {
+            self.ensure_catalog_search_input(win, cx);
+            if let Some(input) = self.catalog_search_input.clone() {
+                let q = self.catalog_search_query.clone();
+                input.update(cx, |state, cx| {
+                    state.set_value(q, win, cx);
+                    state.focus(win, cx);
+                });
+            }
+        }
+        cx.notify();
+    }
+
+    /// 关闭名录搜索区并清空临时结果。
+    pub fn close_catalog_search(&mut self) {
+        self.catalog_search_open = false;
+        self.catalog_search_query.clear();
+        self.catalog_search_results.clear();
+        self.catalog_search_seq = self.catalog_search_seq.wrapping_add(1);
+    }
+
+    /// 切入单张同种聚合核对态（§6.5），触发后台批量裁剪该种全部主体。
+    pub fn enter_species_cluster(&mut self, species: String, cx: &mut Context<Self>) {
+        self.subject_cluster_species = Some(species.clone());
+        self.subject_delete_confirm = None;
+        self.close_catalog_search();
+        self.subject_cluster_crop_request = None;
+        super::review_ops::request_cluster_crops(self, &species, cx);
+        cx.notify();
+    }
+
+    /// 退出同种聚合核对态，回到单只校核态。
+    pub fn exit_species_cluster(&mut self, cx: &mut Context<Self>) {
+        self.subject_cluster_species = None;
+        self.subject_cluster_crop_request = None;
+        cx.notify();
+    }
+
+    /// 在本张照片的全部主体间上/下切换（`← / →` 键）。
+    pub fn step_review_subject(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let next = self.primary_selected_meta().and_then(|meta| {
+            crate::model::subject_review::adjacent_subject(
+                &meta.subjects,
+                self.selected_subject_index,
+                delta,
+            )
+        });
+        if let Some(idx) = next {
+            self.select_subject(idx, cx);
+        }
+    }
+
+    /// 校核队列内切到上/下一张照片（`P / N` 键），并自动选中新图的待复核主体。
+    pub fn step_review_photo(&mut self, delta: isize, cx: &mut Context<Self>) {
+        self.navigate_stack_group(delta);
+        self.ensure_valid_selected_subject(cx);
+        cx.notify();
     }
 
     /// 单击选择
     pub fn select_single(&mut self, item_idx: usize) {
+        let previous_primary = self.primary_selected_index();
         self.selected_indices = vec![item_idx];
         self.anchor_index = Some(item_idx);
         self.preview_zoom = 1.0;
         self.preview_pan = (0.0, 0.0);
         self.preview_drag_start = None;
+        self.sync_region_overlay_to_selection(previous_primary);
+        self.refresh_copy_preview_after_selection();
     }
 
     /// Ctrl+单击切换选择
     pub fn toggle_select(&mut self, item_idx: usize) {
+        let previous_primary = self.primary_selected_index();
         if let Some(pos) = self.selected_indices.iter().position(|&x| x == item_idx) {
             self.selected_indices.remove(pos);
             if self.anchor_index == Some(item_idx) {
@@ -2080,10 +2890,13 @@ impl AppState {
             self.selected_indices.push(item_idx);
             self.anchor_index = Some(item_idx);
         }
+        self.sync_region_overlay_to_selection(previous_primary);
+        self.refresh_copy_preview_after_selection();
     }
 
     /// Shift+单击范围选择（基于 display_order）
     pub fn select_range(&mut self, target_idx: usize) {
+        let previous_primary = self.primary_selected_index();
         let Some(anchor) = self.anchor_index else {
             self.select_single(target_idx);
             return;
@@ -2099,20 +2912,28 @@ impl AppState {
         } else {
             self.select_single(target_idx);
         }
+        self.sync_region_overlay_to_selection(previous_primary);
+        self.refresh_copy_preview_after_selection();
     }
 
     /// 全选（当前筛选结果）
     pub fn select_all(&mut self) {
+        let previous_primary = self.primary_selected_index();
         self.selected_indices = self.display_order.clone();
         if self.anchor_index.is_none() {
             self.anchor_index = self.selected_indices.first().copied();
         }
+        self.sync_region_overlay_to_selection(previous_primary);
+        self.refresh_copy_preview_after_selection();
     }
 
     /// 取消全选
     pub fn deselect_all(&mut self) {
+        let previous_primary = self.primary_selected_index();
         self.selected_indices.clear();
         self.anchor_index = None;
+        self.sync_region_overlay_to_selection(previous_primary);
+        self.refresh_copy_preview_after_selection();
     }
 
     /// 在堆叠组间移动导航（<- / ->）
@@ -2178,23 +2999,17 @@ impl AppState {
             self.map_overlay = false;
             return true;
         }
-        // 2. 弹窗打开 -> 关弹窗（除导入有状态外）
+        // 2. 弹窗打开 -> 关弹窗
         if let Some(dialog) = &self.active_dialog {
-            if *dialog == ActiveDialog::Import {
-                // 导入弹窗本身不关（扫描/计划是有状态的流程），但放大视图先退回网格
-                if self.import.review_loupe.take().is_some() {
-                    self.import.loupe_thumb = None;
-                    return true;
-                }
-            } else {
-                // 重复检测进行中：关窗要顺手取消——否则弹窗没了，用户再没有取消入口，
-                // 而检测结果本身也不该在用户离场后继续落库（取消 = 不落库）
-                if *dialog == ActiveDialog::Duplicates && self.is_detecting_duplicates {
-                    self.dup_cancel.store(true, Ordering::Relaxed);
-                }
-                self.active_dialog = None;
-                return true;
+            // 导入窗口自行处理 Esc（执行中取消、确认态返回），不允许外层强制销毁。
+            if *dialog == ActiveDialog::Import { return true; }
+            // 重复检测进行中：关窗要顺手取消——否则弹窗没了，用户再没有取消入口，
+            // 而检测结果本身也不该在用户离场后继续落库（取消 = 不落库）
+            if *dialog == ActiveDialog::Duplicates && self.is_detecting_duplicates {
+                self.dup_cancel.store(true, Ordering::Relaxed);
             }
+            self.active_dialog = None;
+            return true;
         }
         // 3. 识别进行中 -> 取消批量识别（顺手把框选叠加层收掉，否则画框会一直留在画面上）
         if self.is_recognizing {
@@ -2220,6 +3035,25 @@ impl AppState {
                 return true;
             }
             crate::model::region::RegionEscape::None => {}
+        }
+        // 3c. 主体校核退出链（关闭名录搜索 / 取消删除确认 / 退出同种聚合墙 / 退出校核焦点）
+        if self.catalog_search_open {
+            self.close_catalog_search();
+            return true;
+        }
+        if self.subject_delete_confirm.is_some() {
+            self.subject_delete_confirm = None;
+            return true;
+        }
+        if self.subject_cluster_species.is_some() {
+            self.subject_cluster_species = None;
+            self.subject_cluster_crop_request = None;
+            return true;
+        }
+        if self.subject_review_focus {
+            self.subject_review_focus = false;
+            self.pending_focus_root = true;
+            return true;
         }
         // 4. 幻灯片态 -> 退出幻灯片
         if self.view_mode == ViewMode::Slideshow {
@@ -2271,5 +3105,123 @@ impl AppState {
         self.set_status_message("正在解码全尺寸图片…");
         super::engine_ops::copy_image_to_clipboard(cx.entity().clone(), manager, source, cx);
         cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsString;
+    use std::path::Path;
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let dir =
+                std::env::temp_dir().join(format!("ftpt-appstate-{}-{tag}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                // 若用例将子目录设为了只读，先恢复权限再清理
+                fn make_writable(p: &Path) {
+                    if let Ok(meta) = std::fs::metadata(p) {
+                        if meta.is_dir() {
+                            let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755));
+                            if let Ok(entries) = std::fs::read_dir(p) {
+                                for e in entries.flatten() {
+                                    make_writable(&e.path());
+                                }
+                            }
+                        } else {
+                            let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o644));
+                        }
+                    }
+                }
+                make_writable(&self.0);
+            }
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn test_data_root_priority_env_portable_and_appdir_fhs() {
+        let tmp = TempDir::new("data-root");
+        // 1. 显式 PHOTO_DATA_DIR 最高优先级（空串忽略）
+        let env_dir = tmp.path().join("custom-data");
+        assert_eq!(
+            data_root_from(Some(OsString::from(&env_dir)), None, &[]),
+            Some(env_dir)
+        );
+        assert_eq!(data_root_from(Some(OsString::from("")), None, &[]), None);
+
+        // 2. 便携布局：exe 同级 models/
+        let portable = tmp.path().join("portable");
+        std::fs::create_dir_all(portable.join("models")).unwrap();
+        let portable_exe = portable.join("ftpt");
+        assert_eq!(
+            data_root_from(None, Some(&portable_exe), &[]),
+            Some(portable)
+        );
+
+        // 3. AppImage / FHS 布局：usr/bin/ftpt → usr/share/ftpt/models
+        let appdir = tmp.path().join("appdir");
+        let bin_dir = appdir.join("usr").join("bin");
+        let share_dir = appdir.join("usr").join("share").join("ftpt");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(share_dir.join("models")).unwrap();
+        let appdir_exe = bin_dir.join("ftpt");
+        assert_eq!(
+            data_root_from(None, Some(&appdir_exe), &[]),
+            Some(share_dir)
+        );
+    }
+
+    #[test]
+    fn test_open_global_db_in_writable_dir_with_readonly_data_root() {
+        let tmp = TempDir::new("global-db-ro");
+        let ro_data_root = tmp.path().join("appdir-share");
+        let ro_data_dir = ro_data_root.join("data");
+        std::fs::create_dir_all(&ro_data_dir).unwrap();
+        let cfg_dir = tmp.path().join("writable-config");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&ro_data_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+            std::fs::set_permissions(&ro_data_root, std::fs::Permissions::from_mode(0o555))
+                .unwrap();
+            // 只读数据目录无法打开可写 SQLite（模拟 AppImage 只读 SquashFS 挂载；root 用户跳过权限限制检查）
+            let write_blocked = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(ro_data_dir.join(".ro_probe"))
+                .is_err();
+            if write_blocked {
+                assert!(
+                    open_global_db_in(&ro_data_dir).is_none(),
+                    "只读 data_root/data 应打开失败并降级为 None"
+                );
+            }
+        }
+
+        // 写入可写配置目录必须成功并持久化 global.db
+        let gdb = open_global_db_in(&cfg_dir).expect("可写 config_dir 应成功打开 global.db");
+        assert!(cfg_dir.join("global.db").is_file());
+        assert_eq!(gdb.distinct_folder_count().unwrap(), 0);
+        // 只读数据目录未被触碰
+        assert!(!ro_data_dir.join("global.db").exists());
     }
 }

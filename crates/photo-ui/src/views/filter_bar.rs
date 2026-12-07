@@ -36,17 +36,17 @@ pub fn render_filter_bar(
 
     v_flex()
         .w_full()
-        .bg(cx.theme().popover)
+        .bg(cx.theme().sidebar)
         .border_b_1()
         .border_color(cx.theme().border)
         .px_3()
         .py_1()
         .gap_2()
-        // ── 顶部单行折叠行（36px） ──
+        // ── 顶部单行折叠行（34px） ──
         .child(
             h_flex()
                 .w_full()
-                .h(px(32.))
+                .h(px(28.))
                 .items_center()
                 .justify_between()
                 .gap_2()
@@ -83,7 +83,7 @@ pub fn render_filter_bar(
                         .when(state.criteria.format_filter.is_some(), |this| {
                             let fmt = state.criteria.format_filter.clone().unwrap();
                             this.child(
-                                Tag::secondary().small().rounded_full().child(
+                                Tag::secondary().small().rounded(cx.theme().radius).child(
                                     h_flex()
                                         .items_center()
                                         .gap_1()
@@ -106,7 +106,7 @@ pub fn render_filter_bar(
                         .when(state.criteria.min_rating.is_some(), |this| {
                             let r = state.criteria.min_rating.unwrap();
                             this.child(
-                                Tag::secondary().small().rounded_full().child(
+                                Tag::secondary().small().rounded(cx.theme().radius).child(
                                     h_flex()
                                         .items_center()
                                         .gap_1()
@@ -129,7 +129,7 @@ pub fn render_filter_bar(
                         .when(state.criteria.flag_filter.is_some(), |this| {
                             let f = state.criteria.flag_filter.unwrap();
                             this.child(
-                                Tag::secondary().small().rounded_full().child(
+                                Tag::secondary().small().rounded(cx.theme().radius).child(
                                     h_flex()
                                         .items_center()
                                         .gap_1()
@@ -152,7 +152,7 @@ pub fn render_filter_bar(
                         .when(state.criteria.color_label.is_some(), |this| {
                             let cl = state.criteria.color_label.unwrap();
                             this.child(
-                                Tag::secondary().small().rounded_full().child(
+                                Tag::secondary().small().rounded(cx.theme().radius).child(
                                     h_flex()
                                         .items_center()
                                         .gap_1()
@@ -177,11 +177,11 @@ pub fn render_filter_bar(
                             |this| {
                                 let rf = state.criteria.recognition_filter;
                                 this.child(
-                                    Tag::secondary().small().rounded_full().child(
+                                    Tag::secondary().small().rounded(cx.theme().radius).child(
                                         h_flex()
                                             .items_center()
                                             .gap_1()
-                                            .child(format!("{rf:?}"))
+                                            .child(rf.label())
                                             .child(
                                                 Button::new("clear-recog")
                                                     .icon(IconName::Close)
@@ -447,13 +447,15 @@ pub fn render_filter_bar(
                                 }),
                             )),
                     )
-                    // 4. 识别状态
+                    // 4. 识别状态（1366×768 窄屏允许换行不溢出）
                     .child(
                         h_flex()
+                            .flex_wrap()
                             .items_center()
                             .gap_2()
                             .child(
                                 div()
+                                    .flex_shrink_0()
                                     .text_xs()
                                     .w(px(60.))
                                     .text_color(cx.theme().muted_foreground)
@@ -487,6 +489,22 @@ pub fn render_filter_bar(
                                 cx.listener(|state, _, _, cx| {
                                     state.criteria.recognition_filter =
                                         RecognitionFilter::NeedsReview;
+                                    state.recompute_pipeline();
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(render_filter_chip(
+                                "待复核主体",
+                                state.criteria.recognition_filter
+                                    == RecognitionFilter::NeedsReviewSubject,
+                                cx,
+                                cx.listener(|state, _, _, cx| {
+                                    state.criteria.review_threshold =
+                                        state.app_config.recognition_review_threshold;
+                                    state.criteria.review_gap_threshold =
+                                        state.app_config.recognition_review_gap_threshold;
+                                    state.criteria.recognition_filter =
+                                        RecognitionFilter::NeedsReviewSubject;
                                     state.recompute_pipeline();
                                     cx.notify();
                                 }),
@@ -591,22 +609,16 @@ pub fn render_filter_bar(
                             )
                             .when_some(state.lens_filter_select.clone(), |this, select| {
                                 this.child(
-                                    div().w(px(300.)).child(
+                                    div().w(px(280.)).child(
                                         Combobox::new(&select)
                                             .placeholder("全部镜头")
-                                            .menu_width(px(320.))
+                                            .menu_width(px(300.))
                                             .menu_max_h(px(320.))
                                             .search_placeholder("搜索镜头…")
                                             .cleanable(true),
                                     ),
                                 )
-                            })
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child("多选：命中任一即保留（候选来自本目录 EXIF）"),
-                            ),
+                            }),
                     )
                     // 6. 物种（多选 + 可搜索；候选 = 顶层展示名 + 各主体展示名）
                     .child(
@@ -622,22 +634,16 @@ pub fn render_filter_bar(
                             )
                             .when_some(state.species_filter_select.clone(), |this, select| {
                                 this.child(
-                                    div().w(px(300.)).child(
+                                    div().w(px(280.)).child(
                                         Combobox::new(&select)
                                             .placeholder("全部物种")
-                                            .menu_width(px(320.))
+                                            .menu_width(px(300.))
                                             .menu_max_h(px(320.))
                                             .search_placeholder("搜索物种…")
                                             .cleanable(true),
                                     ),
                                 )
-                            })
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child("多选：命中任一即保留（含多主体的次要物种）"),
-                            ),
+                            }),
                     )
                     // 重置全部按钮
                     .when(has_filter, |this| {
@@ -649,6 +655,10 @@ pub fn render_filter_bar(
                                     .label("重置全部筛选")
                                     .on_click(cx.listener(|state, _, _, cx| {
                                         state.criteria = default_filter_criteria();
+                                        state.criteria.review_threshold =
+                                            state.app_config.recognition_review_threshold;
+                                        state.criteria.review_gap_threshold =
+                                            state.app_config.recognition_review_gap_threshold;
                                         // 两个多选下拉也要清，否则界面上还勾着已重置的选项
                                         if let Some(select) = state.lens_filter_select.clone() {
                                             select.update(cx, |s, cx| s.clear_selection(cx));
@@ -700,7 +710,7 @@ fn multi_value_chip(
 
     Tag::secondary()
         .small()
-        .rounded_full()
+        .rounded(cx.theme().radius)
         .child(
             h_flex()
                 .items_center()
@@ -751,21 +761,20 @@ fn render_filter_chip(
         .id(label)
         .items_center()
         .gap_1()
-        .px_3()
-        .py_1()
-        .rounded_full()
+        .px_2p5()
+        .py_0p5()
+        .rounded(theme.radius)
         .cursor_pointer()
         .text_xs()
         .when(active, |this| {
             this.bg(theme.selection)
-                .text_color(theme.primary)
+                .text_color(theme.foreground)
                 .font_medium()
                 .border_1()
-                .border_color(theme.primary.opacity(0.4))
-                .shadow(crate::theme::panel_card_shadow(cx))
+                .border_color(theme.primary.opacity(0.6))
                 .child(
                     gpui_kit::component::Icon::new(IconName::Check)
-                        .size(px(11.))
+                        .size(px(12.))
                         .text_color(theme.primary),
                 )
         })
@@ -773,7 +782,7 @@ fn render_filter_chip(
             this.bg(theme.popover)
                 .text_color(theme.muted_foreground)
                 .border_1()
-                .border_color(theme.border.opacity(0.6))
+                .border_color(theme.border)
                 .hover(move |s| s.bg(theme.accent).text_color(theme.foreground))
         })
         .child(label)

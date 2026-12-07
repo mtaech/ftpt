@@ -6,8 +6,21 @@ use photo_domain::{
 };
 use serde::{Deserialize, Serialize};
 
+/// 默认待复核相似度阈值（与 `AppConfig.recognition_review_threshold` 一致）
+pub const DEFAULT_REVIEW_THRESHOLD: f32 = 50.0;
+/// 默认待复核 Top-1/Top-2 间隔阈值（与 `AppConfig.recognition_review_gap_threshold` 一致）
+pub const DEFAULT_REVIEW_GAP_THRESHOLD: f32 = 3.0;
+
+fn default_review_threshold() -> f32 {
+    DEFAULT_REVIEW_THRESHOLD
+}
+
+fn default_review_gap_threshold() -> f32 {
+    DEFAULT_REVIEW_GAP_THRESHOLD
+}
+
 /// UI 级筛选条件（包含 photo_domain::FilterCriteria 全部字段 + ISO/焦距/镜头/关键词筛选）
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FilterCriteria {
     /// 格式精确匹配（大小写归一；RAW 为通配语义）
     pub format_filter: Option<ImageFormat>,
@@ -38,6 +51,37 @@ pub struct FilterCriteria {
     pub lens_filter: Vec<String>,
     /// 关键词筛选（包含任一选中关键词即中，空 = 不限）
     pub keyword_filter: Vec<String>,
+    /// 待复核主体判定：相似度阈值（低于此值进入复核队列；不计入 has_active_filters）
+    #[serde(default = "default_review_threshold")]
+    pub review_threshold: f32,
+    /// 待复核主体判定：Top-1/Top-2 间隔阈值（低于此值进入复核队列；不计入 has_active_filters）
+    #[serde(default = "default_review_gap_threshold")]
+    pub review_gap_threshold: f32,
+}
+
+impl Default for FilterCriteria {
+    fn default() -> Self {
+        Self {
+            format_filter: None,
+            taxon_names: Vec::new(),
+            date_from: None,
+            date_to: None,
+            min_rating: None,
+            color_label: None,
+            flag_filter: None,
+            unflagged_filter: false,
+            empty_source_only: false,
+            recognition_filter: RecognitionFilter::All,
+            iso_min: None,
+            iso_max: None,
+            focal_min: None,
+            focal_max: None,
+            lens_filter: Vec::new(),
+            keyword_filter: Vec::new(),
+            review_threshold: DEFAULT_REVIEW_THRESHOLD,
+            review_gap_threshold: DEFAULT_REVIEW_GAP_THRESHOLD,
+        }
+    }
 }
 
 /// 从当前目录照片收集「镜头」筛选候选项（去重 + 排序；空白忽略）。
@@ -329,6 +373,14 @@ pub fn filter_captures(items: &[CaptureMeta], criteria: &FilterCriteria) -> Vec<
                     continue;
                 }
             }
+            RecognitionFilter::NeedsReviewSubject => {
+                if !meta.has_subject_needing_review(
+                    criteria.review_threshold,
+                    criteria.review_gap_threshold,
+                ) {
+                    continue;
+                }
+            }
             RecognitionFilter::Unrecognized => {
                 if meta.recognition_status != Some(RecognitionStatus::Unrecognized) {
                     continue;
@@ -353,7 +405,28 @@ pub fn default_filter_criteria() -> FilterCriteria {
     FilterCriteria::default()
 }
 
-/// 是否有任一筛选生效（作为批量操作的安全边界）
+/// 统计当前目录下需要复核的照片数与待复核主体总数（§6.2 状态栏汇总用）。
+///
+/// 口径与 `RecognitionFilter::NeedsReviewSubject` 一致：
+/// - 照片数 = `has_subject_needing_review(threshold, gap_threshold)` 为真的照片数；
+/// - 主体数 = 全部照片中 `SubjectSummary::needs_review(threshold, gap_threshold)` 为真的主体总数。
+pub fn review_queue_summary(
+    metas: &[CaptureMeta],
+    threshold: f32,
+    gap_threshold: f32,
+) -> (usize, usize) {
+    let mut photo_count = 0usize;
+    let mut subject_count = 0usize;
+    for meta in metas {
+        if meta.has_subject_needing_review(threshold, gap_threshold) {
+            photo_count += 1;
+            subject_count += meta.needs_review_count(threshold, gap_threshold);
+        }
+    }
+    (photo_count, subject_count)
+}
+
+/// 是否有任一筛选生效（作为批量操作的安全边界；复核阈值本身不视为激活筛选）
 pub fn has_active_filters(criteria: &FilterCriteria) -> bool {
     criteria.format_filter.is_some()
         || !criteria.taxon_names.is_empty()
@@ -371,4 +444,97 @@ pub fn has_active_filters(criteria: &FilterCriteria) -> bool {
         || criteria.focal_max.is_some()
         || !criteria.lens_filter.is_empty()
         || !criteria.keyword_filter.is_empty()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use photo_domain::{Capture, RecognitionFailureStage, SourceFile, SubjectSummary};
+    use std::path::PathBuf;
+
+    fn make_meta(name: &str) -> CaptureMeta {
+        CaptureMeta::from_capture(
+            &Capture {
+                base_name: name.into(),
+                source_files: vec![SourceFile {
+                    path: PathBuf::from(format!("/photos/{name}.jpg")),
+                    format: ImageFormat::Jpeg,
+                    file_size: Some(1024),
+                }],
+                primary_index: 0,
+            },
+            0,
+        )
+    }
+
+    fn subj(
+        index: u32,
+        confidence: Option<f32>,
+        gap: Option<f32>,
+        verified: bool,
+        failure: RecognitionFailureStage,
+    ) -> SubjectSummary {
+        SubjectSummary {
+            index,
+            display_name: format!("种#{index}"),
+            confidence,
+            gap_to_runner_up: gap,
+            verified,
+            failure,
+            ..SubjectSummary::default()
+        }
+    }
+
+    #[test]
+    fn test_needs_review_subject_filter_and_summary() {
+        // 0: 一个高分主体（不入列）
+        let mut m0 = make_meta("ok");
+        m0.recognition_status = Some(RecognitionStatus::Confirmed);
+        m0.subjects = vec![subj(0, Some(80.0), Some(12.0), false, RecognitionFailureStage::None)];
+
+        // 1: 两个待复核主体（低相似度 49.9 + 低间隔 2.0）和一个已确认低分主体
+        let mut m1 = make_meta("flock");
+        m1.recognition_status = Some(RecognitionStatus::Confirmed);
+        m1.subjects = vec![
+            subj(0, Some(49.9), Some(10.0), false, RecognitionFailureStage::None),
+            subj(1, Some(72.0), Some(2.0), false, RecognitionFailureStage::None),
+            subj(2, Some(20.0), Some(0.5), true, RecognitionFailureStage::None),
+        ];
+
+        // 2: 全已确认 → 不入列
+        let mut m2 = make_meta("verified");
+        m2.recognition_status = Some(RecognitionStatus::Confirmed);
+        m2.subjects = vec![subj(0, Some(30.0), Some(1.0), true, RecognitionFailureStage::None)];
+
+        // 3: 失败主体 → 入列（1 只）
+        let mut m3 = make_meta("failed");
+        m3.recognition_status = Some(RecognitionStatus::NeedsReview);
+        m3.subjects = vec![subj(0, None, None, false, RecognitionFailureStage::Classification)];
+
+        let metas = vec![m0, m1, m2, m3];
+
+        let mut criteria = FilterCriteria::default();
+        assert_eq!(criteria.review_threshold, 50.0);
+        assert_eq!(criteria.review_gap_threshold, 3.0);
+        assert!(!has_active_filters(&criteria));
+
+        // 仅修改阈值本身不算激活筛选（不打开批量操作安全边界）
+        criteria.review_threshold = 70.0;
+        criteria.review_gap_threshold = 5.0;
+        assert!(!has_active_filters(&criteria));
+
+        // 恢复默认阈值并启用 NeedsReviewSubject
+        criteria.review_threshold = 50.0;
+        criteria.review_gap_threshold = 3.0;
+        criteria.recognition_filter = RecognitionFilter::NeedsReviewSubject;
+        assert!(has_active_filters(&criteria));
+
+        assert_eq!(filter_captures(&metas, &criteria), vec![1, 3]);
+        assert_eq!(review_queue_summary(&metas, 50.0, 3.0), (2, 3));
+
+        // 调高阈值到 85.0：m0 也命中
+        criteria.review_threshold = 85.0;
+        assert_eq!(filter_captures(&metas, &criteria), vec![0, 1, 3]);
+        assert_eq!(review_queue_summary(&metas, 85.0, 3.0), (3, 4));
+    }
 }

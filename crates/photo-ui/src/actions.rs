@@ -45,6 +45,9 @@ actions!(
         ToggleFocus,
         ToggleClipping,
         ToggleRegionSelect,
+        // 观片人机工程（Z = 主体框放大居中；L = 熄灯模式）
+        CenterSubject,
+        ToggleLightsOut,
         // 调整参数的复制 / 粘贴（Ctrl+Shift+C / Ctrl+Shift+V；不用系统剪贴板）
         CopyAdjustments,
         PasteAdjustments,
@@ -63,9 +66,36 @@ actions!(
         ToggleRightPanel,
         Rescan,
         OpenDirectory,
+        OpenImport,
+        ImportSubmit,
+        ImportTogglePreview,
+        ImportInvertSelection,
+        ImportSelectPrev,
+        ImportSelectNext,
+        ImportSelectUp,
+        ImportSelectDown,
         OpenSettings,
         // 导出（Ctrl+E：打开导出弹窗，导出当前筛选结果 / 已选照片）
         Export,
+        // 「保存到电脑」（方案 C：来源导航 + 保存面板）
+        StartCopy,
+        CancelCopy,
+        RefreshRemovableDrives,
         ToggleThemeMode,
+        // 群鸟多主体校核台（PhotoBrowser 入口 + SubjectReview 独立上下文）
+        OpenSubjectReview,
+        ReviewPrevSubject,
+        ReviewNextSubject,
+        ReviewPickCandidate1,
+        ReviewPickCandidate2,
+        ReviewPickCandidate3,
+        ReviewPickCandidate4,
+        ReviewPickCandidate5,
+        ReviewConfirmSubject,
+        ReviewDeleteSubject,
+        ReviewOpenCatalogSearch,
+        ReviewExit,
+        ReviewNextPhoto,
+        ReviewPrevPhoto,
     ]
 );

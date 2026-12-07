@@ -16,56 +16,48 @@ pub struct AccentPreset {
     pub hex: &'static str,
 }
 
-/// 设置页的颜色预设表。顺序按经典 Material 3 动态取色方案排列。
+/// 设置页的颜色预设表。第一项为默认极简墨白，其余为克制专业强调色。
 pub const ACCENT_PRESETS: &[AccentPreset] = &[
+    AccentPreset {
+        name: "极简墨白",
+        hex: "#111111",
+    },
+    AccentPreset {
+        name: "冷钢蓝",
+        hex: "#3b82f6",
+    },
     AccentPreset {
         name: "天青蓝",
         hex: "#00639b",
     },
     AccentPreset {
-        name: "薄荷青",
+        name: "雾青",
         hex: "#006874",
     },
     AccentPreset {
-        name: "碧玉绿",
+        name: "松绿",
         hex: "#386a20",
     },
     AccentPreset {
-        name: "琥珀金",
-        hex: "#8c5000",
+        name: "光学琥珀",
+        hex: "#c98a1c",
     },
     AccentPreset {
-        name: "木槿紫",
+        name: "暮紫",
         hex: "#6750a4",
     },
     AccentPreset {
-        name: "珊瑚红",
+        name: "朱砂",
         hex: "#ba1a1a",
     },
     AccentPreset {
-        name: "朱橙",
-        hex: "#f97316",
-    },
-    AccentPreset {
-        name: "靛蓝",
-        hex: "#3b82f6",
-    },
-    AccentPreset {
-        name: "紫罗兰",
-        hex: "#8b5cf6",
-    },
-    AccentPreset {
-        name: "玫红",
-        hex: "#ec4899",
-    },
-    AccentPreset {
-        name: "极简墨",
-        hex: "#111111",
+        name: "赤橙",
+        hex: "#ea580c",
     },
 ];
 
-/// 默认 seed：经典 Material You 天青蓝。
-pub const DEFAULT_ACCENT: &str = "#00639b";
+/// 默认 seed：极简墨白（单色退化）。
+pub const DEFAULT_ACCENT: &str = "#111111";
 
 /// seed chroma 低于此值视为「无彩」，走单色强调。
 const MONO_CHROMA_THRESHOLD: f64 = 8.0;
@@ -84,22 +76,22 @@ struct AccentTones {
     on_container: f64,
 }
 
-/// 单色（墨白）强调：把主色压到高对比的黑/白。
+/// 单色（墨白）强调：高对比纯黑/白。
 const MONO_LIGHT: AccentTones = AccentTones {
-    primary: 12.0,
+    primary: 10.0,
     on_primary: 100.0,
-    hover: 26.0,
-    active: 6.0,
-    container: 90.0,
-    on_container: 12.0,
+    hover: 22.0,
+    active: 4.0,
+    container: 92.0,
+    on_container: 10.0,
 };
 const MONO_DARK: AccentTones = AccentTones {
     primary: 95.0,
-    on_primary: 14.0,
+    on_primary: 10.0,
     hover: 100.0,
-    active: 86.0,
-    container: 26.0,
-    on_container: 92.0,
+    active: 85.0,
+    container: 20.0,
+    on_container: 94.0,
 };
 /// 彩色强调：标准的 Material 3 主色 tone（亮 40 / 暗 80）。
 const COLOR_LIGHT: AccentTones = AccentTones {
@@ -141,9 +133,9 @@ impl Scheme {
             (0.0, 0.0, 0.0, 0.0)
         } else {
             (
-                4.0,
+                0.0,
+                0.0,
                 8.0,
-                16.0,
                 hct.chroma().clamp(ACCENT_CHROMA_MIN, ACCENT_CHROMA_MAX),
             )
         };

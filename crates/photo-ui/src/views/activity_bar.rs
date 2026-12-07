@@ -6,42 +6,31 @@ use gpui_kit::component::{
 };
 use gpui_kit::{Context, IntoElement, Window, div, prelude::*, px};
 
-use crate::actions::{
-    OpenDirectory, ToggleLeftPanel, ToggleRightPanel, ToggleThemeMode, ToggleView,
-};
+use crate::actions::{OpenDirectory, Stats, ToggleThemeMode, ToggleView};
 use crate::state::{AppState, ViewMode};
 
+/// 左侧活动栏（40px 极简工具条）。
 pub fn render_left_activity_bar(
     state: &AppState,
     _window: &mut Window,
     cx: &mut Context<AppState>,
 ) -> impl IntoElement {
     let is_preview = state.view_mode == ViewMode::Preview;
+    let is_stats = state.view_mode == ViewMode::Stats;
 
     v_flex()
-        .w(px(50.))
+        .w(px(40.))
         .h_full()
         .items_center()
-        .py_3()
-        .gap_2()
+        .py_2()
+        .gap_1()
         .bg(cx.theme().sidebar)
         .border_r_1()
-        .border_color(cx.theme().border.opacity(0.5))
-        .child(render_rail_item(
-            "rail-toggle-left",
-            IconName::PanelLeft,
-            "切换左侧栏 (Ctrl+[)",
-            false,
-            false,
-            |_, window, cx| {
-                window.dispatch_action(Box::new(ToggleLeftPanel), cx);
-            },
-            cx,
-        ))
+        .border_color(cx.theme().border)
         .child(render_rail_item(
             "rail-open-dir",
             IconName::FolderOpen,
-            "打开照片目录 (Ctrl+O)",
+            "打开目录 (Ctrl+O)",
             false,
             false,
             |_, window, cx| {
@@ -52,9 +41,8 @@ pub fn render_left_activity_bar(
         .child(render_rail_item(
             "rail-toggle-preview",
             if is_preview {
-                IconName::LayoutDashboard
+                IconName::LayoutGrid
             } else {
-                // 🖼（Lucide image）：只有图标时 frame（#）跟"网格"分不清，换成语义直白的图片图标
                 IconName::Image
             },
             if is_preview {
@@ -66,6 +54,17 @@ pub fn render_left_activity_bar(
             false,
             |_, window, cx| {
                 window.dispatch_action(Box::new(ToggleView), cx);
+            },
+            cx,
+        ))
+        .child(render_rail_item(
+            "rail-stats",
+            IconName::ChartColumn,
+            "物种统计 (T)",
+            is_stats,
+            false,
+            |_, window, cx| {
+                window.dispatch_action(Box::new(Stats), cx);
             },
             cx,
         ))
@@ -91,33 +90,6 @@ pub fn render_left_activity_bar(
         ))
 }
 
-pub fn render_right_activity_bar(
-    _state: &AppState,
-    _window: &mut Window,
-    cx: &mut Context<AppState>,
-) -> impl IntoElement {
-    v_flex()
-        .w(px(50.))
-        .h_full()
-        .items_center()
-        .py_3()
-        .gap_2()
-        .bg(cx.theme().sidebar)
-        .border_l_1()
-        .border_color(cx.theme().border.opacity(0.5))
-        .child(render_rail_item(
-            "rail-toggle-right",
-            IconName::PanelRight,
-            "切换右侧信息栏 (Ctrl+])",
-            false,
-            false,
-            |_, window, cx| {
-                window.dispatch_action(Box::new(ToggleRightPanel), cx);
-            },
-            cx,
-        ))
-}
-
 fn render_rail_item(
     id: &'static str,
     icon: IconName,
@@ -129,9 +101,9 @@ fn render_rail_item(
 ) -> impl IntoElement {
     let theme = cx.theme();
     div()
-        .w(px(40.))
-        .h(px(32.))
-        .rounded_full()
+        .w(px(30.))
+        .h(px(30.))
+        .rounded(theme.radius)
         .flex()
         .items_center()
         .justify_center()

@@ -73,7 +73,8 @@ fn main() {
     let app = gpui_kit::application().with_assets(gpui_kit::assets::AllAssets);
     app.run(move |cx| {
         gpui_kit::component::init(cx);
-        photo_ui::theme::apply(None, false, None, None, cx);
+        let dark = std::env::var("PHOTO_SMOKE_DARK").is_ok();
+        photo_ui::theme::apply(None, dark, None, None, cx);
         AppState::register_keybindings(cx);
 
         // 窗口尺寸可用 PHOTO_SMOKE_WINDOW=WxH 覆盖（量不同宽度下的网格布局用）

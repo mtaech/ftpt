@@ -18,12 +18,10 @@ chrono = { version = "0.4", features = ["serde"] }
 dirs = "6"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "tiff", "webp", "bmp", "gif"] }
 jpeg-decoder = "0.3"
-oneshot = "0.1"
 ort = { version = "=2.0.0-rc.12", features = ["directml"] }
 parking_lot = "0.12"
 rawlib = { path = "crates/rawlib" }
 rayon = "1"
-regex-lite = "0.1"
 rfd = "0.14"
 rusqlite = { version = "0.40", features = ["bundled"] }
 rusqlite_migration = "2.6"
@@ -40,8 +38,6 @@ tracing-appender = "0.2"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "chrono"] }
 tracing-log = "0.2"
 walkdir = "2"
-winreg = "0.52"
-zune-core = "0.5"
 zune-jpeg = "0.5"
 
 [workspace.dependencies.tempfile]

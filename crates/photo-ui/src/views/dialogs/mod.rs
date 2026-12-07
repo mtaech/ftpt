@@ -14,6 +14,5 @@ pub use burst_confirm::render_burst_confirm_dialog;
 pub use delete_confirm::render_delete_confirm_dialog;
 pub use duplicates_dialog::render_duplicates_dialog;
 pub use export_dialog::render_export_dialog;
-pub use import_dialog::render_import_dialog;
 pub use rename_dialog::render_rename_dialog;
 pub use settings::{SettingsTab, render_settings_dialog};

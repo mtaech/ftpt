@@ -17,7 +17,10 @@ use std::rc::Rc;
 
 use gpui_kit::component::theme::{Theme, ThemeConfig, ThemeConfigColors, ThemeMode};
 use gpui_kit::component::{ActiveTheme as _, v_flex};
-use gpui_kit::{App, BoxShadow, Div, Hsla, Rgba, SharedString, Styled, Window, hsla, px};
+use gpui_kit::{
+    AnyElement, App, BoxShadow, Div, Hsla, IntoElement, ParentElement, Rgba, SharedString, Styled,
+    Window, div, hsla, px,
+};
 
 pub use scheme::{ACCENT_PRESETS, AccentPreset, DEFAULT_ACCENT, Scheme};
 
@@ -112,30 +115,30 @@ pub fn theme_config_with_font(
     let n = |tone: f64| s.n(tone);
     let nv = |tone: f64| s.nv(tone);
 
-    // ── Material 3 色调表面容器系统 ──
-    let background = n(if dark { 6.0 } else { 98.0 });
-    let chrome = n(if dark { 10.0 } else { 95.0 }); // sidebar / title_bar / status_bar
-    let content = n(if dark { 13.0 } else { 100.0 }); // list / table / button / accordion
-    let popover = n(if dark { 17.0 } else { 100.0 });
-    let surface2 = n(if dark { 15.0 } else { 92.0 }); // muted / secondary / tiles / skeleton
-    let surface_hover = n(if dark { 20.0 } else { 90.0 });
-    let surface_head = n(if dark { 14.0 } else { 94.0 });
-    let tab_track = n(if dark { 12.0 } else { 93.0 });
-    let surface_even = n(if dark { 13.0 } else { 97.0 });
-    let secondary_hover = n(if dark { 22.0 } else { 88.0 });
-    let secondary_active = n(if dark { 26.0 } else { 84.0 });
+    // ── Linear / Raycast 级纯中性灰表面阶梯（chroma 恒为 0） ──
+    let background = n(if dark { 5.0 } else { 97.0 });
+    let chrome = n(if dark { 8.0 } else { 98.5 }); // sidebar / title_bar / status_bar
+    let content = n(if dark { 10.0 } else { 100.0 }); // list / table / button / accordion
+    let popover = n(if dark { 12.0 } else { 100.0 });
+    let surface2 = n(if dark { 14.0 } else { 94.0 }); // muted / secondary / skeleton
+    let surface_hover = n(if dark { 17.0 } else { 92.0 });
+    let surface_head = n(if dark { 10.0 } else { 96.0 });
+    let tab_track = n(if dark { 6.0 } else { 94.0 });
+    let surface_even = n(if dark { 11.0 } else { 98.0 });
+    let secondary_hover = n(if dark { 20.0 } else { 90.0 });
+    let secondary_active = n(if dark { 24.0 } else { 86.0 });
 
-    let foreground = n(if dark { 90.0 } else { 10.0 });
-    let muted_foreground = nv(if dark { 68.0 } else { 45.0 });
-    let border = nv(if dark { 28.0 } else { 82.0 });
-    let row_border = nv(if dark { 22.0 } else { 88.0 });
-    let input = nv(if dark { 30.0 } else { 65.0 });
-    let window_border = nv(if dark { 32.0 } else { 75.0 });
-    let scrollbar_thumb = nv(if dark { 38.0 } else { 70.0 });
-    let scrollbar_thumb_hover = nv(if dark { 48.0 } else { 60.0 });
-    let switch_bg = nv(if dark { 32.0 } else { 80.0 });
-    let switch_thumb = n(if dark { 90.0 } else { 100.0 });
-    let slider_bar = nv(if dark { 30.0 } else { 85.0 });
+    let foreground = n(if dark { 93.0 } else { 10.0 });
+    let muted_foreground = nv(if dark { 60.0 } else { 46.0 });
+    let border = nv(if dark { 20.0 } else { 89.0 });
+    let row_border = nv(if dark { 16.0 } else { 92.0 });
+    let input = nv(if dark { 28.0 } else { 78.0 });
+    let window_border = nv(if dark { 24.0 } else { 82.0 });
+    let scrollbar_thumb = nv(if dark { 32.0 } else { 70.0 });
+    let scrollbar_thumb_hover = nv(if dark { 44.0 } else { 58.0 });
+    let switch_bg = nv(if dark { 28.0 } else { 80.0 });
+    let switch_thumb = n(if dark { 93.0 } else { 100.0 });
+    let slider_bar = nv(if dark { 26.0 } else { 85.0 });
 
     // ── accent 与 secondary 一族（Material You 动态色彩） ──
     let primary = s.primary();
@@ -208,7 +211,6 @@ pub fn theme_config_with_font(
         description_list_label: surface_head.clone(),
         description_list_label_foreground: foreground.clone(),
         skeleton: surface2.clone(),
-        tiles: surface2.clone(),
         border: border.clone(),
         input: input.clone(),
         window_border: window_border.clone(),
@@ -278,28 +280,26 @@ pub fn theme_config_with_font(
 
     let font_val = resolve_font(font_family);
 
-    ThemeConfig {
-        is_default: false,
-        name: SharedString::from(if dark {
-            "Material You 深色"
-        } else {
-            "Material You 浅色"
-        }),
-        mode: if dark {
-            ThemeMode::Dark
-        } else {
-            ThemeMode::Light
-        },
-        font_family: Some(font_val),
-        font_size: Some(14.0),
-        // 现代 Material 3 圆角：标准组件基础圆角 8px，大组件/卡片 16px
-        radius: Some(8),
-        radius_lg: Some(16),
-        // 开启柔和弥散阴影
-        shadow: Some(true),
-        colors,
-        ..Default::default()
-    }
+    let mut config = ThemeConfig::default();
+    config.is_default = false;
+    config.name = SharedString::from(if dark {
+        "Material You 深色"
+    } else {
+        "Material You 浅色"
+    });
+    config.mode = if dark {
+        ThemeMode::Dark
+    } else {
+        ThemeMode::Light
+    };
+    config.font_family = Some(font_val);
+    config.font_size = Some(14.0);
+    // 现代极简桌面圆角：控件 4px，顶层浮层/弹窗 6px；全局表面平铺无阴影
+    config.radius = Some(4);
+    config.radius_lg = Some(6);
+    config.shadow = Some(false);
+    config.colors = colors;
+    config
 }
 
 /// 应用主题：重建亮 / 暗两套配置并切到指定模式，应用全局主题色与字体。
@@ -343,50 +343,212 @@ pub fn card_surface(cx: &App) -> Hsla {
     cx.theme().popover
 }
 
-/// 面板卡片投影：现代 Material 3 Elevation 1 层次。
-pub fn panel_card_shadow(cx: &App) -> Vec<BoxShadow> {
-    let dark = is_dark(cx);
-    vec![
-        BoxShadow::new(px(0.), px(1.), hsla(0., 0., 0., if dark { 0.25 } else { 0.05 })).blur_radius(px(3.)),
-        BoxShadow::new(px(0.), px(1.), hsla(0., 0., 0., if dark { 0.15 } else { 0.03 })).blur_radius(px(2.)),
-    ]
+/// 观片背景底色的不透明度（熄灯模式下四周 UI 淡化到该值）。
+/// 0.12 是「还能看出轮廓但不抢眼」的档位（原型实测）。
+pub const LIGHTS_OUT_OPACITY: f32 = 0.12;
+
+/// 熄灯模式：把一块 chrome（顶栏 / 状态栏 / 活动栏 / 侧栏）在开启时整体淡出。
+///
+/// 只改不透明度、**不重排布局**（与「隐藏面板」是两件事：淡出不改变照片的显示尺寸，
+/// 所以按下 L 时画面不会跳）。关闭时原样返回，不包额外容器——正常路径的布局与从前完全一致。
+pub fn lights_out<E: IntoElement>(el: E, lights_out: bool) -> AnyElement {
+    if lights_out {
+        div()
+            .opacity(LIGHTS_OUT_OPACITY)
+            .child(el)
+            .into_any_element()
+    } else {
+        el.into_any_element()
+    }
 }
 
-/// 侧栏边缘投影。
-pub fn panel_edge_shadow(cx: &App, _towards_left: bool) -> Vec<BoxShadow> {
-    let dark = is_dark(cx);
-    vec![
-        BoxShadow::new(px(0.), px(0.), hsla(0., 0., 0., if dark { 0.18 } else { 0.04 })).blur_radius(px(6.)),
-    ]
+/// 观片画布（网格 / 导入 / 单图 / 幻灯片）的成套对比度令牌。
+///
+/// - `FollowTheme` + 浅色主题：使用柔和浅中性灰画布（`theme.background`）与深墨色前景，与工具栏统一；
+/// - `FollowTheme` + 深色主题：使用柔和深灰画布（`theme.list`），避免纯黑压抑感；
+/// - 固定暗房四档（纯黑 / 深炭灰 / 中灰 / 18% 灰）：固定中性灰阶不随主题反转，并自动抬升文字与强调色对比度。
+#[derive(Debug, Clone, Copy)]
+pub struct ViewingCanvasStyle {
+    pub bg: Hsla,
+    pub is_light: bool,
+    pub ink: Hsla,
+    pub ink_muted: Hsla,
+    pub tile_well: Hsla,
+    pub hover_border: Hsla,
+    pub accent: Hsla,
+    pub accent_fg: Hsla,
+    pub checkbox_unchecked_bg: Hsla,
+    pub checkbox_unchecked_border: Hsla,
+    pub warning: Hsla,
+    pub danger: Hsla,
+    pub badge_warning: Hsla,
+    pub badge_danger: Hsla,
+    pub hud_bg: Hsla,
+    pub hud_border: Hsla,
 }
 
-/// 浮动胶囊条阴影（M3 Elevation 3）：预览浮动工具条专用。
+/// 观片背景：把配置里的档位翻成画布底色（网格 / 导入 / 单图 / 幻灯片共用）。
+/// `FollowTheme` 按当前明暗主题取柔和中性灰；其余四档为固定中性灰阶参照，不随明暗反转。
+pub fn viewing_background_color(bg: photo_config::ViewingBackground, cx: &App) -> Hsla {
+    match bg.rgb() {
+        Some(rgb) => hex_to_hsla(const_rgb(rgb)),
+        None => {
+            let theme = cx.theme();
+            if is_dark(cx) {
+                theme.colors.list
+            } else {
+                theme.background
+            }
+        }
+    }
+}
+
+/// 计算观片画布在当前主题与背景档位下的全套对比度样式。
+pub fn viewing_canvas_style(bg: photo_config::ViewingBackground, cx: &App) -> ViewingCanvasStyle {
+    let theme = cx.theme();
+    let dark = is_dark(cx);
+    let canvas_bg = viewing_background_color(bg, cx);
+    let badge_warning: Hsla = gpui_kit::rgba(0xf5b9_44ff).into();
+    let badge_danger: Hsla = gpui_kit::rgba(0xf2b8_b5ff).into();
+
+    if bg == photo_config::ViewingBackground::FollowTheme {
+        if !dark {
+            return ViewingCanvasStyle {
+                bg: canvas_bg,
+                is_light: true,
+                ink: theme.foreground,
+                ink_muted: theme.muted_foreground,
+                tile_well: theme.muted,
+                hover_border: gpui_kit::rgba(0x0000_0038).into(),
+                accent: theme.primary,
+                accent_fg: theme.primary_foreground,
+                checkbox_unchecked_bg: theme.popover.opacity(0.92),
+                checkbox_unchecked_border: gpui_kit::rgba(0x0000_0048).into(),
+                warning: theme.warning,
+                danger: theme.danger,
+                badge_warning,
+                badge_danger,
+                hud_bg: theme.popover.opacity(0.94),
+                hud_border: theme.border,
+            };
+        }
+
+        return ViewingCanvasStyle {
+            bg: canvas_bg,
+            is_light: false,
+            ink: theme.foreground,
+            ink_muted: theme.muted_foreground,
+            tile_well: theme.muted,
+            hover_border: gpui_kit::rgba(0xffff_ff55).into(),
+            accent: theme.primary,
+            accent_fg: theme.primary_foreground,
+            checkbox_unchecked_bg: gpui_kit::rgba(0x0d0d_0fa8).into(),
+            checkbox_unchecked_border: gpui_kit::rgba(0xffff_ff88).into(),
+            warning: theme.warning,
+            danger: theme.danger,
+            badge_warning,
+            badge_danger,
+            hud_bg: gpui_kit::rgba(0x1414_16dc).into(),
+            hud_border: gpui_kit::rgba(0xffff_ff26).into(),
+        };
+    }
+
+    let (ink, ink_muted) = match bg {
+        photo_config::ViewingBackground::Gray18 => (
+            hex_to_hsla(const_rgb(0xffffff)),
+            hex_to_hsla(const_rgb(0xe0e0e4)),
+        ),
+        _ => (
+            hex_to_hsla(const_rgb(0xededef)),
+            hex_to_hsla(const_rgb(0x909098)),
+        ),
+    };
+
+    let primary = theme.primary;
+    let (accent, accent_fg): (Hsla, Hsla) = if primary.l < 0.30 && primary.s < 0.12 {
+        (ink, gpui_kit::rgba(0x1414_16ff).into())
+    } else if primary.l < 0.55 {
+        (
+            Hsla { l: 0.68, ..primary },
+            gpui_kit::rgba(0x1414_16ff).into(),
+        )
+    } else {
+        (primary, theme.primary_foreground)
+    };
+
+    let warning = if theme.warning.l < 0.55 {
+        badge_warning
+    } else {
+        theme.warning
+    };
+    let danger = if theme.danger.l < 0.55 {
+        badge_danger
+    } else {
+        theme.danger
+    };
+
+    ViewingCanvasStyle {
+        bg: canvas_bg,
+        is_light: false,
+        ink,
+        ink_muted,
+        tile_well: gpui_kit::rgba(0xffff_ff0a).into(),
+        hover_border: gpui_kit::rgba(0xffff_ff55).into(),
+        accent,
+        accent_fg,
+        checkbox_unchecked_bg: gpui_kit::rgba(0x0d0d_0fa8).into(),
+        checkbox_unchecked_border: gpui_kit::rgba(0xffff_ff88).into(),
+        warning,
+        danger,
+        badge_warning,
+        badge_danger,
+        hud_bg: gpui_kit::rgba(0x1414_16dc).into(),
+        hud_border: gpui_kit::rgba(0xffff_ff26).into(),
+    }
+}
+
+/// 观片画布上的高可读前景色：(主文字, 次级文字)。
+pub fn viewing_foreground(bg: photo_config::ViewingBackground, cx: &App) -> (Hsla, Hsla) {
+    let style = viewing_canvas_style(bg, cx);
+    (style.ink, style.ink_muted)
+}
+
+/// 面板卡片投影：极简桌面风保持平面层级，不加卡片阴影。
+pub fn panel_card_shadow(_cx: &App) -> Vec<BoxShadow> {
+    Vec::new()
+}
+
+/// 侧栏边缘投影：发丝边框分隔，不额外加阴影。
+pub fn panel_edge_shadow(_cx: &App, _towards_left: bool) -> Vec<BoxShadow> {
+    Vec::new()
+}
+
+/// 浮动 HUD 工具条阴影：预览/幻灯片悬浮控制条专用。
 pub fn floating_toolbar_shadow(cx: &App) -> Vec<BoxShadow> {
     let dark = is_dark(cx);
     vec![
-        BoxShadow::new(px(0.), px(6.), hsla(0., 0., 0., if dark { 0.35 } else { 0.12 })).blur_radius(px(16.)),
-        BoxShadow::new(px(0.), px(2.), hsla(0., 0., 0., if dark { 0.20 } else { 0.06 })).blur_radius(px(6.)),
+        BoxShadow::new(px(0.), px(6.), hsla(0., 0., 0., if dark { 0.36 } else { 0.14 })).blur_radius(px(16.)),
+        BoxShadow::new(px(0.), px(2.), hsla(0., 0., 0., if dark { 0.22 } else { 0.06 })).blur_radius(px(6.)),
     ]
 }
 
-/// 顶层浮层投影（M3 elevation 4/5）：弹窗专用。
+/// 顶层浮层投影：弹窗与右键菜单专用。
 pub fn overlay_shadow() -> Vec<BoxShadow> {
     vec![
-        BoxShadow::new(px(0.), px(12.), hsla(0., 0., 0., 0.22)).blur_radius(px(28.)),
-        BoxShadow::new(px(0.), px(4.), hsla(0., 0., 0., 0.12)).blur_radius(px(10.)),
+        BoxShadow::new(px(0.), px(12.), hsla(0., 0., 0., 0.28)).blur_radius(px(28.)),
+        BoxShadow::new(px(0.), px(4.), hsla(0., 0., 0., 0.14)).blur_radius(px(8.)),
     ]
 }
 
-/// 面板卡片容器：全宽纵列 + 现代圆角 (12px) + 柔和边框与微阴影。
+/// 面板卡片容器：全宽纵列 + 4px 圆角 + 发丝边框（无阴影）。
 pub fn panel_card(cx: &App) -> Div {
     let theme = Theme::global(cx);
     v_flex()
         .w_full()
-        .rounded(px(12.))
+        .rounded(theme.radius)
         .bg(card_surface(cx))
         .border_1()
-        .border_color(theme.border.opacity(0.65))
-        .shadow(panel_card_shadow(cx))
+        .border_color(theme.border)
 }
 
 /// 面板分区：柔和微细线 + 上间距。
@@ -462,10 +624,10 @@ mod tests {
             let (r, g, b) = rgb(&field(&c, name));
             assert!(r == g && g == b, "{name} 应无彩: {}", field(&c, name));
         }
-        // 现代 Material 3 圆角
-        assert_eq!(c.radius, Some(8));
-        assert_eq!(c.radius_lg, Some(16));
-        assert_eq!(c.shadow, Some(true));
+        // 极简桌面两档圆角，无全局阴影
+        assert_eq!(c.radius, Some(4));
+        assert_eq!(c.radius_lg, Some(6));
+        assert_eq!(c.shadow, Some(false));
         assert_eq!(c.mode, ThemeMode::Light);
     }
 
@@ -486,6 +648,15 @@ mod tests {
         // accent 带上 seed 色相（蓝：B 通道最大）
         let (r, _, b) = rgb(&field(&c, "primary"));
         assert!(b > r, "蓝色 seed 的主色应偏蓝");
+        // 表面与边框必须始终保持纯中性灰，不被彩色 seed 污染
+        for name in ["background", "popover", "list", "border"] {
+            let (sr, sg, sb) = rgb(&field(&c, name));
+            assert!(
+                sr == sg && sg == sb,
+                "彩色 seed 下表面 {name} 仍应纯中性无彩: {}",
+                field(&c, name)
+            );
+        }
     }
 
     #[test]

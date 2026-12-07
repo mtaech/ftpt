@@ -6,14 +6,18 @@
 //! 全部通过退出码 0；失败退出码 1。
 //!
 //! 覆盖：
-//!   1) 默认单层扫描；「仅添加并浏览」式递归视图被记录为当前视图模式
+//!   1) 默认单层扫描；显式递归打开的视图被记录为当前视图模式
 //!   2) F5 重扫**保持当前视图模式**（曾硬编码 false；改读配置后又漏了「递归视图 + 配置单层」）
 //!   3) **删除后重扫仍保持递归**：用户报「多选删除完成后所有图片都不显示了」——
-//!      删除前的视图是递归打开的（导入弹窗的「仅添加并浏览」），删除后的重扫退回单层，
+//!      删除前的视图是显式递归打开的，删除后的重扫退回单层，
 //!      子目录里的照片一张都匹配不上，列表看起来全空了（文件其实还在盘上）
 //!   4) Ctrl+Z 恢复后的重扫同样保持递归
 //!   5) 源文件被外部删除后重扫，列表里不再有它
 //!   6) 焦点图的源文件失踪后，预览 / 调整槽位一起清掉（别让面板挂着不存在的图）
+//!   7) 打开顶层无照片的目录自动包含子目录（「点击最近打开后是空的」的回归网）
+//!   8) **可移动设备（SD / CFexpress）上默认跳过 RAW**：卡上只有 JPG 进列表、
+//!      状态栏说明原因、F5 重扫仍跳过；判据撤销（拔卡）后 RAW 立刻回来
+//!      —— 用户口径「卡上默认跳过 raw，只预览 jpg」
 
 use std::path::Path;
 use std::time::Duration;
@@ -121,7 +125,7 @@ fn main() {
                     top_only == vec!["top.jpg".to_string()]
                 );
 
-                // ── 2) 模拟导入弹窗的「仅添加并浏览」：显式递归扫描（配置仍是单层）──
+                // ── 2) 显式递归扫描（配置仍是单层）──
                 let _ = async_cx.update(|cx| {
                     engine_ops::start_scan(task_state.clone(), smoke_dir.clone(), true, cx);
                 });
@@ -254,6 +258,18 @@ fn main() {
                 // 这里打开**另一个**目录（自愈判据只看「换了目录」），断言能自愈看到卡里的照片。
                 let card_dir = smoke_dir.join("card");
                 write_jpeg(&card_dir.join("DCIM").join("100_CANON").join("card.jpg"));
+                // 卡上再放一份同名 RAW：可移动设备上默认跳过 RAW，只浏览 JPG。
+                // 设备判定用 removable 的覆盖钩子（无头环境没有真读卡器）——
+                // 覆盖只认前缀，所以 start_scan 的判据与真机走的是同一条代码路径。
+                std::fs::write(
+                    card_dir.join("DCIM").join("100_CANON").join("card_raw.NEF"),
+                    b"raw-bytes",
+                )
+                .expect("写 RAW 素材失败");
+                photo_engine::removable::set_removable_override(
+                    Some(card_dir.clone()),
+                    Some("SMOKE-CARD".to_string()),
+                );
                 let _ = async_cx.update(|cx| {
                     engine_ops::start_scan(task_state.clone(), card_dir.clone(), false, cx);
                 });
@@ -273,12 +289,63 @@ fn main() {
                     "自愈后的视图模式是递归（后续重扫不会再变空）",
                     async_cx.update(|cx| task_state.read(cx).scan_recursive)
                 );
+                // ── 10) 可移动设备（SD/CF 卡）上默认跳过 RAW，只预览 JPG ──
+                // 用户口径：「如果打开的文件夹在 SD 卡或者 CFexpress 这种设备的时候，
+                // 默认跳过 raw，不显示 raw，只预览 jpg」。
+                check!(
+                    format!("卡上默认不显示 RAW（{card_items:?}）"),
+                    card_items.iter().all(|n| n != "card_raw.NEF")
+                );
+                check!(
+                    "JPG 照常显示（不是把卡整个跳过了）",
+                    card_items.iter().any(|n| n == "card.jpg")
+                );
+                let (skip_flag, device) = async_cx.update(|cx| {
+                    let s = task_state.read(cx);
+                    (s.scan_skip_raw, s.scan_removable_device.clone())
+                });
+                check!(
+                    format!("本次扫描记下「跳过了 RAW」与设备名（{skip_flag}, {device:?}）"),
+                    skip_flag && device.as_deref() == Some("SMOKE-CARD")
+                );
+                check!(
+                    "状态栏说明了为什么卡上没有 RAW（不是让用户以为文件丢了）",
+                    async_cx.update(|cx| {
+                        task_state
+                            .read(cx)
+                            .status_message
+                            .as_ref()
+                            .is_some_and(|(m, _)| m.contains("跳过 RAW"))
+                    })
+                );
                 fire(async_cx, handle, Box::new(Rescan));
                 pump(async_cx, 2500).await;
                 let card_after_f5 = items(async_cx);
                 check!(
                     format!("F5 之后卡里的照片还在（{card_after_f5:?}）"),
                     card_after_f5.iter().any(|n| n == "card.jpg")
+                );
+                check!(
+                    format!("F5 重扫仍然跳过 RAW（{card_after_f5:?}）"),
+                    card_after_f5.iter().all(|n| n != "card_raw.NEF")
+                );
+
+                // ── 11) 换到固定盘（拔卡 / 关掉开关）：RAW 必须回来 ──
+                // 证明「跳过 RAW」是**设备判据**而不是永久过滤：判据一变就得复原。
+                photo_engine::removable::set_removable_override(None, None);
+                fire(async_cx, handle, Box::new(Rescan));
+                pump(async_cx, 2500).await;
+                let card_unplugged = items(async_cx);
+                check!(
+                    format!("不在可移动设备上时 RAW 回来了（{card_unplugged:?}）"),
+                    card_unplugged.iter().any(|n| n == "card_raw.NEF")
+                );
+                check!(
+                    "跳过标记一并复位",
+                    async_cx.update(|cx| {
+                        let s = task_state.read(cx);
+                        !s.scan_skip_raw && s.scan_removable_device.is_none()
+                    })
                 );
 
                 let _ = std::fs::remove_dir_all(&smoke_dir);

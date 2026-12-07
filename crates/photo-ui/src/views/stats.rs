@@ -149,6 +149,7 @@ pub fn render_stats_view(
                     photo_total,
                     selected.as_deref(),
                     &state.stats_photos_scroll,
+                    state.thumb_image_cache.as_ref(),
                     cx,
                 )),
         )
@@ -189,7 +190,7 @@ fn render_stats_ranking(
                 .id(("stats-species-row", idx))
                 .w_full()
                 .p_2()
-                .rounded(px(8.))
+                .rounded(cx.theme().radius)
                 .bg(bg)
                 .border_1()
                 .border_color(border)
@@ -241,10 +242,9 @@ fn render_stats_ranking(
         .w(px(380.))
         .h_full()
         .bg(cx.theme().popover)
-        .rounded(px(14.))
+        .rounded(cx.theme().radius)
         .border_1()
-        .border_color(cx.theme().border.opacity(0.6))
-        .shadow(crate::theme::panel_card_shadow(cx))
+        .border_color(cx.theme().border)
         .p_3()
         .gap_2()
         .child(
@@ -274,6 +274,7 @@ fn render_stats_photos(
     total: usize,
     selected: Option<&str>,
     scroll: &ScrollHandle,
+    thumb_cache: Option<&gpui_kit::Entity<crate::image::LruImageCache>>,
     cx: &mut Context<AppState>,
 ) -> impl IntoElement + use<> {
     let panel_base = || {
@@ -281,10 +282,9 @@ fn render_stats_photos(
             .flex_1()
             .h_full()
             .bg(cx.theme().popover)
-            .rounded(px(14.))
+            .rounded(cx.theme().radius)
             .border_1()
-            .border_color(cx.theme().border.opacity(0.6))
-            .shadow(crate::theme::panel_card_shadow(cx))
+            .border_color(cx.theme().border)
     };
 
     let Some(species) = selected else {
@@ -325,9 +325,9 @@ fn render_stats_photos(
             .w(px(104.))
             .h(px(104.))
             .flex_shrink_0()
-            .rounded(px(8.))
+            .rounded(px(2.))
             .border_1()
-            .border_color(cx.theme().border.opacity(0.4))
+            .border_color(cx.theme().border)
             .bg(cx.theme().background)
             .overflow_hidden()
             .relative()
@@ -349,6 +349,7 @@ fn render_stats_photos(
         tile = match &p.thumb_path {
             Some(thumb) => tile.child(
                 img(thumb.clone())
+                    .when_some(thumb_cache, |el, c| el.image_cache(c))
                     .size_full()
                     .object_fit(gpui_kit::ObjectFit::Cover),
             ),
@@ -395,7 +396,7 @@ fn render_stats_photos(
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
                     .child(if truncated {
-                        format!("跨 {folder_kinds} 个文件夹 · 仅显示前 {} 条", photos.len())
+                        format!("跨 {folder_kinds} 个文件夹 / 仅显示前 {} 条", photos.len())
                     } else {
                         format!("跨 {folder_kinds} 个文件夹")
                     }),
@@ -440,11 +441,10 @@ fn render_stat_card(
     v_flex()
         .flex_1()
         .p_4()
-        .rounded(px(14.))
+        .rounded(cx.theme().radius)
         .bg(cx.theme().popover)
         .border_1()
-        .border_color(cx.theme().border.opacity(0.6))
-        .shadow(crate::theme::panel_card_shadow(cx))
+        .border_color(cx.theme().border)
         .gap_1()
         .child(
             div()

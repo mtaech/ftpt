@@ -16,9 +16,12 @@ pub fn render_title_bar(
     GpuiTitleBar::new().child(
         h_flex()
             .w_full()
-            .h(px(36.))
+            .h(px(34.))
             .items_center()
             .px_3()
+            .bg(cx.theme().title_bar)
+            .border_b_1()
+            .border_color(cx.theme().border)
             .text_xs()
             .child(
                 h_flex()
@@ -26,8 +29,8 @@ pub fn render_title_bar(
                     .gap_2()
                     .child(
                         Icon::new(IconName::Frame)
-                            .size(px(16.))
-                            .text_color(cx.theme().primary),
+                            .size(px(14.))
+                            .text_color(cx.theme().foreground),
                     )
                     .child(
                         div()

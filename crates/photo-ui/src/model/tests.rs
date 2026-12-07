@@ -72,10 +72,13 @@ fn test_taxon_options_include_subjects_and_skip_unrecognized() {
         photo_domain::SubjectSummary {
             display_name: "大山雀".to_string(),
             confidence: Some(70.0),
+            ..Default::default()
         },
         photo_domain::SubjectSummary {
+            index: 1,
             display_name: "远东山雀".to_string(),
             confidence: Some(55.0),
+            ..Default::default()
         },
     ];
     let mut b = make_meta("b", "/p/b.jpg", "JPEG");
@@ -83,6 +86,7 @@ fn test_taxon_options_include_subjects_and_skip_unrecognized() {
     b.subjects = vec![photo_domain::SubjectSummary {
         display_name: "<未识别>".to_string(),
         confidence: None,
+        ..Default::default()
     }];
 
     // 去重 + 按码位排序：大 (e5…) < 远 (e8…)
@@ -120,8 +124,8 @@ fn test_filter_captures_taxon_any_subject_match() {
     let mut m = make_meta("a", "/photos/a.jpg", "JPEG");
     m.taxon_name = Some("乌鸫".to_string());
     m.subjects = vec![
-        SubjectSummary { display_name: "乌鸫".to_string(), confidence: Some(88.0) },
-        SubjectSummary { display_name: "大山雀".to_string(), confidence: Some(77.0) },
+        SubjectSummary { display_name: "乌鸫".to_string(), confidence: Some(88.0), ..Default::default() },
+        SubjectSummary { index: 1, display_name: "大山雀".to_string(), confidence: Some(77.0), ..Default::default() },
     ];
     let mut criteria = FilterCriteria::default();
     criteria.taxon_names = vec!["大山雀".to_string()];
@@ -331,6 +335,40 @@ fn test_exceeds_master_res_boundary() {
     assert!(exceeds_master_res((1707.0, 4000.0), 2560));
 }
 
+/// 常规图的显示源：**显示像素**超过母版就切原文件——不再只认「1:1 哨兵」。
+///
+/// 回归用户报的「JPG 的解码不是全分辨率」：滚轮是连续缩放，几乎不可能精确落进
+/// 哨兵（preview_zoom == 0.0），旧实现在 2560 之后到 100% 之间一直放大母版（糊）。
+#[test]
+fn test_wants_original_switches_on_display_pixels_only() {
+    let master = 2560;
+    // 适应窗口（44MP JPEG 在 ~850px 视口里 ≈ 812px）不切：母版够用
+    assert!(!wants_original(false, (812.0, 541.0), master, true, false, false));
+    // 正好等于母版长边不切（1 像素之内不折腾），超一点就切
+    assert!(!wants_original(false, (2560.0, 1707.0), master, true, false, false));
+    assert!(wants_original(false, (2560.5, 1707.0), master, true, false, false));
+    // 「放大到 120%」这种中间档位也要切（旧实现不切 → 用户看到的糊）
+    assert!(wants_original(false, (3300.0, 2200.0), master, true, false, false));
+    // 1:1 哨兵：即使原图不大（显示 1600 < 母版 2560）也给真原文件（母版是重编码件）
+    assert!(wants_original(false, (1600.0, 1200.0), master, true, false, true));
+    // 原文件不在盘上（失踪文件）不能切
+    assert!(!wants_original(false, (8152.0, 5432.0), master, false, false, true));
+    // 调整态不切原文件（原文件没有烘焙参数，切过去会静默丢调整效果）
+    assert!(!wants_original(false, (8152.0, 5432.0), master, true, true, true));
+    // RAW 不走这条（渲染层解不了 RAW，走 wants_raw_full）
+    assert!(!wants_original(true, (8152.0, 5432.0), master, true, false, true));
+}
+
+/// RAW 的全分辨率母版判据：只有 RAW、超过母版、且不在调整态
+#[test]
+fn test_wants_raw_full_only_for_raw_over_master() {
+    let master = 2560;
+    assert!(wants_raw_full(true, (8152.0, 5432.0), master, false));
+    assert!(!wants_raw_full(true, (812.0, 541.0), master, false));
+    assert!(!wants_raw_full(true, (8152.0, 5432.0), master, true));
+    assert!(!wants_raw_full(false, (8152.0, 5432.0), master, false));
+}
+
 #[test]
 fn test_preview_math() {
     assert_eq!(clamp_pan_axis(500.0, 600.0, 10.0), 0.0); // disp <= container -> 0
@@ -354,6 +392,116 @@ fn test_preview_math() {
     assert!((old_img_pt_x - new_img_pt_x).abs() < 1e-6);
 }
 
+
+/// 滚轮滚动：只有溢出视口时才滚，否则交回缩放（用户报「单张视图下不能用滚轮滚动图片」）。
+#[test]
+fn test_wheel_scroll_only_when_content_overflows() {
+    let container = (400.0, 300.0);
+    // 图片完整可见：没有可滚动的方向 → None（调用方回退成缩放，滚轮不该是死的）
+    assert_eq!(wheel_scroll_pan((200.0, 150.0), container, (0.0, 0.0), (0.0, 50.0), false), None);
+    // 纵向溢出：滚轮向下（delta.y > 0）→ 看到图片下方，pan 变小
+    let panned = wheel_scroll_pan((400.0, 900.0), container, (0.0, 0.0), (0.0, 50.0), false).unwrap();
+    assert_eq!(panned.0, 0.0);
+    assert!(panned.1 < 0.0, "向下滚应露出图片下半部分：{panned:?}");
+    // 横向不溢出时，触控板横向分量无效（没得滚）
+    assert_eq!(wheel_scroll_pan((200.0, 900.0), container, (0.0, 0.0), (30.0, 0.0), false), None);
+}
+
+#[test]
+fn test_wheel_scroll_shift_prefers_horizontal_and_falls_back() {
+    let container = (400.0, 300.0);
+    // 横向溢出：Shift + 纵向滚轮 → 横向滚动
+    let panned = wheel_scroll_pan((900.0, 200.0), container, (0.0, 0.0), (0.0, 50.0), true).unwrap();
+    assert!(panned.0 < 0.0 && panned.1 == 0.0, "{panned:?}");
+    // 横向不溢出但纵向溢出：Shift 仍回落成纵向滚动，而不是什么都不做
+    let panned = wheel_scroll_pan((200.0, 900.0), container, (0.0, 0.0), (0.0, 50.0), true).unwrap();
+    assert!(panned.1 < 0.0 && panned.0 == 0.0, "{panned:?}");
+    // 触控板横向分量不需要 Shift
+    let panned = wheel_scroll_pan((900.0, 200.0), container, (0.0, 0.0), (-30.0, 0.0), false).unwrap();
+    assert!(panned.0 > 0.0, "{panned:?}");
+}
+
+#[test]
+fn test_wheel_scroll_clamps_to_image_edges() {
+    let container = (400.0, 300.0);
+    let first = wheel_scroll_pan((900.0, 200.0), container, (0.0, 0.0), (0.0, 10_000.0), true).unwrap();
+    // 到边界后再滚不再越界（图片边缘不会被拉进视口内）
+    let again = wheel_scroll_pan((900.0, 200.0), container, first, (0.0, 10_000.0), true).unwrap();
+    assert_eq!(first, again);
+    // 900 宽的图在 400 宽的视口里：左边缘最多推到 -(900-400)/2 = -250
+    assert_eq!(first.0, -250.0);
+}
+/// 1:1 是**哨兵值**：真实倍率是 `1 / fit`，不是 1。旧口径按 1.0 算，于是「在 1:1 按 +」
+/// 落到 `fit × 1.25`（大图比 1:1 小一大截，图反而缩了）——「放大缩小不舒畅」的元凶之一。
+#[test]
+fn test_effective_zoom_treats_one_to_one_as_one_over_fit() {
+    let fit = 0.4;
+    assert_eq!(effective_zoom(0.0, fit), 2.5); // 1:1
+    assert_eq!(effective_zoom(1.0, fit), 1.0); // 适应窗口
+    assert_eq!(effective_zoom(2.0, fit), 2.0); // fit × 2
+    // 从 1:1 放大一步：绝对尺寸 = 原图 1.25 倍（旧口径是 fit×1.25 = 0.5）
+    let zoomed = zoom_step(0.0, fit, 1.25);
+    assert!((fit * effective_zoom(zoomed, fit) - 1.25).abs() < 1e-9);
+    // 从 1:1 缩回「适应窗口」：正好落在哨兵 1.0 上
+    assert_eq!(zoom_step(0.0, fit, 1.0 / 2.5), 1.0);
+    // 再缩到下限也不越界
+    assert!(effective_zoom(zoom_step(0.0, fit, 1e-6), fit) >= ZOOM_MIN - 1e-9);
+    // 超大原图（fit=0.05 → 1:1 就是 20 倍）：从 1:1 按 + 至少不能反而缩水
+    let huge = zoom_step(0.0, 0.05, 1.25);
+    assert!(0.05 * effective_zoom(huge, 0.05) >= 1.0 - 1e-9);
+    // 缩放上限不把 1:1 封在外面
+    assert!(zoom_bounds(0.05).1 >= 20.0);
+}
+
+/// 滚轮：一格（150px）正好一档，触控板的小增量连续折算（不是固定 25% 的硬跳）。
+#[test]
+fn test_wheel_zoom_factor_is_continuous() {
+    assert!((wheel_zoom_factor(0.0) - 1.0).abs() < 1e-12);
+    assert!((wheel_zoom_factor(WHEEL_NOTCH_PX) - WHEEL_ZOOM_PER_NOTCH).abs() < 1e-12);
+    assert!((wheel_zoom_factor(-WHEEL_NOTCH_PX) - 1.0 / WHEEL_ZOOM_PER_NOTCH).abs() < 1e-12);
+    // 触控板一帧 30px ≈ +3.7%
+    let fine = wheel_zoom_factor(30.0);
+    assert!(fine > 1.0 && fine < 1.05, "{fine}");
+    // 两小步 = 一大步（指数映射可累加）
+    let two = wheel_zoom_factor(75.0) * wheel_zoom_factor(75.0);
+    assert!((two - WHEEL_ZOOM_PER_NOTCH).abs() < 1e-9);
+}
+
+/// 滚轮以光标为锚点：光标下的那个图像点在缩放前后不动（图片溢出视口时）。
+#[test]
+fn test_cursor_zoom_anchors_on_cursor_and_clamps() {
+    let fit = 0.5;
+    let disp = (2400.0, 1800.0);
+    let container = (1200.0, 900.0);
+    let pan = (0.0, 0.0);
+    let cursor = (200.0, 700.0); // 视口左下附近，刻意不是中心
+    let (zoom, new_pan) = cursor_zoom(1.0, fit, disp, container, pan, cursor, 1.2).unwrap();
+    assert!((zoom - 1.2).abs() < 1e-9);
+    let new_disp = (disp.0 * 1.2, disp.1 * 1.2);
+    let old_origin = (
+        preview_center_offset(disp.0, container.0) + pan.0,
+        preview_center_offset(disp.1, container.1) + pan.1,
+    );
+    let new_origin = (
+        preview_center_offset(new_disp.0, container.0) + new_pan.0,
+        preview_center_offset(new_disp.1, container.1) + new_pan.1,
+    );
+    let before_x = (cursor.0 - old_origin.0) / disp.0;
+    let after_x = (cursor.0 - new_origin.0) / new_disp.0;
+    let before_y = (cursor.1 - old_origin.1) / disp.1;
+    let after_y = (cursor.1 - new_origin.1) / new_disp.1;
+    assert!((before_x - after_x).abs() < 1e-6, "{before_x} vs {after_x}");
+    assert!((before_y - after_y).abs() < 1e-6, "{before_y} vs {after_y}");
+    // 缩到「适应窗口」：图片不再溢出 → 平移归零
+    let (_, fitted) = cursor_zoom(1.0, fit, disp, container, pan, cursor, 0.1).unwrap();
+    assert_eq!(fitted, (0.0, 0.0));
+    // 从 1:1 放大整整一档，正好回到 1:1 时吸附哨兵 0.0
+    let (to_one_to_one, _) = cursor_zoom(1.0, fit, disp, container, pan, cursor, 2.0).unwrap();
+    assert_eq!(to_one_to_one, 0.0);
+    // 尺寸 / 倍率不合法 → None（调用方不用重绘）
+    assert!(cursor_zoom(1.0, fit, (0.0, 0.0), container, pan, cursor, 1.2).is_none());
+    assert!(cursor_zoom(1.0, fit, disp, container, pan, cursor, 0.0).is_none());
+}
 #[test]
 fn test_region_bbox_from_drag_normalizes_and_clamps() {
     // 图片显示 div 在窗口里 (100,50) 起、800x600；拖 (300,200)→(500,350)
@@ -539,6 +687,85 @@ fn test_preview_dynamic_fit_and_centering() {
 }
 
 #[test]
+fn test_subject_center_fills_and_centers() {
+    // 4000x3000 原图，视口 1000x800，适应后 disp = 968x726（内边距 16）
+    let natural = (4000.0, 3000.0);
+    let container = (1000.0, 800.0);
+    let fit = preview_fit(container, natural);
+    // 画面正中一个 20%x20% 的主体
+    let bbox = (0.40, 0.40, 0.60, 0.60);
+    let (zoom, pan) = subject_center_transform(bbox, natural, container, fit).unwrap();
+
+    let scale = effective_zoom(zoom, fit) * fit;
+    let disp = (natural.0 * scale, natural.1 * scale);
+    let cx = (bbox.0 + bbox.2) / 2.0 * natural.0;
+    let cy = (bbox.1 + bbox.3) / 2.0 * natural.1;
+    let screen_x = preview_center_offset(disp.0, container.0) + pan.0 + cx * scale;
+    let screen_y = preview_center_offset(disp.1, container.1) + pan.1 + cy * scale;
+    assert!(
+        (screen_x - container.0 / 2.0).abs() < 1e-6,
+        "主体中心必须落在视口水平中心（{screen_x}）"
+    );
+    assert!(
+        (screen_y - container.1 / 2.0).abs() < 1e-6,
+        "主体中心必须落在视口垂直中心（{screen_y}）"
+    );
+
+    // 主体占视口 70%（受两边中较小者约束：这里水平方向是约束边）
+    let box_w = (bbox.2 - bbox.0) * natural.0 * scale;
+    let box_h = (bbox.3 - bbox.1) * natural.1 * scale;
+    let fill = (box_w / container.0).max(box_h / container.1);
+    assert!(
+        (fill - SUBJECT_FILL).abs() < 1e-6,
+        "主体应占视口 {SUBJECT_FILL}，实测 {fill}"
+    );
+}
+
+#[test]
+fn test_subject_center_clamps_at_image_edge() {
+    // 左上角的主体：居中会把图片边缘拉进视口，必须被 clamp_pan_axis 收住
+    let natural = (4000.0, 3000.0);
+    let container = (1000.0, 800.0);
+    let fit = preview_fit(container, natural);
+    let bbox = (0.0, 0.0, 0.15, 0.15);
+    let (zoom, pan) = subject_center_transform(bbox, natural, container, fit).unwrap();
+    let scale = effective_zoom(zoom, fit) * fit;
+    let disp = (natural.0 * scale, natural.1 * scale);
+    // 图片左边缘不能进入视口：offset_x <= 0
+    let offset_x = preview_center_offset(disp.0, container.0) + pan.0;
+    assert!(offset_x <= 1e-6, "图片左边缘不能进入视口（offset={offset_x}）");
+    // 且确实顶到了左边界（不是被居中逻辑拉回中间）
+    assert!(offset_x.abs() < 1e-6, "角落主体应贴边而不是居中（offset={offset_x}）");
+    assert_eq!(pan.0, clamp_pan_axis(disp.0, container.0, pan.0));
+}
+
+#[test]
+fn test_subject_center_degenerate_inputs_return_none() {
+    let natural = (4000.0, 3000.0);
+    let container = (1000.0, 800.0);
+    let fit = preview_fit(container, natural);
+    // 零尺寸框 / 非尺寸视口 / 非法 fit 都不该产出变换
+    assert!(subject_center_transform((0.4, 0.4, 0.4, 0.6), natural, container, fit).is_none());
+    assert!(subject_center_transform((0.4, 0.4, 0.6, 0.6), natural, (0.0, 800.0), fit).is_none());
+    assert!(subject_center_transform((0.4, 0.4, 0.6, 0.6), (0.0, 0.0), container, fit).is_none());
+    assert!(subject_center_transform((0.4, 0.4, 0.6, 0.6), natural, container, 0.0).is_none());
+}
+
+#[test]
+fn test_subject_center_respects_zoom_upper_bound() {
+    // 极小主体（1% 边长）在 24MP 图上：算出来的倍率会撞 1:1 上限，不能无限放大
+    let natural = (6000.0, 4000.0);
+    let container = (1200.0, 900.0);
+    let fit = preview_fit(container, natural);
+    let bbox = (0.5, 0.5, 0.51, 0.51);
+    let (zoom, _) = subject_center_transform(bbox, natural, container, fit).unwrap();
+    let (lo, hi) = zoom_bounds(fit);
+    let effective = effective_zoom(zoom, fit);
+    assert!(effective >= lo && effective <= hi, "倍率 {effective} 必须落在 {lo}..{hi}");
+    assert!(effective > 1.0, "小主体必须放大（{effective}）");
+}
+
+#[test]
 fn test_render_name_template() {
     let ctx = NameTemplateContext {
         name: "IMG_001".to_string(),
@@ -564,11 +791,12 @@ fn test_sort_option_value_round_trip() {
         SortBy::FileSize,
         SortBy::Rating,
         SortBy::Modified,
+        SortBy::LowestConfidence,
     ] {
         assert_eq!(sort_by_from_value(sort_by_value(sort)), sort);
     }
     // 选项表本身也要能和枚举对上（漏一个就会在下拉里少一项）
-    assert_eq!(SORT_OPTIONS.len(), 5);
+    assert_eq!(SORT_OPTIONS.len(), 6);
     for (value, _) in SORT_OPTIONS {
         assert_eq!(sort_by_value(sort_by_from_value(value)), value);
     }

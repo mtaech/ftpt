@@ -124,9 +124,9 @@ fn main() {
                     std::process::exit(1);
                 }
 
-                // 全局索引不可用（缺 models/ 导致 data_root() 拿不到）就没法验证
+                // 全局索引不可用（config_dir 无法打开 global.db）就没法验证
                 if read_state!(|s: &AppState| s.global_db.is_none()) {
-                    eprintln!("跳过：global.db 未打开（需仓库根有 models/ 与 data/bird_catalog.db）");
+                    eprintln!("跳过：global.db 未打开（需可写配置目录）");
                     std::process::exit(0);
                 }
 
@@ -372,25 +372,6 @@ fn main() {
                     format!("没换图时胶片条偏移不再变动（{offset_stable:.0}）"),
                     (offset_stable - offset_after).abs() < 0.5
                 );
-
-                // ── 5d) 导入弹窗内容滚动区接上了句柄 ──
-                async_cx.update(|cx| {
-                    let _ = handle.update(cx, |_view, window, cx| {
-                        task_state.update(cx, |s, cx| s.open_import_dialog(window, cx));
-                    });
-                });
-                pump(async_cx, 500).await;
-                let import_vp = read_state!(|s: &AppState| {
-                    f32::from(s.import_scroll.bounds().size.height)
-                });
-                check!(format!("导入弹窗内容滚动区拿到视口（{import_vp}）"), import_vp > 0.0);
-                async_cx.update(|cx| {
-                    task_state.update(cx, |s, cx| {
-                        s.active_dialog = None;
-                        cx.notify();
-                    });
-                });
-                pump(async_cx, 200).await;
 
                 // ── 6) 清理：清掉写入的全局索引行（两个文件夹都要清）──
                 let _ = async_cx.update(|cx| {

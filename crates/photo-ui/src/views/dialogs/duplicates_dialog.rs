@@ -14,6 +14,7 @@
 //! **作用域说明**：检测当前目录**全部照片**（与筛选栏无关），但剔除「同 stem 不同格式」
 //! 的多格式组——它们是同一画面的 RAW/JPEG 对（见 `model::duplicates` 文档）。
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 
@@ -26,9 +27,8 @@ use gpui_kit::component::{
 };
 use gpui_kit::{AnyElement, Context, IntoElement, Window, div, img, prelude::*, px};
 
-use photo_domain::Flag;
+use photo_domain::{CaptureMeta, Flag};
 
-use crate::image::{THUMB_SIZE_GRID, source_file_of};
 use crate::model::duplicates::{DuplicateGroup, THRESHOLD_OPTIONS, group_views, summarize};
 use crate::state::AppState;
 use crate::state::engine_ops::{
@@ -43,6 +43,11 @@ pub fn render_duplicates_dialog(
     let groups = group_views(&state.dup_groups);
     let (group_count, extra_count) = summarize(&state.dup_groups);
     let detecting = state.is_detecting_duplicates;
+    let meta_by_path: HashMap<&str, &CaptureMeta> = state
+        .items
+        .iter()
+        .map(|m| (m.primary_path.as_str(), m))
+        .collect();
 
     let mut body: Vec<AnyElement> = Vec::new();
     if detecting {
@@ -80,13 +85,13 @@ pub fn render_duplicates_dialog(
                 .child(
                     div()
                         .w_full()
-                        .h(px(6.))
-                        .rounded_full()
+                        .h(px(4.))
+                        .rounded(px(2.))
                         .bg(cx.theme().border)
                         .child(
                             div()
                                 .h_full()
-                                .rounded_full()
+                                .rounded(px(2.))
                                 .bg(cx.theme().primary)
                                 .w(gpui_kit::relative(pct)),
                         ),
@@ -116,7 +121,7 @@ pub fn render_duplicates_dialog(
         );
     } else {
         for (i, group) in groups.iter().enumerate() {
-            body.push(render_group_card(state, i, group, cx));
+            body.push(render_group_card(state, i, group, &meta_by_path, cx));
         }
     }
 
@@ -125,7 +130,7 @@ pub fn render_duplicates_dialog(
         None
     } else {
         Some(format!(
-            "{} 组 · {} 张多余 · 阈值 {} · {}{}",
+            "{} 组 / {} 张多余 / 阈值 {} / {}{}",
             group_count,
             extra_count,
             state.dup_threshold,
@@ -135,7 +140,7 @@ pub fn render_duplicates_dialog(
                 .map(|t| t.replace('T', " ").chars().take(19).collect::<String>())
                 .unwrap_or_else(|| "未落库".to_string()),
             if state.items.is_empty() {
-                " · 当前目录没有照片".to_string()
+                " / 当前目录没有照片".to_string()
             } else {
                 String::new()
             },
@@ -156,9 +161,9 @@ pub fn render_duplicates_dialog(
                 .w(px(760.))
                 .h(px(560.))
                 .bg(cx.theme().sidebar)
-                .rounded(px(20.))
+                .rounded(cx.theme().radius_lg)
                 .border_1()
-                .border_color(cx.theme().border.opacity(0.6))
+                .border_color(cx.theme().border)
                 .shadow(crate::theme::overlay_shadow())
                 .overflow_hidden()
                 // ── 标题栏 ──
@@ -280,12 +285,27 @@ fn render_group_card(
     state: &AppState,
     index: usize,
     group: &DuplicateGroup,
+    meta_by_path: &HashMap<&str, &CaptureMeta>,
     cx: &mut Context<AppState>,
 ) -> AnyElement {
     let mut members: Vec<AnyElement> = Vec::with_capacity(group.len());
-    members.push(member_tile(state, &group.keeper, true, index * 100, cx));
+    members.push(member_tile(
+        state,
+        &group.keeper,
+        true,
+        index * 100,
+        meta_by_path,
+        cx,
+    ));
     for (j, path) in group.extras.iter().enumerate() {
-        members.push(member_tile(state, path, false, index * 100 + j + 1, cx));
+        members.push(member_tile(
+            state,
+            path,
+            false,
+            index * 100 + j + 1,
+            meta_by_path,
+            cx,
+        ));
     }
 
     let pending = state.dup_pending_group == Some(index);
@@ -371,10 +391,10 @@ fn render_group_card(
         .flex_shrink_0()
         .p_3()
         .gap_2()
-        .rounded(px(14.))
+        .rounded(cx.theme().radius)
         .bg(cx.theme().popover)
         .border_1()
-        .border_color(cx.theme().border.opacity(0.6))
+        .border_color(cx.theme().border)
         .child(
             h_flex()
                 .w_full()
@@ -401,6 +421,7 @@ fn member_tile(
     path: &str,
     keeper: bool,
     key: usize,
+    meta_by_path: &HashMap<&str, &CaptureMeta>,
     cx: &mut Context<AppState>,
 ) -> AnyElement {
     let size = if keeper { 84.0 } else { 68.0 };
@@ -415,16 +436,9 @@ fn member_tile(
         cx.theme().border.opacity(0.5)
     };
     let muted = cx.theme().muted;
-    let thumb = state
-        .items
-        .iter()
-        .find(|m| m.primary_path == path)
-        .and_then(source_file_of)
-        .and_then(|source| {
-            state
-                .image_manager
-                .get_cached_thumb_path(&source, THUMB_SIZE_GRID)
-        });
+    let thumb = meta_by_path
+        .get(path)
+        .and_then(|meta| state.image_manager.ready_thumb_for_meta(meta));
 
     let tile = v_flex()
         .w(px(size))
@@ -437,7 +451,7 @@ fn member_tile(
                 .w(px(size))
                 .h(px(size))
                 .flex_shrink_0()
-                .rounded(px(8.))
+                .rounded(px(2.))
                 .border_2()
                 .border_color(border)
                 .bg(cx.theme().background)
@@ -460,6 +474,7 @@ fn member_tile(
                 })
                 .child(match thumb {
                     Some(thumb) => img(thumb)
+                        .when_some(state.thumb_image_cache.as_ref(), |el, c| el.image_cache(c))
                         .size_full()
                         .object_fit(gpui_kit::ObjectFit::Cover)
                         .into_any_element(),

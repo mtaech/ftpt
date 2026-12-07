@@ -4,7 +4,7 @@
 //! - 5 栏布局（左活动栏 48px + 左栏 200–480px + 中间主视图 + 右栏 200–480px + 右活动栏 48px）
 //! - 自定义标题栏 (36px) 与顶栏 Header (44px)
 //! - 底部状态栏 (24px)
-//! - 模态弹窗系统（设置、导入、导出、查重、纠错、连拍选优、批量确认）
+//! - 模态弹窗系统（设置、导出、查重、纠错、连拍选优、批量确认）
 //! - 全局动作分发与快捷键（§5.4 Esc 优先级链与 §5.6 键位总表）
 
 use gpui_kit::component::combobox::{ComboboxEvent, ComboboxState};
@@ -21,21 +21,14 @@ use photo_domain::{ColorLabel, Flag, Rating};
 use crate::actions::*;
 use crate::model::adjust::AdjustField;
 use crate::state::engine_ops::{
-    defer_entity_action, set_color_label, set_flag, set_rating, start_recognition, start_scan,
+    cancel_copy, defer_entity_action, refresh_removable_drives, set_color_label, set_flag,
+    set_rating, start_copy, start_recognition, start_scan,
 };
 use crate::state::{ActiveDialog, AppState, ViewMode};
 use crate::views::dialogs::*;
 use crate::views::*;
 
 pub type AppRoot = AppState;
-
-/// 导入弹窗文本框变化 → 排一次去抖重算（计划的实时化靠它，不再有「生成计划」按钮）。
-fn schedule_import_replan(cx: &mut Context<AppState>) {
-    let entity = cx.entity();
-    defer_entity_action(cx, entity, |entity, cx| {
-        crate::state::import::schedule_plan(entity, cx)
-    });
-}
 
 /// 从多选下拉事件里取当前选中值：Change（每次勾选）与 Confirm（关窗）都带完整选中集。
 fn combobox_values(
@@ -51,7 +44,10 @@ impl AppState {
     /// 从当前上下文构建应用状态；设置页的主题色输入框需要 Window 才能创建。
     pub fn build(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut state = Self::new();
+        state.thumb_image_cache = Some(crate::image::LruImageCache::new(256, cx));
+        state.preview_original_cache = Some(crate::image::LruImageCache::new(2, cx));
         state.focus_handle = Some(cx.focus_handle());
+        state.subject_review_focus_handle = Some(cx.focus_handle());
         // 自定义主题色输入框：初值 = 当前 seed（非法/缺失时回退默认墨白）
         let initial = crate::theme::resolve_seed(state.app_config.accent_color.as_deref());
         let accent_input = cx.new(|cx| {
@@ -129,8 +125,7 @@ impl AppState {
         state._sort_select_sub = Some(sort_select_sub);
         state._grid_cols_select_sub = Some(cols_select_sub);
         // 设置页「识别地区」下拉：全国 + 省级行政区（识别候选按地区裁剪鸟种）。
-        // 值空串 = 全国（不过滤）；地区在识别器装配时生效 → 变更即释放常驻识别器，
-        // 下次识别/框选自动按新地区重装（约 1-2s）。
+        // 值空串 = 全国（不过滤）；不卸载常驻识别器，推理前原地热更新地区掩码（<1ms）。
         let mut region_items: Vec<(&str, &str)> = vec![("", "全国")];
         region_items.extend(photo_recognize::CHINA_PROVINCES.iter().map(|p| (*p, *p)));
         let region_options = crate::state::app_state::choice_options(&region_items);
@@ -149,16 +144,11 @@ impl AppState {
                     let region = value.as_ref().to_string();
                     this.app_config.recognition_region = region.clone();
                     this.save_config();
-                    // 地区过滤在识别器装配时生效：释放常驻识别器，下次识别按新地区重装
-                    let taken = this.recognizer.lock().take();
                     this.set_status_message(if region.is_empty() {
-                        "识别地区已设为全国（不过滤）".to_string()
-                    } else if taken.is_some() {
-                        format!("识别地区已设为{region}，识别器将按新地区重新装配")
+                        "识别地区已设为 全国（不过滤，即时生效）".to_string()
                     } else {
-                        format!("识别地区已设为{region}（下次识别生效）")
+                        format!("识别地区已设为 {region}（即时生效）")
                     });
-                    drop(taken);
                     cx.notify();
                 }
             },
@@ -204,38 +194,6 @@ impl AppState {
         state._lens_filter_sub = Some(lens_sub);
         state._species_filter_sub = Some(species_sub);
 
-        // 导入弹窗输入框：目标根目录 / 重命名模板
-        state.import_dest_input =
-            Some(cx.new(|cx| {
-                InputState::new(window, cx).placeholder("/目标/根目录（不存在时自动创建）")
-            }));
-        state.import_rename_input = Some(cx.new(|cx| {
-            InputState::new(window, cx).placeholder("{name}_{date}_{seq}（留空 = 保留原名）")
-        }));
-        // 导入弹窗的两个文本框没有 Change 事件订阅，计划就只会「点了才更新」；
-        // 这里 observe 输入实体：文本一变（且确实变了）就同步进状态并排一次去抖重算。
-        if let Some(input) = state.import_dest_input.clone() {
-            let sub = cx.observe(&input, |state, input, cx| {
-                let text = input.read(cx).value().to_string();
-                if state.import.dest_root == text {
-                    return;
-                }
-                state.import.dest_root = text;
-                schedule_import_replan(cx);
-            });
-            state._import_input_subs.push(sub);
-        }
-        if let Some(input) = state.import_rename_input.clone() {
-            let sub = cx.observe(&input, |state, input, cx| {
-                let text = input.read(cx).value().to_string();
-                if state.import.rename_template == text {
-                    return;
-                }
-                state.import.rename_template = text;
-                schedule_import_replan(cx);
-            });
-            state._import_input_subs.push(sub);
-        }
         // 导出弹窗输入框：目标目录 / 命名模板
         state.export_dest_input = Some(cx.new(|cx| {
             InputState::new(window, cx).placeholder("/导出目标目录（不存在时自动创建）")
@@ -247,6 +205,14 @@ impl AppState {
         state.init_dock(window, cx);
         // 识别器空闲自动卸载（#17）：常驻约 600MB，按配置的空闲阈值自动释放
         crate::state::engine_ops::start_recognizer_idle_watch(cx.entity(), cx);
+        // 启动即刷新一次可移动设备列表（来源导航展示）。排到本轮 effect 之后：此刻实体
+        // 还在构造中，同步 update 会 panic；检测本身只读 /proc/mounts + sysfs，很轻。
+        // 这是 T7 对 left_panel 里进程内 Once 临时手法的替代（那次刷新已随之删除）。
+        let drives_entity = cx.entity().clone();
+        defer_entity_action(cx, drives_entity, |entity, cx| {
+            refresh_removable_drives(entity, cx);
+        });
+        state.init_browse_watch(cx);
         state
     }
 
@@ -255,66 +221,112 @@ impl AppState {
         cx.bind_keys(vec![
             // 导航与视图
             KeyBinding::new("escape", Escape, None),
-            KeyBinding::new("left", Prev, None),
-            KeyBinding::new("right", Next, None),
-            KeyBinding::new("home", Home, None),
-            KeyBinding::new("end", End, None),
-            KeyBinding::new("q", PrevMember, None),
-            KeyBinding::new("e", NextMember, None),
-            KeyBinding::new("g", ToggleView, None),
-            KeyBinding::new("s", Slideshow, None),
-            KeyBinding::new("space", TogglePlay, None),
-            KeyBinding::new("t", Stats, None),
-            KeyBinding::new("m", Map, None),
-            KeyBinding::new("=", ZoomIn, None),
-            KeyBinding::new("-", ZoomOut, None),
+            KeyBinding::new("left", Prev, Some("PhotoBrowser")),
+            KeyBinding::new("right", Next, Some("PhotoBrowser")),
+            KeyBinding::new("home", Home, Some("PhotoBrowser")),
+            KeyBinding::new("end", End, Some("PhotoBrowser")),
+            KeyBinding::new("q", PrevMember, Some("PhotoBrowser")),
+            KeyBinding::new("e", NextMember, Some("PhotoBrowser")),
+            KeyBinding::new("g", ToggleView, Some("PhotoBrowser")),
+            KeyBinding::new("s", Slideshow, Some("PhotoBrowser")),
+            KeyBinding::new("space", TogglePlay, Some("PhotoBrowser")),
+            KeyBinding::new("t", Stats, Some("PhotoBrowser")),
+            KeyBinding::new("m", Map, Some("PhotoBrowser")),
+            KeyBinding::new("=", ZoomIn, Some("PhotoBrowser")),
+            KeyBinding::new("-", ZoomOut, Some("PhotoBrowser")),
             // 评分 0–5
-            KeyBinding::new("0", Rate0, None),
-            KeyBinding::new("1", Rate1, None),
-            KeyBinding::new("2", Rate2, None),
-            KeyBinding::new("3", Rate3, None),
-            KeyBinding::new("4", Rate4, None),
-            KeyBinding::new("5", Rate5, None),
+            KeyBinding::new("0", Rate0, Some("PhotoBrowser")),
+            KeyBinding::new("1", Rate1, Some("PhotoBrowser")),
+            KeyBinding::new("2", Rate2, Some("PhotoBrowser")),
+            KeyBinding::new("3", Rate3, Some("PhotoBrowser")),
+            KeyBinding::new("4", Rate4, Some("PhotoBrowser")),
+            KeyBinding::new("5", Rate5, Some("PhotoBrowser")),
             // 色标 6–9, ctrl-6
-            KeyBinding::new("6", SetColorRed, None),
-            KeyBinding::new("7", SetColorYellow, None),
-            KeyBinding::new("8", SetColorGreen, None),
-            KeyBinding::new("9", SetColorBlue, None),
-            KeyBinding::new("ctrl-6", SetColorPurple, None),
+            KeyBinding::new("6", SetColorRed, Some("PhotoBrowser")),
+            KeyBinding::new("7", SetColorYellow, Some("PhotoBrowser")),
+            KeyBinding::new("8", SetColorGreen, Some("PhotoBrowser")),
+            KeyBinding::new("9", SetColorBlue, Some("PhotoBrowser")),
+            KeyBinding::new("ctrl-6", SetColorPurple, Some("PhotoBrowser")),
             // 旗标 P, X, U
-            KeyBinding::new("p", SetFlagPick, None),
-            KeyBinding::new("x", SetFlagReject, None),
-            KeyBinding::new("u", ClearFlag, None),
+            KeyBinding::new("p", SetFlagPick, Some("PhotoBrowser")),
+            KeyBinding::new("x", SetFlagReject, Some("PhotoBrowser")),
+            KeyBinding::new("u", ClearFlag, Some("PhotoBrowser")),
             // 连拍选优与删除
-            KeyBinding::new("k", BurstCull, None),
-            KeyBinding::new("delete", Delete, None),
-            KeyBinding::new("backspace", Delete, None),
+            KeyBinding::new("k", BurstCull, Some("PhotoBrowser")),
+            KeyBinding::new("delete", Delete, Some("PhotoBrowser")),
+            KeyBinding::new("backspace", Delete, Some("PhotoBrowser")),
             // 识别与叠加
-            KeyBinding::new("b", RecognizeSelected, None),
-            KeyBinding::new("ctrl-b", RecognizeAllUnrecognized, None),
-            KeyBinding::new("ctrl-shift-b", ReRecognizeAll, None),
-            KeyBinding::new("v", ToggleBbox, None),
-            KeyBinding::new("f", ToggleFocus, None),
-            KeyBinding::new("o", ToggleClipping, None),
+            KeyBinding::new("b", RecognizeSelected, Some("PhotoBrowser")),
+            KeyBinding::new("ctrl-b", RecognizeAllUnrecognized, Some("PhotoBrowser")),
+            KeyBinding::new("ctrl-shift-b", ReRecognizeAll, Some("PhotoBrowser")),
+            KeyBinding::new("v", ToggleBbox, Some("PhotoBrowser")),
+            KeyBinding::new("f", ToggleFocus, Some("PhotoBrowser")),
+            KeyBinding::new("o", ToggleClipping, Some("PhotoBrowser")),
+            // 观片人机工程：Z = 主体框放大居中（无检测框时提示并保持现状），
+            // L = 熄灯模式（淡出顶栏/侧栏/状态栏，聚焦照片；再按恢复）。
+            // 键位与产品干路无冲突：z 空闲（Ctrl+Z 仍是撤销），l 自对比视图删除后空闲。
+            KeyBinding::new("z", CenterSubject, Some("PhotoBrowser")),
+            KeyBinding::new("l", ToggleLightsOut, Some("PhotoBrowser")),
             // 调整微调：[ / ] = 0.3 EV（一档），Shift 加速到 0.9 EV（三档）——与滑杆同一步进
-            KeyBinding::new("ctrl-shift-c", CopyAdjustments, None),
-            KeyBinding::new("ctrl-shift-v", PasteAdjustments, None),
-            KeyBinding::new("[", AdjustExposureDown, None),
-            KeyBinding::new("]", AdjustExposureUp, None),
-            KeyBinding::new("shift-[", AdjustExposureDownCoarse, None),
-            KeyBinding::new("shift-]", AdjustExposureUpCoarse, None),
+            KeyBinding::new("ctrl-shift-c", CopyAdjustments, Some("PhotoBrowser")),
+            KeyBinding::new("ctrl-shift-v", PasteAdjustments, Some("PhotoBrowser")),
+            KeyBinding::new("[", AdjustExposureDown, Some("PhotoBrowser")),
+            KeyBinding::new("]", AdjustExposureUp, Some("PhotoBrowser")),
+            KeyBinding::new("shift-[", AdjustExposureDownCoarse, Some("PhotoBrowser")),
+            KeyBinding::new("shift-]", AdjustExposureUpCoarse, Some("PhotoBrowser")),
             // 选择与面板与系统
-            KeyBinding::new("ctrl-a", SelectAll, None),
-            KeyBinding::new("ctrl-d", DeselectAll, None),
-            KeyBinding::new("ctrl-z", Undo, None),
+            KeyBinding::new("ctrl-a", SelectAll, Some("PhotoBrowser")),
+            KeyBinding::new("ctrl-d", DeselectAll, Some("PhotoBrowser")),
+            KeyBinding::new("ctrl-z", Undo, Some("PhotoBrowser")),
             // 剪贴板：复制当前照片（文本框内的 Ctrl+C 由 Input 自己处理，优先于本绑定）
-            KeyBinding::new("ctrl-c", CopyImage, None),
-            KeyBinding::new("ctrl-[", ToggleLeftPanel, None),
-            KeyBinding::new("ctrl-]", ToggleRightPanel, None),
-            KeyBinding::new("f5", Rescan, None),
-            KeyBinding::new("ctrl-o", OpenDirectory, None),
-            KeyBinding::new("ctrl-e", Export, None),
+            KeyBinding::new("ctrl-c", CopyImage, Some("PhotoBrowser")),
+            KeyBinding::new("ctrl-[", ToggleLeftPanel, Some("PhotoBrowser")),
+            KeyBinding::new("ctrl-]", ToggleRightPanel, Some("PhotoBrowser")),
+            KeyBinding::new("f5", Rescan, Some("PhotoBrowser")),
+            KeyBinding::new("ctrl-o", OpenDirectory, Some("PhotoBrowser")),
+            KeyBinding::new("ctrl-shift-i", OpenImport, Some("PhotoBrowser")),
+            KeyBinding::new("ctrl-enter", ImportSubmit, Some("ImportDialog")),
+            KeyBinding::new("up", PrevMember, Some("ImportGrid")),
+            KeyBinding::new("down", NextMember, Some("ImportGrid")),
+            KeyBinding::new("home", Home, Some("ImportGrid")),
+            KeyBinding::new("end", End, Some("ImportGrid")),
+            KeyBinding::new("left", Prev, Some("ImportGrid")),
+            KeyBinding::new("right", Next, Some("ImportGrid")),
+            KeyBinding::new("shift-left", ImportSelectPrev, Some("ImportGrid")),
+            KeyBinding::new("shift-right", ImportSelectNext, Some("ImportGrid")),
+            KeyBinding::new("shift-up", ImportSelectUp, Some("ImportGrid")),
+            KeyBinding::new("shift-down", ImportSelectDown, Some("ImportGrid")),
+            KeyBinding::new("ctrl-a", SelectAll, Some("ImportGrid")),
+            KeyBinding::new("ctrl-d", DeselectAll, Some("ImportGrid")),
+            KeyBinding::new("ctrl-i", ImportInvertSelection, Some("ImportGrid")),
+            KeyBinding::new("space", TogglePlay, Some("ImportGrid")),
+            KeyBinding::new("enter", ImportTogglePreview, Some("ImportGrid")),
+            KeyBinding::new("g", ImportTogglePreview, Some("ImportGrid")),
+            KeyBinding::new("ctrl-e", Export, Some("PhotoBrowser")),
+            // 「保存到电脑」：Ctrl+Shift+S 开始复制。任务建议的 Ctrl+Shift+C 已被
+            // 「复制调整参数」（CopyAdjustments）占用，故避开；取消复制走保存面板按钮，
+            // 不占键位（Esc 语义已多，不抢）。
+            KeyBinding::new("ctrl-shift-s", StartCopy, Some("PhotoBrowser")),
             KeyBinding::new("ctrl-,", OpenSettings, None),
+            // ── 群鸟多主体校核台（§6.6：独立 SubjectReview 上下文，1–5 绝不触发照片评分）──
+            KeyBinding::new("r", OpenSubjectReview, Some("PhotoBrowser")),
+            KeyBinding::new("left", ReviewPrevSubject, Some("SubjectReview")),
+            KeyBinding::new("right", ReviewNextSubject, Some("SubjectReview")),
+            KeyBinding::new("1", ReviewPickCandidate1, Some("SubjectReview")),
+            KeyBinding::new("2", ReviewPickCandidate2, Some("SubjectReview")),
+            KeyBinding::new("3", ReviewPickCandidate3, Some("SubjectReview")),
+            KeyBinding::new("4", ReviewPickCandidate4, Some("SubjectReview")),
+            KeyBinding::new("5", ReviewPickCandidate5, Some("SubjectReview")),
+            KeyBinding::new("enter", ReviewConfirmSubject, Some("SubjectReview")),
+            KeyBinding::new("delete", ReviewDeleteSubject, Some("SubjectReview")),
+            KeyBinding::new("backspace", ReviewDeleteSubject, Some("SubjectReview")),
+            KeyBinding::new("/", ReviewOpenCatalogSearch, Some("SubjectReview")),
+            KeyBinding::new("escape", ReviewExit, Some("SubjectReview")),
+            KeyBinding::new("n", ReviewNextPhoto, Some("SubjectReview")),
+            KeyBinding::new("p", ReviewPrevPhoto, Some("SubjectReview")),
+            KeyBinding::new("ctrl-z", Undo, Some("SubjectReview")),
+            KeyBinding::new("z", CenterSubject, Some("SubjectReview")),
+            KeyBinding::new("v", ToggleBbox, Some("SubjectReview")),
         ]);
     }
 }
@@ -362,7 +374,42 @@ fn is_before_after_key(key: &str) -> bool {
 
 impl Render for AppState {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // 延迟触发的校核面板切换 / 焦点归还（无 Window 入口如信息栏点击时设置标志，这里收口）
+        let just_scheduled_review = self.pending_activate_review_panel;
+        if self.pending_activate_review_panel {
+            self.pending_activate_review_panel = false;
+            cx.defer_in(window, |this, window, cx| {
+                this.activate_subject_review_panel(window, cx);
+            });
+        }
+        // 兜底守卫：若右栏已折叠或用户通过鼠标切离「校核」Tab，即使 Dock 未触发 LayoutChanged，
+        // 也在本帧同步退出 SubjectReview 键盘上下文并归还主浏览器焦点。
+        if !just_scheduled_review
+            && self.subject_review_focus
+            && let Some(area) = self.dock_area.clone()
+        {
+            self.sync_review_focus_to_dock(&area, cx);
+        }
+        if self.pending_focus_root {
+            self.pending_focus_root = false;
+            if let Some(root) = self.focus_handle.clone() {
+                window.on_next_frame(move |window, cx| root.focus(window, cx));
+            }
+        }
+        // 熄灯模式（L）：只淡出四周 chrome，中央画面与布局不变
+        let lights_out = self.lights_out;
+        let root_key_context = if self.active_dialog.is_some() {
+            "PhotoModal"
+        } else if self.catalog_search_open {
+            "SubjectReviewSearch"
+        } else if self.subject_review_focus {
+            "SubjectReview"
+        } else {
+            "PhotoBrowser"
+        };
         v_flex()
+            // 模态弹窗与校核搜索拥有本地键盘；校核态切到 SubjectReview 避免 1–5 触发照片评分。
+            .key_context(root_key_context)
             .size_full()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
@@ -370,9 +417,25 @@ impl Render for AppState {
             .when_some(self.focus_handle.clone(), |this, handle| {
                 this.track_focus(&handle)
             })
+            // 外部文件/目录拖放：直接拉起导入工作区（或在导入窗空闲时切换来源）
+            .on_drop::<gpui_kit::ExternalPaths>(cx.listener(
+                |_this, paths: &gpui_kit::ExternalPaths, window, cx| {
+                    let dropped = paths.paths().to_vec();
+                    if dropped.is_empty() {
+                        return;
+                    }
+                    let entity = cx.entity().clone();
+                    window.defer(cx, move |window, cx| {
+                        crate::state::engine_ops::handle_external_drop(
+                            entity, dropped, window, cx,
+                        );
+                    });
+                },
+            ))
             // 右键菜单的键盘导航（§13.4）：只有菜单打开时才吃键；根视图持有焦点，
             // 菜单作为子节点不需要自己抢焦点。Esc 走下面的 Escape action（handle_escape 第 0 优先级）。
             .on_key_down(cx.listener(|this, event: &gpui_kit::KeyDownEvent, _window, cx| {
+                if this.active_dialog.is_some() { return; }
                 // before/after：按住反斜杠看原图（按键重复会反复投递，set_before_after 内幂等）
                 if is_before_after_key(&event.keystroke.key) {
                     this.set_before_after(true, cx);
@@ -406,12 +469,18 @@ impl Render for AppState {
                 }
             }))
             // ── 键位动作绑定 ──
-            .on_action(cx.listener(|this, _: &Escape, _window, cx| {
+            .on_action(cx.listener(|this, _: &Escape, window, cx| {
+                let had_dialog = this.active_dialog.is_some();
                 if !this.handle_escape() {
                     if this.selected_indices.len() > 1 {
                         if let Some(&first) = this.selected_indices.first() {
                             this.select_single(first);
                         }
+                    }
+                }
+                if had_dialog && this.active_dialog.is_none() {
+                    if let Some(focus) = this.focus_handle.clone() {
+                        window.on_next_frame(move |window, cx| focus.focus(window, cx));
                     }
                 }
                 cx.notify();
@@ -508,7 +577,7 @@ impl Render for AppState {
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &TogglePlay, _window, cx| {
-                // 有模态弹窗时忽略：导入审阅里按空格的本意绝不是「切到幻灯片」
+                // 有模态弹窗时忽略：弹窗里按空格的本意绝不是「切到幻灯片」
                 if this.active_dialog.is_some() {
                     return;
                 }
@@ -529,17 +598,17 @@ impl Render for AppState {
                 this.map_overlay = !this.map_overlay;
                 cx.notify();
             }))
+            // 缩放一步（= / −）：1:1 是哨兵值，真实倍率 1/fit —— 换算收在
+            // AppState::zoom_preview_step 里，别在这里按 preview_zoom 直接乘
             .on_action(cx.listener(|this, _: &ZoomIn, _window, cx| {
                 if this.view_mode == ViewMode::Preview {
-                    let cur_zoom = if this.preview_zoom == 0.0 { 1.0 } else { this.preview_zoom };
-                    this.preview_zoom = (cur_zoom * 1.25).clamp(0.1, 10.0);
+                    this.zoom_preview_step(1.25);
                     cx.notify();
                 }
             }))
             .on_action(cx.listener(|this, _: &ZoomOut, _window, cx| {
                 if this.view_mode == ViewMode::Preview {
-                    let cur_zoom = if this.preview_zoom == 0.0 { 1.0 } else { this.preview_zoom };
-                    this.preview_zoom = (cur_zoom / 1.25).clamp(0.1, 10.0);
+                    this.zoom_preview_step(1.0 / 1.25);
                     cx.notify();
                 }
             }))
@@ -604,16 +673,18 @@ impl Render for AppState {
             }))
             // ── 连拍选优与删除 ──
             .on_action(cx.listener(|this, _: &BurstCull, _window, cx| {
-                this.active_dialog = Some(ActiveDialog::BurstConfirm);
-                cx.notify();
+                if this.try_open_dialog(ActiveDialog::BurstConfirm) {
+                    cx.notify();
+                }
             }))
             .on_action(cx.listener(|this, _: &Delete, _window, cx| {
                 // 与批量删除同一套口径：先确认再进回收站（§13：以前 Delete 键无确认直接删）
                 if this.mark_indices().is_empty() {
                     return;
                 }
-                this.active_dialog = Some(ActiveDialog::DeleteConfirm);
-                cx.notify();
+                if this.try_open_dialog(ActiveDialog::DeleteConfirm) {
+                    cx.notify();
+                }
             }))
             // ── 识别 ──
             .on_action(cx.listener(|_this, _: &RecognizeSelected, _window, cx| {
@@ -675,6 +746,20 @@ impl Render for AppState {
                 }
                 cx.notify();
             }))
+            // Z：主体框放大居中（网格态先切到单图；无检测框/无尺寸时只提示，不动画面）
+            .on_action(cx.listener(|this, _: &CenterSubject, _window, cx| {
+                this.center_on_subject(cx);
+            }))
+            // L：熄灯模式（只淡出四周 UI，不重排布局）
+            .on_action(cx.listener(|this, _: &ToggleLightsOut, _window, cx| {
+                this.lights_out = !this.lights_out;
+                this.set_status_message(if this.lights_out {
+                    "熄灯模式已开启（L 恢复）"
+                } else {
+                    "熄灯模式已关闭"
+                });
+                cx.notify();
+            }))
             .on_action(cx.listener(|this, _: &ToggleRegionSelect, _window, cx| {
                 // 框选模式：关时清掉框与拖拽状态（开时保留进行中的框，继续画）
                 this.region_select = !this.region_select;
@@ -704,8 +789,8 @@ impl Render for AppState {
             .on_action(cx.listener(|this, _: &Rescan, _window, cx| {
                 if let Some(dir) = this.current_dir.clone() {
                     // 递归与否跟**当前视图的扫描模式**走（start_scan 记录）：以前这里硬编码
-                    // false，用户报「刷新后列表不对」；改成读配置后又漏了另一半——导入的
-                    // 「仅添加并浏览」是显式递归的视图，读配置（默认单层）会把列表刷空。
+                    // false，用户报「刷新后列表不对」；改成读配置后又漏了另一半——显式递归
+                    // 打开的视图（如顶层无照片时的自愈），读配置（默认单层）会把列表刷空。
                     let recursive = this.scan_recursive;
                     let entity = cx.entity().clone();
                     defer_entity_action(cx, entity, move |entity, cx| {
@@ -714,21 +799,112 @@ impl Render for AppState {
                 }
             }))
             .on_action(cx.listener(|this, _: &OpenSettings, window, cx| {
+                if this.active_dialog == Some(ActiveDialog::Import) {
+                    return;
+                }
                 this.sync_accent_input(window, cx);
                 this.sync_font_input(window, cx);
                 this.sync_font_select(window, cx);
-                this.active_dialog = Some(ActiveDialog::Settings);
-                cx.notify();
+                if this.try_open_dialog(ActiveDialog::Settings) {
+                    cx.notify();
+                }
             }))
             .on_action(cx.listener(|this, _: &Export, window, cx| {
                 this.open_export_dialog(window, cx);
+            }))
+            // ── 保存到电脑（方案 C，T7）──
+            .on_action(cx.listener(|_this, _: &StartCopy, _window, cx| {
+                // 与识别 / 扫描同一套纪律：动作在 AppState 的监听器里跑，同步调
+                // engine_ops::start_copy 会撞上「实体正在被更新」，排到 effect 之后。
+                let entity = cx.entity().clone();
+                defer_entity_action(cx, entity, |entity, cx| {
+                    start_copy(entity, cx);
+                });
+            }))
+            .on_action(cx.listener(|_this, _: &CancelCopy, _window, cx| {
+                let entity = cx.entity().clone();
+                defer_entity_action(cx, entity, |entity, cx| {
+                    cancel_copy(entity, cx);
+                });
+            }))
+            .on_action(cx.listener(|_this, _: &RefreshRemovableDrives, _window, cx| {
+                let entity = cx.entity().clone();
+                defer_entity_action(cx, entity, |entity, cx| {
+                    refresh_removable_drives(entity.clone(), cx);
+                    if let Some(session) = entity.read(cx).import_session.clone() {
+                        session.update(cx, |s, cx| s.refresh_devices(cx));
+                    }
+                });
             }))
             .on_action(cx.listener(|this, _: &ToggleThemeMode, window, cx| {
                 this.toggle_theme(Some(window), cx);
                 cx.notify();
             }))
+            // ── 群鸟多主体校核台动作分发（§6.3 / §6.5 / §6.6）──
+            .on_action(cx.listener(|this, _: &OpenSubjectReview, window, cx| {
+                this.open_subject_review_in_window(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ReviewPrevSubject, _window, cx| {
+                this.step_review_subject(-1, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ReviewNextSubject, _window, cx| {
+                this.step_review_subject(1, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ReviewPickCandidate1, _window, cx| {
+                if let Some(idx) = this.selected_subject_index {
+                    crate::state::review_ops::pick_subject_candidate(this, idx, 0, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ReviewPickCandidate2, _window, cx| {
+                if let Some(idx) = this.selected_subject_index {
+                    crate::state::review_ops::pick_subject_candidate(this, idx, 1, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ReviewPickCandidate3, _window, cx| {
+                if let Some(idx) = this.selected_subject_index {
+                    crate::state::review_ops::pick_subject_candidate(this, idx, 2, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ReviewPickCandidate4, _window, cx| {
+                if let Some(idx) = this.selected_subject_index {
+                    crate::state::review_ops::pick_subject_candidate(this, idx, 3, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ReviewPickCandidate5, _window, cx| {
+                if let Some(idx) = this.selected_subject_index {
+                    crate::state::review_ops::pick_subject_candidate(this, idx, 4, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ReviewConfirmSubject, _window, cx| {
+                if let Some(idx) = this.selected_subject_index {
+                    crate::state::review_ops::confirm_subject(this, idx, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ReviewDeleteSubject, _window, cx| {
+                if let Some(idx) = this.selected_subject_index {
+                    if this.subject_delete_confirm == Some(idx) {
+                        crate::state::review_ops::delete_subject(this, idx, cx);
+                    } else {
+                        this.subject_delete_confirm = Some(idx);
+                        this.set_status_message("再按一次 Delete 确认删除当前主体（Esc 取消）");
+                        cx.notify();
+                    }
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ReviewOpenCatalogSearch, window, cx| {
+                this.open_catalog_search(Some(window), cx);
+            }))
+            .on_action(cx.listener(|this, _: &ReviewExit, window, cx| {
+                this.exit_subject_review(Some(window), cx);
+            }))
+            .on_action(cx.listener(|this, _: &ReviewNextPhoto, _window, cx| {
+                this.step_review_photo(1, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ReviewPrevPhoto, _window, cx| {
+                this.step_review_photo(-1, cx);
+            }))
             .on_action(cx.listener(|this, _: &Undo, _window, cx| {
-                // 带 folder_db：调整参数类 op 要写回库（文件类 op 不用库，行为不变）
+                // 带 folder_db：调整参数 / 识别校核类 op 要写回库（文件类 op 不用库，行为不变）
                 let outcomes = this.undo_last_op();
                 if !outcomes.is_empty() {
                     let success = outcomes.iter().filter(|o| o.result.is_ok()).count();
@@ -736,9 +912,16 @@ impl Render for AppState {
                     let from_trash = outcomes
                         .iter()
                         .any(|o| matches!(o.op, photo_engine::undo::UndoOp::Trash { .. }));
+                    let all_recognition = outcomes
+                        .iter()
+                        .all(|o| matches!(o.op, photo_engine::undo::UndoOp::Recognition { .. }));
+                    let rec_refreshed =
+                        crate::state::review_ops::refresh_recognition_after_undo(this, &outcomes, cx);
                     let msg = if failed == 0 {
                         if from_trash {
                             format!("已从回收站恢复 {success} 项")
+                        } else if all_recognition && rec_refreshed > 0 {
+                            format!("已撤销识别校核 {rec_refreshed} 项")
                         } else {
                             format!("撤销完成：{success} 项")
                         }
@@ -755,7 +938,9 @@ impl Render for AppState {
                         format!("撤销：成功 {success} 项、失败/跳过 {failed} 项（{reason}）")
                     };
                     this.set_status_message(msg);
-                    if let Some(dir) = this.current_dir.clone() {
+                    if !all_recognition
+                        && let Some(dir) = this.current_dir.clone()
+                    {
                         // 撤销后的重扫同样保持当前视图模式（撤销可能恢复的是子目录里的照片）
                         let recursive = this.scan_recursive;
                         let entity = cx.entity().clone();
@@ -770,6 +955,10 @@ impl Render for AppState {
             }))
             .on_action(cx.listener(|this, _: &CopyImage, _window, cx| {
                 this.copy_current_image_to_clipboard(cx);
+            }))
+            .on_action(cx.listener(|_this, _: &OpenImport, window, cx| {
+                let entity = cx.entity();
+                window.defer(cx, move |window, cx| crate::state::engine_ops::open_import(entity, window, cx));
             }))
             .on_action(cx.listener(|_this, _: &OpenDirectory, window, cx| {
                 // 目录对话框统一走 folder_picker：Linux 上 rfd 的 portal 后端在 GPUI
@@ -788,19 +977,22 @@ impl Render for AppState {
             // 系统已经画了标题栏（服务端装饰）就不要再画一条，避免两条标题栏。
             .when(
                 matches!(window.window_decorations(), Decorations::Client { .. }),
-                |this| this.child(render_title_bar(self, window, cx)),
+                |this| this.child(crate::theme::lights_out(render_title_bar(self, window, cx), lights_out)),
             )
             // ── 2. 顶栏 Header (44px) ──
-            .child(render_header(self, window, cx))
+            .child(crate::theme::lights_out(render_header(self, window, cx), lights_out))
             // ── 3. 主体工作区（左活动栏 + Dock 工作区 + 右活动栏） ──
             .child(
                 h_flex()
                     .w_full()
                     .flex_1()
                     .overflow_hidden()
-                    // 左活动栏 48px（常驻，§9.2）
-                    .child(render_left_activity_bar(self, window, cx))
-                    // Dock 工作区：左停靠区（文件树/批量操作）+ 中央主视图 + 右停靠区（信息/调整）
+                    // 左活动栏 40px
+                    .child(crate::theme::lights_out(
+                        render_left_activity_bar(self, window, cx),
+                        lights_out,
+                    ))
+                    // Dock 工作区：左停靠区（文件树/批量操作）+ 中央主视图 + 右停靠区（信息/调整/保存）
                     // 边缘可拖宽、Ctrl+[ / Ctrl+] 折叠显隐，宽度持久化到配置
                     .child(
                         div()
@@ -808,20 +1000,22 @@ impl Render for AppState {
                             .h_full()
                             .overflow_hidden()
                             .when_some(self.dock_area.clone(), |this, area| this.child(area)),
-                    )
-                    // 右活动栏 48px（常驻，§9.2）
-                    .child(render_right_activity_bar(self, window, cx)),
+                    ),
             )
             // ── 4. 底部状态栏 (24px) ──
-            .child(render_status_bar(self, window, cx))
+            .child(crate::theme::lights_out(render_status_bar(self, window, cx), lights_out))
             // ── 5. 活动弹窗遮罩 ──
             .when_some(self.active_dialog.clone(), |this, dialog| {
                 this.child(match dialog {
+                    ActiveDialog::Import => {
+                        if let Some(session) = self.import_session.clone() {
+                            session.into_any_element()
+                        } else {
+                            div().into_any_element()
+                        }
+                    }
                     ActiveDialog::Settings => {
                         render_settings_dialog(self, window, cx).into_any_element()
-                    }
-                    ActiveDialog::Import => {
-                        render_import_dialog(self, window, cx).into_any_element()
                     }
                     ActiveDialog::Export => {
                         render_export_dialog(self, window, cx).into_any_element()

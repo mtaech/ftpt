@@ -1,8 +1,7 @@
 //! 胶片条几何与「切图自动定位」的纯逻辑（对应 §9.6）。
 //!
 //! 抽出来的原因：这三处数字（项宽 / 间距 / 左右 padding）以前只写在 `views/filmstrip.rs` 里，
-//! 而「把当前那张滚进可视区」需要在状态层按同一套公式反推偏移量——两处各写一遍必然漂移
-//! （导入弹窗那对公式就吃过这个亏）。
+//! 而「把当前那张滚进可视区」需要在状态层按同一套公式反推偏移量——两处各写一遍必然漂移。
 
 /// 缩略图项宽（px，手册 §9.6）
 pub const THUMB_W: f32 = 96.0;
@@ -52,9 +51,74 @@ pub fn ensure_visible_offset(
     Some(target)
 }
 
+/// 滚轮 → 新的胶片条横向偏移（gpui 的 `offset.x` 口径：向右滚为**负**，范围 `[-max_offset, 0]`）；
+/// 返回 `None` 表示这一下滚轮不改变位置（增量可忽略，或已经在边界上）。
+///
+/// 为什么需要这层映射：胶片条只有横向可滚，而 `h_virtual_list` 内部
+/// `.overflow_scroll().lock_scroll_axis()` 把滚动轴**锁死**——普通滚轮（不按 Shift）
+/// 只给纵向增量，纵向增量不会转成横向，于是胶片条纹丝不动（只有 Shift+滚轮才动，
+/// 那是平台层把纵向换成了 `delta.x`）。这里取**主导分量**映射到横向：
+/// - 普通滚轮 → `delta_y`；Shift+滚轮 / 触控板横向滑动 → 平台已经给 `delta_x`
+/// - 两个分量都非零（触控板斜向）→ 只取较大的那个，避免一次手势滚两倍
+///
+/// `max_offset` 是 gpui `ScrollHandle::max_offset()` 的正数口径（内容宽 − 视口宽）。
+pub fn wheel_scroll_offset(
+    current: f32,
+    max_offset: f32,
+    delta_x: f32,
+    delta_y: f32,
+) -> Option<f32> {
+    let delta = if delta_x.abs() >= delta_y.abs() {
+        delta_x
+    } else {
+        delta_y
+    };
+    if delta.abs() < 0.01 {
+        return None;
+    }
+    // gpui 的 offset 只会落在 [-max, 0]：向右滚 → 更负。越界钳制自己做，
+    // `ScrollHandle::set_offset` 不钳（它只写值，钳制发生在下一次布局）。
+    let next = (current + delta).clamp(-max_offset.max(0.0), 0.0);
+    ((next - current).abs() >= 0.01).then_some(next)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_wheel_scroll_offset_uses_vertical_delta_without_shift() {
+        // 普通滚轮：只有纵向增量（X11 口径：向下滚 delta_y < 0）→ 横向往右走
+        assert_eq!(wheel_scroll_offset(0.0, 1000.0, 0.0, -150.0), Some(-150.0));
+        assert_eq!(wheel_scroll_offset(-400.0, 1000.0, 0.0, -150.0), Some(-550.0));
+        // 继续往下滚 → 再往右；往上滚 → 往回走，但不能越过 0
+        assert_eq!(wheel_scroll_offset(-100.0, 1000.0, 0.0, -150.0), Some(-250.0));
+        assert_eq!(wheel_scroll_offset(-100.0, 1000.0, 0.0, 150.0), Some(0.0));
+    }
+
+    #[test]
+    fn test_wheel_scroll_offset_keeps_horizontal_delta_for_shift_and_trackpad() {
+        // Shift+滚轮 / 触控板横向：平台已经换算到 delta_x，照旧直接用
+        assert_eq!(wheel_scroll_offset(-500.0, 1000.0, 350.0, 0.0), Some(-150.0));
+        // 已经在最左，再往回滚就是不动
+        assert_eq!(wheel_scroll_offset(0.0, 1000.0, 350.0, 0.0), None);
+        // 斜向手势：只认主导分量，不叠加（否则一次滚两倍）
+        assert_eq!(wheel_scroll_offset(-500.0, 1000.0, 300.0, -40.0), Some(-200.0));
+        assert_eq!(wheel_scroll_offset(-500.0, 1000.0, 40.0, -300.0), Some(-800.0));
+    }
+
+    #[test]
+    fn test_wheel_scroll_offset_clamps_and_reports_no_change() {
+        // 右边界：滚到底再往下滚 → 不动（None，调用方也不用重绘）
+        assert_eq!(wheel_scroll_offset(-1000.0, 1000.0, 0.0, -150.0), None);
+        // 左边界
+        assert_eq!(wheel_scroll_offset(0.0, 1000.0, 0.0, 150.0), None);
+        // 没有滚动范围（内容没撑满视口）
+        assert_eq!(wheel_scroll_offset(0.0, 0.0, 0.0, -150.0), None);
+        // 空的 / 亚像素增量
+        assert_eq!(wheel_scroll_offset(-100.0, 1000.0, 0.0, 0.0), None);
+        assert_eq!(wheel_scroll_offset(-100.0, 1000.0, 0.005, 0.004), None);
+    }
 
     #[test]
     fn test_content_width_matches_manual_layout() {

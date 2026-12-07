@@ -275,6 +275,70 @@ fn main() {
                         && !read_state!(|s: &AppState| s.is_recognizing)
                 );
 
+                // ── 8.5) 切换地区后再点框选：不卸载常驻识别器，且 region_filter_active() 即刻翻转 ──
+                let region_asset_present = std::env::var("PHOTO_DATA_DIR").is_ok()
+                    || repo_root.join("data/taxon/bird_regions.json").exists();
+                if region_asset_present {
+                    let path1 = read_state!(|s: &AppState| {
+                        std::path::PathBuf::from(&s.items[1].primary_path)
+                    });
+                    async_cx.update(|cx| {
+                        task_state.update(cx, |s, _| {
+                            s.app_config.recognition_region = "浙江省".to_string();
+                        });
+                    });
+                    async_cx.update(|cx| {
+                        start_region_recognition(
+                            task_state.clone(),
+                            path1.clone(),
+                            BBox::new(0.2, 0.2, 0.7, 0.7),
+                            cx,
+                        );
+                    });
+                    for _ in 0..800 {
+                        pump(async_cx, 50).await;
+                        if !read_state!(|s: &AppState| s.region_recognizing) {
+                            break;
+                        }
+                    }
+                    let (resident_zj, active_zj) = read_state!(|s: &AppState| {
+                        let g = s.recognizer.lock();
+                        (g.is_some(), g.as_ref().map(|r| r.region_filter_active()).unwrap_or(false))
+                    });
+                    check!(
+                        "切换浙江省后框选不卸载常驻识别器且 region_filter_active() 为 true",
+                        resident_zj && active_zj
+                    );
+
+                    async_cx.update(|cx| {
+                        task_state.update(cx, |s, _| {
+                            s.app_config.recognition_region.clear();
+                        });
+                    });
+                    async_cx.update(|cx| {
+                        start_region_recognition(
+                            task_state.clone(),
+                            path1,
+                            BBox::new(0.25, 0.25, 0.75, 0.75),
+                            cx,
+                        );
+                    });
+                    for _ in 0..800 {
+                        pump(async_cx, 50).await;
+                        if !read_state!(|s: &AppState| s.region_recognizing) {
+                            break;
+                        }
+                    }
+                    let (resident_all, active_all) = read_state!(|s: &AppState| {
+                        let g = s.recognizer.lock();
+                        (g.is_some(), g.as_ref().map(|r| r.region_filter_active()).unwrap_or(true))
+                    });
+                    check!(
+                        "切回全国后框选不卸载常驻识别器且 region_filter_active() 翻转为 false",
+                        resident_all && !active_all
+                    );
+                }
+
                 // ── 9) 回归（用户报「框选识别出来了，结果栏却显示『无记录』」）──
                 // 信息栏主行只读顶层 taxon_name；框选是「追加主体」，若旧记录是
                 // Unrecognized（顶层无结论、subjects 空），顶层不同步就会一直空白。
@@ -367,6 +431,8 @@ fn main() {
                         confidence: Some(68.3),
                         candidates: vec![],
                         failure: photo_domain::RecognitionFailureStage::None,
+                        source: photo_domain::SubjectSource::Auto,
+                        verified: false,
                     }],
                 };
                 let _ = read_state!(|s: &AppState| {

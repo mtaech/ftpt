@@ -18,6 +18,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use gpui_kit::component::slider::{SliderEvent, SliderValue};
+use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AppContext as _, Bounds, Point, WindowBounds, WindowOptions, px, size};
 
 use photo_ui::actions::{AdjustExposureUp, AdjustExposureUpCoarse, Rescan, ToggleClipping};
@@ -365,6 +366,79 @@ fn main() {
                     "原文件从未被改写",
                     std::fs::read(&photo).unwrap_or_default() == original_bytes
                 );
+
+                // ── 加载反馈（§9.6）：高倍放大要等两段，两段都得有「正在…」 ──
+                // 用户报「放大到一定程度白屏 2 秒，然后才出图」，那段时间屏幕上什么解释都没有。
+                // 这里同步推一帧，把「请求刚发出、全分辨率帧还没回来」那一刻钉住（后台任务来不及完成）。
+                let photo_path = path.clone().unwrap_or_default();
+                let _ = async_cx.update(|cx| {
+                    task_state.update(cx, |s, cx| {
+                        s.preview_zoom = 6.0; // 显示尺寸远超调整链路 1600 → 需要全分辨率调整帧
+                        s.preview_full_toned_params = None;
+                        // 摆到「请求已发出、帧还没回来」那一帧（真实状态；同一个 (path, 参数)
+                        // 在飞时 request_adjust_full 会去重，所以不会又发起一次）
+                        s.preview_full_toned_request = Some((photo_path.clone(), s.adjust));
+                        cx.notify();
+                    });
+                    let _ = handle.update(cx, |_view, window, cx| window.render_frame(cx));
+                });
+                let (pending_pill, facts) = async_cx.update(|cx| {
+                    let s = task_state.read(cx);
+                    let facts = format!(
+                        "zoom={:.2} viewport={:?} adjust_active={} toned_ready={} request={:?}",
+                        s.preview_zoom,
+                        s.preview_viewport_size,
+                        s.adjust_path.as_deref() == path.as_deref() && !s.adjust.is_neutral(),
+                        s.preview_full_toned_params.is_some(),
+                        s.preview_full_toned_request.is_some(),
+                    );
+                    let pill = handle
+                        .update(cx, |_view, window, _cx| {
+                            window.try_find("preview-loading").is_some()
+                        })
+                        .unwrap();
+                    (pill, facts)
+                });
+                check!(
+                    format!("全分辨率帧未就绪时显示加载胶囊（{facts}）"),
+                    pending_pill
+                );
+
+                // 放开在飞标记 → 真的发起一次全分辨率渲染；帧回来之后胶囊要消失
+                // （否则就是个永远挂着的假进度）
+                let _ = async_cx.update(|cx| {
+                    task_state.update(cx, |s, cx| {
+                        s.preview_full_toned_request = None;
+                        cx.notify();
+                    });
+                });
+                pump(async_cx, 2500).await;
+                let (ready, pill_after) = async_cx.update(|cx| {
+                    let ready = task_state
+                        .read(cx)
+                        .preview_full_toned_params
+                        .as_ref()
+                        .is_some_and(|(p, _)| Some(p.as_str()) == path.as_deref());
+                    let pill = handle
+                        .update(cx, |_view, window, _cx| {
+                            window.try_find("preview-loading").is_some()
+                        })
+                        .unwrap();
+                    (ready, pill)
+                });
+                check!(
+                    format!("全分辨率帧就绪后加载胶囊消失（ready={ready}, pill={pill_after}）"),
+                    ready && !pill_after
+                );
+                // 还原缩放：后面的检查仍在适应窗口下跑
+                let _ = async_cx.update(|cx| {
+                    task_state.update(cx, |s, cx| {
+                        s.preview_zoom = 1.0;
+                        s.preview_pan = (0.0, 0.0);
+                        cx.notify();
+                    });
+                });
+                pump(async_cx, 400).await;
 
                 // ── 键盘微调（[ / ] 与 Shift 粗调）：走真实动作派发路径 ──
                 let before_nudge = async_cx.update(|cx| task_state.read(cx).adjust.exposure);

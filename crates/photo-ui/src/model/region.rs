@@ -36,6 +36,15 @@ pub fn region_escape_action(dragging: bool, has_box: bool) -> RegionEscape {
     }
 }
 
+/// 换了一张照片以后，之前手动拖出来的框必须作废。
+///
+/// 框是相对**当时那张图**归一化的（region_bbox_from_drag 输出 0-1 相对坐标），
+/// 留到下一张上既画错位置，也会让人以为「这一张已经有框选结果」。
+/// 用户报过「手动切换图片后，手动拖拽的框体没有消失还存在」。
+pub fn region_overlay_outdated(previous_primary: Option<usize>, current_primary: Option<usize>) -> bool {
+    previous_primary != current_primary
+}
+
 /// 预览区左上角常驻文字提示（把 Shift 这条快捷键摆在界面上，而不是只藏在 tooltip 里）。
 ///
 /// 四态：拖拽中 → 说明松手即识别、Esc 可取消（用户报过「不能取消」，所以必须写出来）；
@@ -49,5 +58,18 @@ pub fn region_hint_text(region_select: bool, shift_held: bool, dragging: bool) -
         "已按住 Shift：左键拖拽即可框选识别"
     } else {
         "按住 Shift + 左键拖拽，框选识别补充主体"
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_region_overlay_is_outdated_only_when_photo_changes() {
+        assert!(!region_overlay_outdated(Some(3), Some(3)), "同一张照片不动作");
+        assert!(region_overlay_outdated(Some(3), Some(4)), "换图要作废");
+        assert!(region_overlay_outdated(Some(3), None), "取消选择要作废");
+        assert!(region_overlay_outdated(None, Some(3)), "重新选图要作废");
+        assert!(!region_overlay_outdated(None, None), "都没选中不动作");
     }
 }
