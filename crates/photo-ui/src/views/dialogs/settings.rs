@@ -26,7 +26,7 @@ use photo_config::{DetectionSource, StackMode, TileDetectionMode, ViewingBackgro
 
 use crate::state::AppState;
 pub use crate::state::SettingsTab;
-use crate::theme::{ACCENT_PRESETS, hex_to_rgba, prefers_dark_ink, resolve_seed};
+use crate::theme::{ACCENT_PRESETS, BORDER_WIDTH, hex_to_rgba, prefers_dark_ink, resolve_seed};
 
 /// 渲染设置弹窗（居中模态对话框 + gpui-component 设置架构）
 pub fn render_settings_dialog(
@@ -67,31 +67,31 @@ pub fn render_settings_dialog(
         .occlude()
         .absolute()
         .inset_0()
-        .bg(gpui_kit::rgba(0x00000088))
+        .bg(cx.theme().overlay)
         .flex()
         .items_center()
         .justify_center()
         .child(
-            // 弹窗本体 (现代化圆角卡片)
+            // 居中模态设置弹窗（适配 1920×1080 与 1366×768 双断点）
             v_flex()
-                .w(px(920.))
-                .h(px(640.))
-                .bg(cx.theme().sidebar)
+                .w(px(900.))
+                .h(px(620.))
+                .bg(cx.theme().popover)
                 .rounded(cx.theme().radius_lg)
-                .border_1()
+                .border(BORDER_WIDTH)
                 .border_color(cx.theme().border)
                 .shadow(crate::theme::overlay_shadow())
                 .overflow_hidden()
-                // ── 弹窗顶栏 ──
+                // ── 弹窗顶栏（44px） ──
                 .child(
                     h_flex()
                         .w_full()
-                        .h(px(42.))
+                        .h(px(44.))
                         .items_center()
                         .justify_between()
                         .px_4()
                         .bg(cx.theme().sidebar)
-                        .border_b_1()
+                        .border_b(BORDER_WIDTH)
                         .border_color(cx.theme().border)
                         .child(
                             h_flex()
@@ -105,7 +105,7 @@ pub fn render_settings_dialog(
                                 .child(
                                     div()
                                         .font_semibold()
-                                        .text_sm()
+                                        .text_size(px(15.))
                                         .text_color(cx.theme().foreground)
                                         .child("偏好设置"),
                                 ),
@@ -231,7 +231,7 @@ fn build_general_page(
                     .keywords(["深色", "浅色", "明暗", "主题", "暗黑", "亮色", "dark", "light", "theme"]),
 
                     SettingItem::new(
-                        "调色板强调色",
+                        "自然主题强调色",
                         SettingField::render({
                             let app = app.clone();
                             move |_options: &RenderOptions, _window: &mut Window, cx: &mut App| {
@@ -243,11 +243,16 @@ fn build_general_page(
                                 let border = cx.theme().border;
                                 let foreground = cx.theme().foreground;
                                 let muted = cx.theme().muted_foreground;
+                                let selection = cx.theme().selection;
+                                let popover = cx.theme().popover;
+                                let hover_bg = cx.theme().accent;
+                                let radius = cx.theme().radius;
+                                let mono = cx.theme().mono_font_family.clone();
 
                                 h_flex()
                                     .w_full()
                                     .flex_wrap()
-                                    .gap_3()
+                                    .gap_2()
                                     .children(ACCENT_PRESETS.iter().map(|preset| {
                                         let selected = current.eq_ignore_ascii_case(preset.hex);
                                         let swatch = hex_to_rgba(preset.hex);
@@ -259,18 +264,33 @@ fn build_general_page(
                                         let app = app.clone();
                                         let hex = preset.hex;
 
-                                        v_flex()
+                                        h_flex()
                                             .id(SharedString::from(preset.hex))
                                             .items_center()
-                                            .gap_1()
+                                            .gap_2()
+                                            .px_2p5()
+                                            .py_1p5()
+                                            .rounded(radius)
+                                            .bg(if selected { selection } else { popover })
+                                            .border(BORDER_WIDTH)
+                                            .border_color(if selected {
+                                                primary
+                                            } else {
+                                                border
+                                            })
                                             .cursor_pointer()
+                                            .when(!selected, |el| el.hover(move |s| s.bg(hover_bg)))
                                             .on_click(move |_, window, cx| {
                                                 app.update(cx, |state, cx| {
                                                     state.set_accent(hex, Some(window), cx);
-                                                    let hex_val = resolve_seed(state.app_config.accent_color.as_deref());
+                                                    let hex_val = resolve_seed(
+                                                        state.app_config.accent_color.as_deref(),
+                                                    );
                                                     if let Some(input) = state.accent_input.clone() {
                                                         input.update(cx, |input_state, cx| {
-                                                            input_state.set_value(hex_val, window, cx);
+                                                            input_state.set_value(
+                                                                hex_val, window, cx,
+                                                            );
                                                         });
                                                     }
                                                     cx.notify();
@@ -278,37 +298,59 @@ fn build_general_page(
                                             })
                                             .child(
                                                 div()
-                                                    .size(px(26.))
-                                                    .rounded(cx.theme().radius)
+                                                    .size(px(22.))
+                                                    .flex_shrink_0()
+                                                    .rounded(radius)
                                                     .bg(swatch)
-                                                    .border_2()
-                                                    .border_color(if selected { primary } else { border.opacity(0.6) })
+                                                    .border(BORDER_WIDTH)
+                                                    .border_color(if selected {
+                                                        primary
+                                                    } else {
+                                                        border.opacity(0.8)
+                                                    })
                                                     .flex()
                                                     .items_center()
                                                     .justify_center()
-                                                    .hover(move |this| this.border_color(primary))
                                                     .when(selected, move |this| {
                                                         this.child(
                                                             Icon::new(IconName::Check)
-                                                                .size(px(14.))
+                                                                .size(px(12.))
                                                                 .text_color(mark),
                                                         )
                                                     }),
                                             )
                                             .child(
-                                                div()
-                                                    .text_xs()
-                                                    .font_medium()
-                                                    .text_color(if selected { foreground } else { muted })
-                                                    .child(preset.name),
+                                                v_flex()
+                                                    .gap_0p5()
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .font_medium()
+                                                            .text_color(if selected {
+                                                                foreground
+                                                            } else {
+                                                                foreground.opacity(0.9)
+                                                            })
+                                                            .child(preset.name),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .font_family(mono.clone())
+                                                            .text_xs()
+                                                            .text_color(muted)
+                                                            .child(preset.hex),
+                                                    ),
                                             )
                                     }))
                             }
                         }),
                     )
                     .layout(Axis::Vertical)
-                    .description("表面保持纯中性灰阶，强调色仅作用于焦点与激活状态")
-                    .keywords(["主题色", "调色板", "颜色", "色彩", "palette", "accent", "color"]),
+                    .description("照片画布保持纯中性灰阶，外围壳体锚定深岩暗房 / 宣纸石纹，强调色仅驱动主动作与选中态")
+                    .keywords([
+                        "主题色", "调色板", "林苔", "翠羽", "暖岩", "极简墨白", "颜色", "色彩",
+                        "palette", "accent", "color",
+                    ]),
 
                     SettingItem::new(
                         "自定义色彩代码",
@@ -325,9 +367,9 @@ fn build_general_page(
                                     .child(
                                         div()
                                             .size(px(22.))
-                                            .rounded_md()
+                                            .rounded(cx.theme().radius)
                                             .bg(swatch)
-                                            .border_1()
+                                            .border(BORDER_WIDTH)
                                             .border_color(cx.theme().border),
                                     )
                                     .when_some(accent_input.clone(), |this, input| {
@@ -381,10 +423,10 @@ fn build_general_page(
                                 h_flex()
                                     .gap_1()
                                     .p_0p5()
-                                    .rounded_lg()
-                                    .bg(cx.theme().muted.opacity(0.35))
-                                    .border_1()
-                                    .border_color(cx.theme().border.opacity(0.5))
+                                    .rounded(cx.theme().radius)
+                                    .bg(cx.theme().tab_bar)
+                                    .border(BORDER_WIDTH)
+                                    .border_color(cx.theme().border)
                                     .children([2, 3, 4, 5].map(|cols| {
                                         let is_active = cols == current_cols;
                                         let app = app.clone();
@@ -423,10 +465,10 @@ fn build_general_page(
                                 h_flex()
                                     .gap_1()
                                     .p_0p5()
-                                    .rounded_lg()
-                                    .bg(cx.theme().muted.opacity(0.35))
-                                    .border_1()
-                                    .border_color(cx.theme().border.opacity(0.5))
+                                    .rounded(cx.theme().radius)
+                                    .bg(cx.theme().tab_bar)
+                                    .border(BORDER_WIDTH)
+                                    .border_color(cx.theme().border)
                                     .children(modes.map(|(mode, label)| {
                                         let is_active = mode == current_mode;
                                         let app = app.clone();
@@ -453,7 +495,7 @@ fn build_general_page(
                     .keywords(["堆叠", "连拍", "同名合并", "RAW", "JPG", "聚类", "stack", "cluster"]),
 
                     SettingItem::new(
-                        "观片背景",
+                        "画布背景",
                         SettingField::render({
                             let app = app.clone();
                             move |options: &RenderOptions, _window: &mut Window, cx: &mut App| {
@@ -468,10 +510,10 @@ fn build_general_page(
                                 h_flex()
                                     .gap_1()
                                     .p_0p5()
-                                    .rounded_lg()
-                                    .bg(cx.theme().muted.opacity(0.35))
-                                    .border_1()
-                                    .border_color(cx.theme().border.opacity(0.5))
+                                    .rounded(cx.theme().radius)
+                                    .bg(cx.theme().tab_bar)
+                                    .border(BORDER_WIDTH)
+                                    .border_color(cx.theme().border)
                                     .children(choices.map(|(bg, label)| {
                                         let is_active = bg == current;
                                         let app = app.clone();
@@ -495,8 +537,8 @@ fn build_general_page(
                         "默认跟随当前明暗主题；需要看高光或对曝光时可手动切换纯黑 / 深炭灰 / 中灰 / 18% 灰",
                     )
                     .keywords([
-                        "观片", "背景", "底色", "跟随", "主题", "18%", "中性灰", "高光", "曝光",
-                        "auto", "follow", "theme", "canvas", "background",
+                        "画布", "显示", "背景", "底色", "跟随", "主题", "18%", "中性灰", "高光",
+                        "曝光", "auto", "follow", "theme", "canvas", "background",
                     ]),
                 ]),
         )
@@ -711,15 +753,14 @@ fn build_typography_page(
                             let border = cx.theme().border;
                             let muted = cx.theme().muted_foreground;
                             let fg = cx.theme().foreground;
-                            let bg = cx.theme().muted.opacity(0.25);
 
                             v_flex()
                                 .w_full()
                                 .p_4()
                                 .gap_3()
-                                .bg(bg)
+                                .bg(cx.theme().popover)
                                 .rounded(cx.theme().radius)
-                                .border_1()
+                                .border(BORDER_WIDTH)
                                 .border_color(border)
                                 .font_family(font_family_sh)
                                 .child(
@@ -835,10 +876,10 @@ fn build_recognition_page(app: &Entity<AppState>) -> SettingPage {
                                 h_flex()
                                     .gap_1()
                                     .p_0p5()
-                                    .rounded_lg()
-                                    .bg(cx.theme().muted.opacity(0.35))
-                                    .border_1()
-                                    .border_color(cx.theme().border.opacity(0.5))
+                                    .rounded(cx.theme().radius)
+                                    .bg(cx.theme().tab_bar)
+                                    .border(BORDER_WIDTH)
+                                    .border_color(cx.theme().border)
                                     .children(sources.map(|(src, label)| {
                                         let is_active = src == current_src;
                                         let app = app.clone();
@@ -1344,6 +1385,38 @@ fn build_recognition_page(app: &Entity<AppState>) -> SettingPage {
                     .keywords(["BioCLIP", "分类", "物种", "全物种", "零样本", "模型"]),
 
                     SettingItem::new(
+                        "专职鸟类分类网络（可选）",
+                        SettingField::render(|_options, _window, _cx| {
+                            let status = match crate::state::app_state::data_root() {
+                                Some(root) => {
+                                    let has_model = root
+                                        .join("models")
+                                        .join(photo_recognize::BIRDTRACE_MODEL_FILE)
+                                        .is_file();
+                                    let has_map = root
+                                        .join("data")
+                                        .join("taxon")
+                                        .join(photo_recognize::BIRDTRACE_MAP_FILE)
+                                        .is_file();
+                                    match (has_model, has_map) {
+                                        (true, true) => "BirdTrace FastViT-MA36 (已启用)",
+                                        (true, false) => "缺少 birdtrace_map.json (降级 BioCLIP 2)",
+                                        (false, _) => "未安装 (降级 BioCLIP 2)",
+                                    }
+                                }
+                                None => "未检测到资产目录",
+                            };
+                            Tag::secondary().small().child(status)
+                        }),
+                    )
+                    .description(
+                        "BirdTrace-FastViT-MA36-10K（384×384，10,480 种鸟，CC BY-NC 4.0 非商业可选外挂）：\
+                         将 model.onnx 重命名为 models/birdtrace.onnx 放入即自动启用，仅对检测确认的鸟类主体分流精认，\
+                         其余类群与缺失时无缝走 BioCLIP 2",
+                    )
+                    .keywords(["BirdTrace", "FastViT", "鸟类", "专职", "分类", "birdtrace", "模型"]),
+
+                    SettingItem::new(
                         "离线物种标签包",
                         SettingField::render(|_options, _window, _cx| {
                             Tag::secondary().small().child("data/taxon/ (93,484 类 / 含家养与外来)")
@@ -1424,6 +1497,18 @@ fn build_shortcuts_page() -> SettingPage {
                         "Q / E",
                         "在当前选中的堆叠照片组中前后切换激活的文件（RAW / JPEG）",
                         &["堆叠", "切换", "RAW", "JPEG", "Q", "E"],
+                    ),
+                    shortcut_item(
+                        "聚焦图库实时检索框",
+                        "Ctrl+F",
+                        "聚焦筛选栏实时搜索框，按文件名、物种、镜头或关键词检索",
+                        &["搜索", "检索", "过滤", "search", "Ctrl+F"],
+                    ),
+                    shortcut_item(
+                        "双图同步对比模式",
+                        "C",
+                        "在预览模式下并排对比两张照片（单选连拍自动配对相邻帧）",
+                        &["对比", "双图", "连拍", "compare", "C"],
                     ),
                 ]),
         )
@@ -1644,10 +1729,10 @@ fn shortcut_item(
                 .px_2()
                 .py_0p5()
                 .rounded(cx.theme().radius)
-                .bg(cx.theme().muted.opacity(0.35))
-                .border_1()
+                .bg(cx.theme().tab_bar)
+                .border(BORDER_WIDTH)
                 .border_color(cx.theme().border)
-                .font_family("monospace")
+                .font_family(cx.theme().mono_font_family.clone())
                 .text_xs()
                 .font_semibold()
                 .text_color(cx.theme().foreground)
@@ -1744,13 +1829,13 @@ fn build_about_page() -> SettingPage {
                     .keywords(["ONNX", "YOLO", "AI", "识别", "模型"]),
 
                     SettingItem::new(
-                        "元数据解析后端",
+                        "RAW 与元数据后端",
                         SettingField::render(|_options, _window, _cx| {
-                            Tag::secondary().small().child("ExifTool + rawlib")
+                            Tag::secondary().small().child("ExifTool + FlashRaw")
                         }),
                     )
-                    .description("ExifTool -stay_open 进程池提取厂商私有对焦点；rawlib 本地解析 RAW")
-                    .keywords(["ExifTool", "rawlib", "EXIF", "元数据"]),
+                    .description("ExifTool -stay_open 进程池提取完整 EXIF/对焦点；FlashRaw 纯 Rust 解码 RAW 并兜底基础元数据")
+                    .keywords(["ExifTool", "FlashRaw", "RAW", "EXIF", "元数据"]),
                 ]),
         )
         .group(

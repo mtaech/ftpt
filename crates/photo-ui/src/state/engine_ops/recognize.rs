@@ -240,9 +240,11 @@ fn ensure_recognizer(
     match photo_recognize::Recognizer::with_region(models_dir, catalog_db, region) {
         Ok(recognizer) => {
             tracing::info!(
-                "识别器装配完成（常驻缓存）：后端 {}（{}），资产版本 {:?}",
+                "识别器装配完成（常驻缓存）：主后端 {}（{}），专职鸟分 {:?}({:?})，资产版本 {:?}",
                 recognizer.classifier_backend(),
                 BACKEND_LABEL,
+                recognizer.bird_classifier_backend(),
+                recognizer.bird_classifier_execution_backend(),
                 recognizer.asset_version()
             );
             *guard = Some(recognizer);
@@ -260,15 +262,30 @@ fn ensure_recognizer(
 
 const STATS_PHOTO_LIMIT: usize = 240;
 
-/// 选中统计页左栏某物种：从全局索引查它的照片记录，并解析各自文件夹的缩略图缓存路径。
+/// 选中统计页左栏某物种：从全局索引查它的照片记录、12 月目击频次与拍摄日期，
+/// 并解析各自文件夹的缩略图缓存路径。
 pub fn select_stats_species(state: &mut AppState, species: &str) {
+    let species_changed = state.stats_selected_species.as_deref() != Some(species);
     let Some(gdb) = state.global_db.clone() else {
         state.stats_selected_species = Some(species.to_string());
         state.stats_photos.clear();
         state.stats_photo_total = 0;
+        state.atlas_monthly_counts = [0; 12];
+        state.atlas_photo_dates.clear();
+        if species_changed {
+            state.atlas_selected_hotspot = None;
+        }
         return;
     };
     let all = gdb.photos_of_species(species).unwrap_or_default();
+    let monthly_counts = gdb.species_monthly_counts(species).unwrap_or([0; 12]);
+    let photo_dates: HashMap<String, String> = gdb
+        .photos_of_species_with_date(species)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|(full_path, date)| date.map(|d| (full_path, d)))
+        .collect();
+
     let alive: Vec<(String, String, PathBuf, u64)> = all
         .into_iter()
         .filter_map(|(folder, rel_path)| {
@@ -300,6 +317,11 @@ pub fn select_stats_species(state: &mut AppState, species: &str) {
     state.stats_selected_species = Some(species.to_string());
     state.stats_photos = photos;
     state.stats_photo_total = total;
+    state.atlas_monthly_counts = monthly_counts;
+    state.atlas_photo_dates = photo_dates;
+    if species_changed {
+        state.atlas_selected_hotspot = None;
+    }
 }
 
 /// 统计页右栏点击某张照片：跳到它所在文件夹并选中（跨文件夹时先扫描）。
@@ -372,14 +394,19 @@ pub fn start_region_recognition(
     bbox: BBox,
     cx: &mut App,
 ) {
-    let Some((shared, image_manager, capture, region, generation)) =
+    let Some((shared, image_manager, capture, region, generation, region_gen)) =
         state_entity.update(cx, |state, cx| {
             if state.region_recognizing || state.is_scanning {
+                if state.is_scanning {
+                    state.region_bbox = None;
+                }
                 return None;
             }
             state.region_recognizing = true;
+            state.region_recog_gen = state.region_recog_gen.wrapping_add(1);
+            let region_gen = state.region_recog_gen;
             state.recognizer_last_used = Instant::now();
-            state.set_status_message("框选识别中…".to_string());
+            state.set_status_message("框选识别中…（右键或 Esc 取消）".to_string());
             cx.notify();
 
             let capture = state
@@ -415,6 +442,7 @@ pub fn start_region_recognition(
                 capture,
                 state.app_config.recognition_region.clone(),
                 state.scan_generation,
+                region_gen,
             ))
         })
     else {
@@ -423,7 +451,10 @@ pub fn start_region_recognition(
 
     let Some(data_root) = super::super::app_state::data_root() else {
         state_entity.update(cx, |state, cx| {
-            state.region_recognizing = false;
+            if state.region_recog_gen == region_gen {
+                state.region_recognizing = false;
+                state.region_bbox = None;
+            }
             state.set_status_message("无法定位模型与名录库数据目录 (PHOTO_DATA_DIR)");
             cx.notify();
         });
@@ -462,10 +493,19 @@ pub fn start_region_recognition(
 
         let _ = async_cx.update(|cx| {
             state_entity.update(cx, |state, cx| {
-                if state.scan_generation != generation {
+                // 用户取消框选、切图或重扫后世代号已推进：丢弃迟到结果，绝不把已取消的框写回
+                if !crate::model::region::is_region_result_current(
+                    generation,
+                    state.scan_generation,
+                    region_gen,
+                    state.region_recog_gen,
+                ) {
                     return;
                 }
                 state.region_recognizing = false;
+                // 识别完成（无论成败）即收起临时橙色框选叠加层，避免孤立框滞留画布；
+                // 成功追加的新主体由 `meta.subjects` 真实主体框承接并支持一键删除。
+                state.region_bbox = None;
                 match result {
                     Err(e) => state.set_status_message(format!("框选识别失败：{e}")),
                     Ok(rec) => apply_region_recognition(state, &path, rec),
@@ -542,6 +582,7 @@ fn apply_region_recognition(
     });
 
     let subject_count = merged.subjects.len();
+    let added_subject_idx = merged.subjects.last().map(|s| s.index);
     persist_recognitions(
         Some(&db),
         gdb.as_ref(),
@@ -552,6 +593,18 @@ fn apply_region_recognition(
             date_taken,
         }],
     );
+
+    // 预览态立即显露并聚焦新加入的主体框（自带画布一键删除 `×` 与右键删除，误框可立即撤销）
+    if state.view_mode == ViewMode::Preview
+        && state
+            .primary_selected_meta()
+            .is_some_and(|m| Path::new(&m.primary_path) == path)
+    {
+        state.show_bbox = true;
+        if let Some(new_idx) = added_subject_idx {
+            state.selected_subject_index = Some(new_idx);
+        }
+    }
 
     state.set_status_message(format!(
         "框选识别：{display}（已作为新主体加入，共 {subject_count} 个主体）"
@@ -1186,5 +1239,67 @@ mod tests {
         assert!(names.contains(&"手定白鹭".to_string()));
         assert!(names.contains(&"苍鹭".to_string()));
         assert!(!names.contains(&"误认物种".to_string()));
+    }
+
+    #[test]
+    fn test_select_stats_species_populates_atlas_monthly_counts_and_photo_dates() {
+        let (photo_dir, _db, gdb) = temp_dbs("atlas_select");
+        let p1 = photo_dir.join("a.jpg");
+        let p2 = photo_dir.join("b.jpg");
+        std::fs::write(&p1, b"jpg1").expect("写测试文件");
+        std::fs::write(&p2, b"jpg2").expect("写测试文件");
+        let folder = photo_dir.to_string_lossy().to_string();
+
+        gdb.replace_folder(
+            &folder,
+            &[
+                SpeciesRow {
+                    folder: folder.clone(),
+                    rel_path: "a.jpg".to_string(),
+                    subject_index: 0,
+                    species_name: "普通翠鸟".to_string(),
+                    confidence: Some(95.0),
+                    status: "confirmed".to_string(),
+                    date_taken: Some("2025:11:04 07:30:00".to_string()),
+                    updated_at: "2026-01-01T00:00:00Z".to_string(),
+                },
+                SpeciesRow {
+                    folder: folder.clone(),
+                    rel_path: "b.jpg".to_string(),
+                    subject_index: 0,
+                    species_name: "普通翠鸟".to_string(),
+                    confidence: Some(92.0),
+                    status: "confirmed".to_string(),
+                    date_taken: Some("2026-04-12T08:00:00".to_string()),
+                    updated_at: "2026-01-01T00:00:00Z".to_string(),
+                },
+            ],
+        )
+        .unwrap();
+
+        let mut state = AppState::new();
+        state.global_db = Some(gdb);
+        state.atlas_selected_hotspot = Some("/old/dir".to_string());
+
+        select_stats_species(&mut state, "普通翠鸟");
+        assert_eq!(state.stats_selected_species.as_deref(), Some("普通翠鸟"));
+        assert_eq!(state.stats_photo_total, 2);
+        assert_eq!(state.atlas_monthly_counts, [0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1, 0]);
+        assert_eq!(
+            state.atlas_photo_dates.get(&p1.to_string_lossy().into_owned()).map(String::as_str),
+            Some("2025-11-04")
+        );
+        assert_eq!(
+            state.atlas_photo_dates.get(&p2.to_string_lossy().into_owned()).map(String::as_str),
+            Some("2026-04-12")
+        );
+        assert_eq!(state.atlas_selected_hotspot, None);
+
+        // 无 global_db 时干净清空
+        state.global_db = None;
+        select_stats_species(&mut state, "普通翠鸟");
+        assert_eq!(state.atlas_monthly_counts, [0; 12]);
+        assert!(state.atlas_photo_dates.is_empty());
+        assert!(state.stats_photos.is_empty());
     }
 }

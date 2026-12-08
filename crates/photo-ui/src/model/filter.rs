@@ -51,6 +51,9 @@ pub struct FilterCriteria {
     pub lens_filter: Vec<String>,
     /// 关键词筛选（包含任一选中关键词即中，空 = 不限）
     pub keyword_filter: Vec<String>,
+    /// 自由文本检索词（不区分大小写子串匹配展示文件名 / 物种名 / 主体名 / 镜头 / 机身 / 关键词）
+    #[serde(default)]
+    pub search_query: String,
     /// 待复核主体判定：相似度阈值（低于此值进入复核队列；不计入 has_active_filters）
     #[serde(default = "default_review_threshold")]
     pub review_threshold: f32,
@@ -78,6 +81,7 @@ impl Default for FilterCriteria {
             focal_max: None,
             lens_filter: Vec::new(),
             keyword_filter: Vec::new(),
+            search_query: String::new(),
             review_threshold: DEFAULT_REVIEW_THRESHOLD,
             review_gap_threshold: DEFAULT_REVIEW_GAP_THRESHOLD,
         }
@@ -226,8 +230,36 @@ fn parse_date_taken(date_str: &str) -> Option<NaiveDate> {
 /// 过滤照片：返回通过全部条件的下标数组（升序）
 pub fn filter_captures(items: &[CaptureMeta], criteria: &FilterCriteria) -> Vec<usize> {
     let mut out = Vec::new();
+    let search_q = criteria.search_query.trim().to_lowercase();
 
     for (i, meta) in items.iter().enumerate() {
+        // search_query: 不区分大小写子串匹配展示名 / 物种名 / 主体名 / 镜头 / 机身 / 关键词
+        if !search_q.is_empty() {
+            let matched = meta.display_name().to_lowercase().contains(&search_q)
+                || meta
+                    .taxon_name
+                    .as_deref()
+                    .is_some_and(|n| n.to_lowercase().contains(&search_q))
+                || meta
+                    .subjects
+                    .iter()
+                    .any(|s| s.display_name.to_lowercase().contains(&search_q))
+                || meta
+                    .lens
+                    .as_deref()
+                    .is_some_and(|l| l.to_lowercase().contains(&search_q))
+                || meta
+                    .camera_model
+                    .as_deref()
+                    .is_some_and(|m| m.to_lowercase().contains(&search_q))
+                || meta
+                    .keywords
+                    .iter()
+                    .any(|k| k.to_lowercase().contains(&search_q));
+            if !matched {
+                continue;
+            }
+        }
         // format_filter
         if let Some(fmt) = &criteria.format_filter {
             if !matches_format(&meta.primary_format, fmt) {
@@ -444,6 +476,7 @@ pub fn has_active_filters(criteria: &FilterCriteria) -> bool {
         || criteria.focal_max.is_some()
         || !criteria.lens_filter.is_empty()
         || !criteria.keyword_filter.is_empty()
+        || !criteria.search_query.trim().is_empty()
 }
 
 #[cfg(test)]
@@ -536,5 +569,53 @@ mod tests {
         criteria.review_threshold = 85.0;
         assert_eq!(filter_captures(&metas, &criteria), vec![0, 1, 3]);
         assert_eq!(review_queue_summary(&metas, 85.0, 3.0), (3, 4));
+    }
+
+    #[test]
+    fn test_search_query_matches_fields_case_insensitively_and_counts_as_active() {
+        let mut m0 = make_meta("DSC04812");
+        m0.taxon_name = Some("普通翠鸟".to_string());
+        m0.lens = Some("FE 200-600mm F5.6-6.3 G OSS".to_string());
+        m0.camera_model = Some("ILCE-1".to_string());
+        m0.keywords = vec!["鄱阳湖".to_string(), "湿羽".to_string()];
+
+        let mut m1 = make_meta("IMG_9001");
+        m1.subjects = vec![SubjectSummary {
+            index: 0,
+            display_name: "黑脸琵鹭".to_string(),
+            ..SubjectSummary::default()
+        }];
+        m1.camera_model = Some("NIKON Z 9".to_string());
+
+        let metas = vec![m0, m1];
+
+        // 空白不视为激活筛选
+        let mut criteria = FilterCriteria::default();
+        criteria.search_query = "   ".to_string();
+        assert!(!has_active_filters(&criteria));
+        assert_eq!(filter_captures(&metas, &criteria), vec![0, 1]);
+
+        // 文件名（大小写无关）
+        criteria.search_query = "dsc04812".to_string();
+        assert!(has_active_filters(&criteria));
+        assert_eq!(filter_captures(&metas, &criteria), vec![0]);
+
+        // 顶层物种名
+        criteria.search_query = "翠鸟".to_string();
+        assert_eq!(filter_captures(&metas, &criteria), vec![0]);
+
+        // 多主体展示名
+        criteria.search_query = "琵鹭".to_string();
+        assert_eq!(filter_captures(&metas, &criteria), vec![1]);
+
+        // 镜头 / 机身 / 关键词
+        criteria.search_query = "200-600MM".to_string();
+        assert_eq!(filter_captures(&metas, &criteria), vec![0]);
+
+        criteria.search_query = "nikon z 9".to_string();
+        assert_eq!(filter_captures(&metas, &criteria), vec![1]);
+
+        criteria.search_query = "鄱阳湖".to_string();
+        assert_eq!(filter_captures(&metas, &criteria), vec![0]);
     }
 }

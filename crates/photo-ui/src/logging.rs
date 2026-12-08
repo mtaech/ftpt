@@ -9,7 +9,7 @@
 //! - **落盘**：滚动日切文件 `<配置目录>/logs/ftpt.YYYY-MM-DD.log`
 //!   （`tracing-appender` 非阻塞 worker，最多保留 14 份，超限自动清理）
 //! - **stderr**：同步输出到终端（`cargo run -p photo-ui` 时在控制台可见）
-//! - **log crate 桥接**：`tracing_log::LogTracer` 把 rawlib 等第三方依赖的 `log::*`
+//! - **log crate 桥接**：`tracing_log::LogTracer` 把第三方依赖的 `log::*`
 //!   接入同一管道
 //! - **级别过滤**：debug 构建默认 `DEBUG`，release 默认 `INFO`；
 //!   可用环境变量 `PHOTO_LOG_LEVEL`（如 `debug` / `info` / `warn` / `error`）覆盖
@@ -113,7 +113,7 @@ gpui_linux=warn,gpui_wgpu=warn,zbus=warn,calloop=warn";
         )
         .init();
 
-    // 桥接 log crate（rawlib 等第三方依赖的 log::* 进同一日志管道）
+    // 桥接 log crate（第三方依赖的 log::* 进同一日志管道）
     let _ = tracing_log::LogTracer::init();
 
     guard

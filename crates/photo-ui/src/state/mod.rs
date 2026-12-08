@@ -8,6 +8,7 @@ pub mod clipboard_file;
 pub mod folder_picker;
 pub mod review_ops;
 
+pub use crate::model::atlas::AtlasSortMode;
 pub use app_state::{
     ActiveDialog, AppState, CopyDraft, CopyOutcome, CopyScope, SettingsTab, ViewMode,
 };

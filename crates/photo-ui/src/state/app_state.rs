@@ -380,9 +380,13 @@ pub filmstrip_synced: std::cell::Cell<Option<(u64, Option<usize>)>>,
     pub show_bbox: bool,
     pub show_focus: bool,
     pub show_clipping: bool,
-    /// 熄灯模式（L）：淡出顶栏/侧栏/活动栏/状态栏，只留中央画面。
-    /// 只改不透明度不重排布局——和隐藏面板（Ctrl+[ / Ctrl+]）是两件事。
-    pub lights_out: bool,
+    /// 关灯模式（L）：三态循环（正常 → 暗光 → 全黑关灯 → 正常），
+    /// 在四周壳体上叠加纯黑暗房幕布并同步压黑画布背景，零布局重排。
+    pub lights_out: crate::theme::LightsOutMode,
+    /// 关灯切档时在画布顶部展示的瞬态深色浮标：`(档位, 世代号)`（1.6s 后自动消退）。
+    pub lights_out_toast: Option<(crate::theme::LightsOutMode, u64)>,
+    /// 关灯浮标世代号：快速连续按 L 时作废旧定时器的隐藏动作。
+    pub lights_out_toast_gen: u64,
     /// 预览视口实际容器尺寸 (width, height)；由视口容器 prepaint 动态更新
     pub preview_viewport_size: Option<(f64, f64)>,
     /// 图片显示 div 在**窗口**里的 bounds `(x, y, w, h)`（该 div 自己的 `on_prepaint` 实测）。
@@ -401,6 +405,8 @@ pub filmstrip_synced: std::cell::Cell<Option<(u64, Option<usize>)>>,
     pub region_bbox: Option<BBox>,
     /// 框选识别进行中（防重复触发 + 状态栏提示）
     pub region_recognizing: bool,
+    /// 框选识别世代号：每次发起或取消/切图/重扫递增，用于丢弃取消后迟到的后台识别结果
+    pub region_recog_gen: u64,
 
     // ── 统计页右栏（全局物种统计：选中物种 → 照片记录） ──
     /// 当前选中的物种名（None = 未选，右栏显示引导文案）
@@ -641,6 +647,38 @@ pub filmstrip_synced: std::cell::Cell<Option<(u64, Option<usize>)>>,
     pub(crate) pending_activate_review_panel: bool,
     /// 退出校核态后下一帧将焦点归还根视图（恢复 `PhotoBrowser` 键位）
     pub(crate) pending_focus_root: bool,
+
+    // ── Wave 2 预接线共享状态（检索 / 关键词编辑 / 鸟种名录档案 / 双图对比 / 显示浮层）──
+    /// 图库检索输入框（Ctrl+F 聚焦；变更同步 `criteria.search_query` + `recompute_pipeline()`）
+    pub search_input: Option<Entity<InputState>>,
+    /// 图库检索输入框事件订阅（drop 即退订）
+    pub _search_input_sub: Option<Subscription>,
+    /// 右栏「信息」面板关键词编辑输入框
+    pub keyword_input: Option<Entity<InputState>>,
+    /// 鸟种名录页搜索输入框（匹配中文名 / 拉丁学名 / 科名）
+    pub atlas_search_input: Option<Entity<InputState>>,
+    /// 鸟种名录搜索输入框事件订阅
+    pub _atlas_search_sub: Option<Subscription>,
+    /// 鸟种名录按科筛选（None = 全部科）
+    pub atlas_family_filter: Option<String>,
+    /// 鸟种名录排序模式（照片数 / 最近目击 / 按科分组）
+    pub atlas_sort: crate::model::atlas::AtlasSortMode,
+    /// 鸟种名录已折叠的科名集合
+    pub atlas_collapsed_families: HashSet<String>,
+    /// 当前选中鸟种的 12 个月目击频次（下标 0..12 对应 1–12 月）
+    pub atlas_monthly_counts: [usize; 12],
+    /// 鸟种名录照片拍摄日期映射（key = full_path，value = YYYY-MM-DD）
+    pub atlas_photo_dates: HashMap<String, String>,
+    /// 鸟种名录当前选中的观鸟点位/目录过滤（None = 全部点位）
+    pub atlas_selected_hotspot: Option<String>,
+    /// 预览双图并排对比开关（C 键切换）
+    pub compare_mode: bool,
+    /// 双图对比右窗格照片主路径
+    pub compare_secondary_path: Option<String>,
+    /// 双图对比右窗格预览图源（与 `preview_image` 同类型 `Arc<gpui_kit::Image>`，走 `ImageManager`）
+    pub compare_secondary_image: Option<(String, Arc<gpui_kit::Image>)>,
+    /// 顶栏「显示」快捷浮层展开状态
+    pub viewing_popover_open: bool,
 }
 
 /// 调整 tab 的三条滑杆实体 + 事件订阅。
@@ -1402,7 +1440,9 @@ impl AppState {
             show_bbox: true,
             show_focus: false,
             show_clipping: false,
-            lights_out: false,
+            lights_out: crate::theme::LightsOutMode::Off,
+            lights_out_toast: None,
+            lights_out_toast_gen: 0,
             preview_viewport_size: None,
             preview_image_rect: None,
             preview_drag_start: None,
@@ -1411,6 +1451,7 @@ impl AppState {
             region_drag_start: None,
             region_bbox: None,
             region_recognizing: false,
+            region_recog_gen: 0,
             stats_selected_species: None,
             stats_photos: Vec::new(),
             stats_photo_total: 0,
@@ -1555,6 +1596,22 @@ impl AppState {
             info_exif_expanded: false,
             pending_activate_review_panel: false,
             pending_focus_root: false,
+
+            search_input: None,
+            _search_input_sub: None,
+            keyword_input: None,
+            atlas_search_input: None,
+            _atlas_search_sub: None,
+            atlas_family_filter: None,
+            atlas_sort: crate::model::atlas::AtlasSortMode::PhotoCount,
+            atlas_collapsed_families: HashSet::new(),
+            atlas_monthly_counts: [0; 12],
+            atlas_photo_dates: HashMap::new(),
+            atlas_selected_hotspot: None,
+            compare_mode: false,
+            compare_secondary_path: None,
+            compare_secondary_image: None,
+            viewing_popover_open: false,
         }
     }
 
@@ -1805,6 +1862,36 @@ impl AppState {
         // 命中的照片若已在选中集里，菜单上的批量动作就是对整批生效——文案随之变化
         let affected = self.context_menu_scope_count(&target);
         let items = photo_menu_items(self.view_mode == ViewMode::Preview, affected);
+        self.context_menu = Some(PhotoContextMenu {
+            x,
+            y,
+            target,
+            selected: initial_selection(&items),
+            items,
+        });
+        cx.notify();
+    }
+
+    /// 预览画布上右键命中已有主体框时打开右键菜单：顶部附带「删除主体框 #N」（`Ctrl+Z` 可撤销）。
+    pub fn open_subject_context_menu(
+        &mut self,
+        x: f32,
+        y: f32,
+        target: String,
+        subject_index: u32,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::model::context_menu::{
+            ContextMenuAction, MenuItem, initial_selection, photo_menu_items,
+        };
+        let affected = self.context_menu_scope_count(&target);
+        let mut items = Vec::with_capacity(11);
+        items.push(MenuItem {
+            label: format!("删除主体框 #{}", subject_index + 1),
+            action: ContextMenuAction::DeleteSubject(subject_index),
+            disabled: false,
+        });
+        items.extend(photo_menu_items(self.view_mode == ViewMode::Preview, affected));
         self.context_menu = Some(PhotoContextMenu {
             x,
             y,
@@ -2076,7 +2163,7 @@ impl AppState {
         cx.notify();
     }
 
-    /// 设置观片背景灰度（写回配置；网格 / 单图 / 幻灯片的画布底色）。
+    /// 设置画布背景灰度（写回配置；网格 / 单图 / 幻灯片的画布底色）。
     pub fn set_viewing_background(
         &mut self,
         bg: photo_config::ViewingBackground,
@@ -2087,6 +2174,83 @@ impl AppState {
         }
         self.app_config.viewing_background = bg;
         self.save_config();
+        cx.notify();
+    }
+
+    /// 设置网格堆叠模式（不堆叠 / 同名合并 / 连拍堆叠），立即重算管线并落盘。
+    pub fn set_stack_mode(
+        &mut self,
+        mode: photo_config::StackMode,
+        cx: &mut Context<Self>,
+    ) {
+        if self.app_config.stack_mode == mode {
+            return;
+        }
+        self.app_config.stack_mode = mode;
+        self.recompute_pipeline();
+        self.save_config();
+        cx.notify();
+    }
+
+    /// 开关「预览标星/标旗/色标后自动前进」（与设置页共享同一配置项）。
+    pub fn set_auto_advance(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.app_config.auto_advance_after_mark == enabled {
+            return;
+        }
+        self.app_config.auto_advance_after_mark = enabled;
+        self.save_config();
+        cx.notify();
+    }
+
+    /// 清空图库检索词并同步回写 `search_input`，立即重算管线。
+    pub fn clear_search_query(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let had_query = !self.criteria.search_query.is_empty();
+        self.criteria.search_query.clear();
+        if let Some(input) = self.search_input.clone() {
+            input.update(cx, |state, cx| {
+                if !state.value().is_empty() {
+                    state.set_value("", window, cx);
+                }
+            });
+        }
+        if had_query {
+            self.recompute_pipeline();
+            cx.notify();
+        }
+    }
+
+    /// 切换双图并排对比模式（C 键）。开启时若尚未指定副图，自动挑选多选第二张或可见序列下一张。
+    pub fn toggle_compare_mode(&mut self, cx: &mut Context<Self>) {
+        self.compare_mode = !self.compare_mode;
+        if self.compare_mode {
+            if self.view_mode == ViewMode::Grid && self.primary_selected_meta().is_some() {
+                self.view_mode = ViewMode::Preview;
+                self.preview_zoom = 1.0;
+                self.preview_pan = (0.0, 0.0);
+                self.preview_drag_start = None;
+            }
+            if self.compare_secondary_path.is_none() {
+                let primary = self.primary_selected_index();
+                let secondary_idx = self
+                    .selected_indices
+                    .iter()
+                    .copied()
+                    .find(|&idx| Some(idx) != primary)
+                    .or_else(|| {
+                        let p = primary?;
+                        let pos = self.display_order.iter().position(|&idx| idx == p)?;
+                        self.display_order
+                            .get(pos + 1)
+                            .or_else(|| pos.checked_sub(1).and_then(|i| self.display_order.get(i)))
+                            .copied()
+                    });
+                self.compare_secondary_path = secondary_idx
+                    .and_then(|i| self.items.get(i))
+                    .map(|m| m.primary_path.clone());
+            }
+        } else {
+            self.compare_secondary_image = None;
+        }
         cx.notify();
     }
 
@@ -2646,6 +2810,24 @@ impl AppState {
         }
     }
 
+    /// 清除当前手动框选拖拽/已画框并作废任何在途框选识别；返回取消前是否在识别中。
+    pub fn clear_region_box(&mut self) -> bool {
+        let was_recognizing = self.region_recognizing;
+        self.region_drag_start = None;
+        self.region_bbox = None;
+        if self.region_recognizing {
+            self.region_recognizing = false;
+            self.region_recog_gen = self.region_recog_gen.wrapping_add(1);
+        }
+        was_recognizing
+    }
+
+    /// 退出框选模式：同时清掉拖拽/已画框并作废在途框选识别。
+    pub fn exit_region_mode(&mut self) {
+        self.clear_region_box();
+        self.region_select = false;
+    }
+
     /// 主选中照片变了就收掉手动框选叠加层。
     ///
     /// 框是相对「当时那张图」归一化的（region_bbox_from_drag 输出 0-1 相对坐标）：
@@ -2653,8 +2835,7 @@ impl AppState {
     /// 用户报过「手动切换图片后，手动拖拽的框体没有消失还存在」。
     fn sync_region_overlay_to_selection(&mut self, previous_primary: Option<usize>) {
         if crate::model::region::region_overlay_outdated(previous_primary, self.primary_selected_index()) {
-            self.region_drag_start = None;
-            self.region_bbox = None;
+            self.clear_region_box();
             self.reset_subject_review_for_photo();
         }
     }
@@ -2778,6 +2959,11 @@ impl AppState {
         }
         if self.subject_review_focus {
             self.subject_review_focus = false;
+            if self.lights_out.is_active()
+                && let Some(area) = self.dock_area.clone()
+            {
+                area.update(cx, |_, cx| cx.notify());
+            }
             if let (Some(win), Some(root)) = (window, self.focus_handle.clone()) {
                 win.on_next_frame(move |w, cx| root.focus(w, cx));
             } else {
@@ -2807,6 +2993,11 @@ impl AppState {
     pub fn open_catalog_search(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
         self.catalog_search_open = true;
         self.subject_delete_confirm = None;
+        if self.lights_out.is_active()
+            && let Some(area) = self.dock_area.clone()
+        {
+            area.update(cx, |_, cx| cx.notify());
+        }
         if let Some(win) = window {
             self.ensure_catalog_search_input(win, cx);
             if let Some(input) = self.catalog_search_input.clone() {
@@ -2994,6 +3185,11 @@ impl AppState {
             self.context_menu = None;
             return true;
         }
+        // 0b. 顶栏「显示」快捷浮层打开 -> 关浮层
+        if self.viewing_popover_open {
+            self.viewing_popover_open = false;
+            return true;
+        }
         // 1. 地图浮层打开 -> 关地图
         if self.map_overlay {
             self.map_overlay = false;
@@ -3011,27 +3207,36 @@ impl AppState {
             self.active_dialog = None;
             return true;
         }
-        // 3. 识别进行中 -> 取消批量识别（顺手把框选叠加层收掉，否则画框会一直留在画面上）
+        // 3. 识别进行中 -> 取消批量识别（顺手把框选叠加层与在途框选一起收掉）
         if self.is_recognizing {
             self.recognize_cancel.store(true, Ordering::Relaxed);
-            self.region_drag_start = None;
-            self.region_bbox = None;
+            self.clear_region_box();
             return true;
         }
-        // 3b. 框选状态 -> Esc 取消（进行中的拖拽优先，其次是已经画出来的框）
-        //     用户报过「Shift 框选不能取消」：以前 Esc 在这里什么都不做。
+        // 3b. 框选状态 -> Esc 逐级取消（进行中拖拽 > 已画框/在途框选识别 > 框选模式）
+        //     用户报过「Shift 框选不能取消」「框选识图没法取消已经框选的框」。
         match crate::model::region::region_escape_action(
             self.region_drag_start.is_some(),
-            self.region_bbox.is_some(),
+            self.region_bbox.is_some() || self.region_recognizing,
+            self.region_select,
         ) {
             crate::model::region::RegionEscape::CancelDrag => {
-                self.region_drag_start = None;
-                self.region_bbox = None;
+                self.clear_region_box();
                 self.set_status_message("已取消框选");
                 return true;
             }
             crate::model::region::RegionEscape::ClearBox => {
-                self.region_bbox = None;
+                let was_recog = self.clear_region_box();
+                self.set_status_message(if was_recog {
+                    "已取消框选识别"
+                } else {
+                    "已清除框选"
+                });
+                return true;
+            }
+            crate::model::region::RegionEscape::ExitMode => {
+                self.exit_region_mode();
+                self.set_status_message("已退出框选模式");
                 return true;
             }
             crate::model::region::RegionEscape::None => {}
@@ -3055,6 +3260,11 @@ impl AppState {
             self.pending_focus_root = true;
             return true;
         }
+        // 3d. 关灯模式开启 -> 直接退出关灯，保留当前预览/幻灯片/图库视图不跳走
+        if self.lights_out.is_active() {
+            self.lights_out = crate::theme::LightsOutMode::Off;
+            return true;
+        }
         // 4. 幻灯片态 -> 退出幻灯片
         if self.view_mode == ViewMode::Slideshow {
             self.view_mode = self.view_before_slideshow;
@@ -3072,6 +3282,53 @@ impl AppState {
         }
 
         false
+    }
+
+    /// 切换关灯模式到指定档位（幂等；更新画布顶部瞬态深色浮标并刷新 Dock 遮罩）。
+    pub fn set_lights_out(
+        &mut self,
+        mode: crate::theme::LightsOutMode,
+        cx: &mut Context<Self>,
+    ) {
+        if self.lights_out == mode {
+            return;
+        }
+        self.lights_out = mode;
+        self.trigger_lights_out_feedback(mode, cx);
+    }
+
+    /// 关灯模式三态循环：正常 → 暗光 → 全黑关灯 → 正常。
+    pub fn cycle_lights_out(&mut self, cx: &mut Context<Self>) {
+        let next = self.lights_out.next();
+        self.set_lights_out(next, cx);
+    }
+
+    /// 关灯档位变化后的统一反馈：更新顶部画布浮标（1.6s 自动消退）、状态栏文本，并通知 DockArea 重绘遮罩。
+    pub fn trigger_lights_out_feedback(
+        &mut self,
+        mode: crate::theme::LightsOutMode,
+        cx: &mut Context<Self>,
+    ) {
+        self.lights_out_toast_gen = self.lights_out_toast_gen.wrapping_add(1);
+        let toast_gen = self.lights_out_toast_gen;
+        self.lights_out_toast = Some((mode, toast_gen));
+        self.set_status_message(mode.status_text());
+        if let Some(area) = self.dock_area.clone() {
+            area.update(cx, |_, cx| cx.notify());
+        }
+        cx.spawn(async move |weak, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(1600))
+                .await;
+            let _ = weak.update(cx, |state, cx| {
+                if state.lights_out_toast_gen == toast_gen {
+                    state.lights_out_toast = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     /// 设置状态提示消息（4秒后自动消失）
@@ -3223,5 +3480,38 @@ mod tests {
         assert_eq!(gdb.distinct_folder_count().unwrap(), 0);
         // 只读数据目录未被触碰
         assert!(!ro_data_dir.join("global.db").exists());
+    }
+
+    #[test]
+    fn test_handle_escape_exits_lights_out_before_leaving_view() {
+        use crate::theme::LightsOutMode;
+
+        let mut state = AppState::new();
+        state.view_mode = ViewMode::Preview;
+        state.lights_out = LightsOutMode::Blackout;
+
+        // 1. 浮层优先级高于关灯：先关显示浮层，不退出关灯
+        state.viewing_popover_open = true;
+        assert!(state.handle_escape());
+        assert!(!state.viewing_popover_open);
+        assert_eq!(state.lights_out, LightsOutMode::Blackout);
+        assert_eq!(state.view_mode, ViewMode::Preview);
+
+        // 2. 无顶层浮层时：Esc 直接退出关灯，且停留在当前预览视图不踢回图库
+        assert!(state.handle_escape());
+        assert_eq!(state.lights_out, LightsOutMode::Off);
+        assert_eq!(state.view_mode, ViewMode::Preview);
+
+        // 3. 再次按 Esc 才从预览退回图库
+        assert!(state.handle_escape());
+        assert_eq!(state.view_mode, ViewMode::Grid);
+
+        // 4. 暗光态在幻灯片中同样先退出关灯再退出幻灯片
+        state.view_mode = ViewMode::Slideshow;
+        state.view_before_slideshow = ViewMode::Preview;
+        state.lights_out = LightsOutMode::Dim;
+        assert!(state.handle_escape());
+        assert_eq!(state.lights_out, LightsOutMode::Off);
+        assert_eq!(state.view_mode, ViewMode::Slideshow);
     }
 }

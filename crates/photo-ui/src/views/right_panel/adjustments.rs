@@ -7,16 +7,16 @@
 //! 4. 预设（头部「保存」与命中时「删除」；chip 用短名防 240px 截断，完整参数放 tooltip）
 
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _,
+    ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     slider::{Slider, SliderState},
-    tag::Tag,
     tooltip::Tooltip,
     v_flex,
 };
 use gpui_kit::{
-    Context, Entity, IntoElement, MouseButton, MouseDownEvent, Window, div, prelude::*, px,
+    Context, Entity, IntoElement, MouseButton, MouseDownEvent, SharedString, TestSupportExt as _,
+    Window, div, prelude::*, px,
 };
 use photo_domain::{AdjustParams, CaptureMeta};
 
@@ -25,6 +25,7 @@ use crate::model::adjust::{
     previous_in_order,
 };
 use crate::state::AppState;
+use crate::theme::{BORDER_WIDTH, is_dark};
 use crate::views::histogram::render_histogram_card;
 use crate::views::right_panel::components::{
     rp_body, rp_empty_state, rp_mono_badge, rp_multi_select_banner, rp_section, rp_section_first,
@@ -64,7 +65,7 @@ pub fn render_adjustments_tab(
     let presets = state.app_config.adjust_presets.clone();
     let current_preset_ix = state.current_adjust_preset();
 
-    let sticky_top = (selected_count > 1).then(|| rp_multi_select_banner(selected_count, cx));
+    let sticky_top = (selected_count > 1).then(|| rp_multi_select_banner(state, cx));
 
     // 直方图严格校验归属（修复网格切图后显示上一张预览直方图的串图 Bug），无数据时不画空白灰框
     let histogram_card = {
@@ -75,7 +76,11 @@ pub fn render_adjustments_tab(
     };
 
     // ── ① 头部与直方图 ──
+    let dark = is_dark(cx);
     let header_trailing = is_adjusted.then(|| {
+        let theme = cx.theme();
+        let primary = theme.primary;
+        let radius = theme.radius;
         let reset_all_btn = Button::new("adjust-reset-all")
             .ghost()
             .xsmall()
@@ -84,10 +89,22 @@ pub fn render_adjustments_tab(
                 state.reset_all_adjustments(window, cx);
                 cx.notify();
             }));
+        let adjusted_chip = div()
+            .flex_shrink_0()
+            .px_1p5()
+            .py(px(1.))
+            .rounded(radius)
+            .bg(primary.opacity(if dark { 0.18 } else { 0.12 }))
+            .border(BORDER_WIDTH)
+            .border_color(primary.opacity(0.45))
+            .text_xs()
+            .font_medium()
+            .text_color(primary)
+            .child("已调整");
         h_flex()
             .items_center()
             .gap_1()
-            .child(Tag::secondary().small().child("已调整"))
+            .child(adjusted_chip)
             .child(reset_all_btn)
             .into_any_element()
     });
@@ -200,22 +217,50 @@ pub fn render_adjustments_tab(
         .when_some(delete_preset_btn, |row, btn| row.child(btn))
         .into_any_element();
 
-    let radius = cx.theme().radius;
+    let theme = cx.theme();
+    let radius = theme.radius;
+    let primary = theme.primary;
+    let fg = theme.foreground;
+    let border = theme.border;
+    let secondary_bg = theme.secondary;
+    let secondary_hover = theme.secondary_hover;
     let mut preset_chips = Vec::with_capacity(presets.len());
     for (i, preset) in presets.iter().enumerate() {
         let short = preset_short_label(preset);
-        let full_tip = preset_chip_label(preset);
+        let full_tip: SharedString = preset_chip_label(preset).into();
+        let active = current_preset_ix == Some(i);
+        let chip_bg = if active {
+            primary.opacity(if dark { 0.22 } else { 0.14 })
+        } else {
+            secondary_bg
+        };
+        let chip_hover = if active {
+            primary.opacity(if dark { 0.30 } else { 0.22 })
+        } else {
+            secondary_hover
+        };
+        let chip_border = if active { primary } else { border };
+        let chip_fg = if active { primary } else { fg };
         preset_chips.push(
-            Button::new(format!("adjust-preset-{i}"))
-                .secondary()
-                .xsmall()
+            div()
+                .id(SharedString::from(format!("adjust-preset-{i}")))
+                .test_support()
+                .px_2()
+                .py(px(2.))
                 .rounded(radius)
-                .label(short)
-                .tooltip(full_tip)
-                .selected(current_preset_ix == Some(i))
+                .bg(chip_bg)
+                .border(BORDER_WIDTH)
+                .border_color(chip_border)
+                .cursor_pointer()
+                .hover(move |s| s.bg(chip_hover))
+                .text_xs()
+                .when(active, |el| el.font_medium())
+                .text_color(chip_fg)
+                .tooltip(move |window, cx| Tooltip::new(full_tip.clone()).build(window, cx))
                 .on_click(cx.listener(move |state, _, window, cx| {
                     state.apply_adjust_preset(i, window, cx);
-                })),
+                }))
+                .child(short),
         );
     }
     let preset_section = rp_section(cx)

@@ -101,7 +101,7 @@ pub fn start_scan(state_entity: Entity<AppState>, dir: PathBuf, recursive: bool,
         // 扫描会替换列表及数据库；旧识别与重复检测不再拥有任何前台槽位。
         state.recognize_cancel.store(true, Ordering::Relaxed);
         state.is_recognizing = false;
-        state.region_recognizing = false;
+        state.clear_region_box();
         state.recognize_done = 0;
         state.recognize_total = 0;
         state.recognize_current.clear();

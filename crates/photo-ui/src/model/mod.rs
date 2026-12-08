@@ -4,6 +4,7 @@
 
 pub mod a11y;
 pub mod adjust;
+pub mod atlas;
 pub mod best_frame;
 pub mod context_menu;
 pub mod culling;
@@ -29,6 +30,7 @@ pub use adjust::{
     adjust_targets, describe_adjust, format_exposure, format_tone, has_adjustments,
     previous_in_order, quantize_exposure, quantize_tone, rel_path_of,
 };
+pub use atlas::{AtlasSortMode, SpeciesTaxonInfo};
 pub use best_frame::{non_best_paths, pick_best_frame};
 pub use histogram::{HIST_BINS, bin_heights, clip_percent, downsample, luma_bins};
 pub use a11y::{

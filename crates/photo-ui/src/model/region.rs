@@ -11,29 +11,43 @@ pub fn starts_region_drag(region_select: bool, shift_held: bool) -> bool {
     region_select || shift_held
 }
 
-/// Esc 在预览区对「框选」的处置（用户报过「Shift 框选不能取消」）。
+/// Esc 在预览区对「框选」的处置（用户报过「Shift 框选不能取消」「框选识图没法取消已画框」）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RegionEscape {
     /// 正在拖拽画框：取消这次拖拽（框还没提交，识别也不会触发）
     CancelDrag,
-    /// 框已经画出来了：清掉它
+    /// 框已经画出来了或框选识别正在进行中：清掉框并作废在途识别
     ClearBox,
+    /// 已开启框选模式但当前无框：退出框选模式
+    ExitMode,
     /// 没有可处置的框选状态
     None,
 }
 
-/// 按优先级决定 Esc 该做什么：**进行中的拖拽 > 已画出的框**。
+/// 按优先级决定 Esc 该做什么：**进行中的拖拽 > 已画出的框/在途框选识别 > 框选模式开关**。
 ///
-/// 两种情况都清掉框：拖拽中先清起点，松手时 take() 拿不到起点 → 不会触发识别，
-/// 这就是「取消」的实现口径。
-pub fn region_escape_action(dragging: bool, has_box: bool) -> RegionEscape {
+/// 逐级退回：第一次按 Esc 取消正在拖或刚画好的框（不直接把用户踢回网格），
+/// 再按一次 Esc 退出框选模式，第三次才走预览回网格。
+pub fn region_escape_action(dragging: bool, has_box: bool, region_select: bool) -> RegionEscape {
     if dragging {
         RegionEscape::CancelDrag
     } else if has_box {
         RegionEscape::ClearBox
+    } else if region_select {
+        RegionEscape::ExitMode
     } else {
         RegionEscape::None
     }
+}
+
+/// 框选识别后台返回结果是否仍然有效（防止用户取消或切图/重扫后迟到结果被写回）。
+pub fn is_region_result_current(
+    started_scan_gen: u64,
+    current_scan_gen: u64,
+    started_region_gen: u64,
+    current_region_gen: u64,
+) -> bool {
+    started_scan_gen == current_scan_gen && started_region_gen == current_region_gen
 }
 
 /// 换了一张照片以后，之前手动拖出来的框必须作废。
@@ -51,7 +65,7 @@ pub fn region_overlay_outdated(previous_primary: Option<usize>, current_primary:
 /// 显式框选模式 → 说明当前拖拽就是画框；按住 Shift → 说明现在就能拖；都没按 → 常驻提示 Shift。
 pub fn region_hint_text(region_select: bool, shift_held: bool, dragging: bool) -> &'static str {
     if dragging {
-        "松开左键即框选识别 · 按 Esc 取消"
+        "松开左键即框选识别 / 按 Esc 取消"
     } else if region_select {
         "框选识别已开启：左键拖拽画框，松开后识别"
     } else if shift_held {
@@ -71,5 +85,16 @@ mod tests {
         assert!(region_overlay_outdated(Some(3), None), "取消选择要作废");
         assert!(region_overlay_outdated(None, Some(3)), "重新选图要作废");
         assert!(!region_overlay_outdated(None, None), "都没选中不动作");
+    }
+
+    #[test]
+    fn test_region_escape_and_result_generation_guard() {
+        assert_eq!(region_escape_action(true, true, true), RegionEscape::CancelDrag);
+        assert_eq!(region_escape_action(false, true, true), RegionEscape::ClearBox);
+        assert_eq!(region_escape_action(false, false, true), RegionEscape::ExitMode);
+        assert_eq!(region_escape_action(false, false, false), RegionEscape::None);
+        assert!(is_region_result_current(1, 1, 2, 2));
+        assert!(!is_region_result_current(1, 1, 2, 3));
+        assert!(!is_region_result_current(1, 2, 2, 2));
     }
 }

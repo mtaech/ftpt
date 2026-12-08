@@ -34,6 +34,7 @@ use crate::state::AppState;
 use crate::state::engine_ops::{
     defer_entity_action, delete_duplicate_extras, set_flag_for_paths, start_duplicates,
 };
+use crate::theme::{BORDER_WIDTH, semantic_colors, viewing_canvas_style};
 
 pub fn render_duplicates_dialog(
     state: &AppState,
@@ -152,35 +153,36 @@ pub fn render_duplicates_dialog(
         .occlude()
         .absolute()
         .inset_0()
-        .bg(gpui_kit::rgba(0x00000088))
+        .bg(cx.theme().overlay)
         .flex()
         .items_center()
         .justify_center()
         .child(
             v_flex()
-                .w(px(760.))
-                .h(px(560.))
-                .bg(cx.theme().sidebar)
+                .w(px(780.))
+                .h(px(580.))
+                .bg(cx.theme().background)
                 .rounded(cx.theme().radius_lg)
-                .border_1()
+                .border(BORDER_WIDTH)
                 .border_color(cx.theme().border)
                 .shadow(crate::theme::overlay_shadow())
                 .overflow_hidden()
-                // ── 标题栏 ──
+                // ── 标题栏（44px） ──
                 .child(
                     h_flex()
                         .w_full()
-                        .h(px(48.))
+                        .h(px(44.))
                         .flex_shrink_0()
                         .items_center()
                         .justify_between()
                         .px_4()
-                        .border_b_1()
+                        .bg(cx.theme().sidebar)
+                        .border_b(BORDER_WIDTH)
                         .border_color(cx.theme().border)
                         .child(
                             div()
                                 .font_semibold()
-                                .text_sm()
+                                .text_size(px(15.))
                                 .text_color(cx.theme().foreground)
                                 .child("相似与重复照片检测"),
                         )
@@ -205,7 +207,8 @@ pub fn render_duplicates_dialog(
                         .gap_2()
                         .px_4()
                         .py_2()
-                        .border_b_1()
+                        .bg(cx.theme().sidebar)
+                        .border_b(BORDER_WIDTH)
                         .border_color(cx.theme().border)
                         .child(
                             div()
@@ -393,7 +396,7 @@ fn render_group_card(
         .gap_2()
         .rounded(cx.theme().radius)
         .bg(cx.theme().popover)
-        .border_1()
+        .border(BORDER_WIDTH)
         .border_color(cx.theme().border)
         .child(
             h_flex()
@@ -430,12 +433,13 @@ fn member_tile(
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_else(|| path.to_string());
     let tip = path.to_string();
+    let sem = semantic_colors(cx);
+    let canvas = viewing_canvas_style(state.app_config.viewing_background, cx);
     let border = if keeper {
-        cx.theme().primary
+        sem.verified
     } else {
-        cx.theme().border.opacity(0.5)
+        cx.theme().border.opacity(0.6)
     };
-    let muted = cx.theme().muted;
     let thumb = meta_by_path
         .get(path)
         .and_then(|meta| state.image_manager.ready_thumb_for_meta(meta));
@@ -452,9 +456,10 @@ fn member_tile(
                 .h(px(size))
                 .flex_shrink_0()
                 .rounded(px(2.))
-                .border_2()
+                .when(keeper, |d| d.border_2())
+                .when(!keeper, |d| d.border(BORDER_WIDTH))
                 .border_color(border)
-                .bg(cx.theme().background)
+                .bg(canvas.tile_well)
                 .overflow_hidden()
                 .tooltip(move |window, cx| {
                     gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
@@ -465,10 +470,11 @@ fn member_tile(
                             .absolute()
                             .bottom_0()
                             .left_0()
-                            .px_1()
-                            .bg(cx.theme().primary)
-                            .text_color(cx.theme().primary_foreground)
+                            .px_1p5()
+                            .bg(sem.verified)
+                            .text_color(cx.theme().success_foreground)
                             .text_xs()
+                            .font_medium()
                             .child("保留"),
                     )
                 })
@@ -483,11 +489,11 @@ fn member_tile(
                         .items_center()
                         .justify_center()
                         .p_1()
-                        .bg(muted)
+                        .bg(canvas.tile_well)
                         .child(
                             div()
                                 .text_xs()
-                                .text_color(cx.theme().muted_foreground)
+                                .text_color(canvas.ink_muted)
                                 .child(file_label.clone()),
                         )
                         .into_any_element(),

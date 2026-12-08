@@ -1,8 +1,8 @@
-//! 导出对话框（对应手册 §9.10 与 §10.6）。
+//! 导出对话框（对应手册 §9.10、§10.6 与 `DESIGN_SYSTEM.md` §7.4A）。
 //!
 //! 三态（「不可关闭的进度」规格）：
 //! 1. **参数态**：预设 + 目标目录 + 长边 + JPEG 质量滑杆 + 命名模板（实时预览第一张）；
-//! 2. **进度态**：`n/m · 当前文件` + 细进度条 + 取消（进行中不可关闭）；
+//! 2. **进度态**：`n/m` + 当前文件 + 细进度条 + 取消（进行中不可关闭）；
 //! 3. **结果态**：成功 / 失败计数 + 逐文件失败原因（**真实错误**，不再只报成功）。
 //!
 //! 以前这里是一个只会 `set_status_message("已开始导出照片")` 的假按钮，且全仓没有
@@ -25,6 +25,7 @@ use crate::model::export::{
 };
 use crate::state::AppState;
 use crate::state::engine_ops::{defer_entity_action, pick_export_dest, start_export};
+use crate::theme::{BORDER_WIDTH, semantic_colors};
 
 pub fn render_export_dialog(
     state: &AppState,
@@ -40,36 +41,37 @@ pub fn render_export_dialog(
         .occlude()
         .absolute()
         .inset_0()
-        .bg(gpui_kit::rgba(0x00000088))
+        .bg(cx.theme().overlay)
         .flex()
         .items_center()
         .justify_center()
         .child(
             v_flex()
-                .w(px(560.))
-                .h(px(560.))
-                .bg(cx.theme().sidebar)
+                .w(px(580.))
+                .h(px(580.))
+                .bg(cx.theme().background)
                 .rounded(cx.theme().radius_lg)
-                .border_1()
+                .border(BORDER_WIDTH)
                 .border_color(cx.theme().border)
                 .shadow(crate::theme::overlay_shadow())
                 .overflow_hidden()
-                // ── 顶栏 ──
+                // ── 顶栏（44px） ──
                 .child(
                     h_flex()
                         .w_full()
-                        .h(px(48.))
+                        .h(px(44.))
                         .items_center()
                         .justify_between()
                         .px_4()
-                        .border_b_1()
+                        .bg(cx.theme().sidebar)
+                        .border_b(BORDER_WIDTH)
                         .border_color(cx.theme().border)
                         .child(
                             div()
                                 .font_semibold()
-                                .text_sm()
+                                .text_size(px(15.))
                                 .text_color(cx.theme().foreground)
-                                .child(format!("照片导出 (共 {total} 张)")),
+                                .child(format!("照片导出（共 {total} 张）")),
                         )
                         .child(
                             Button::new("close-export")
@@ -110,14 +112,14 @@ pub fn render_export_dialog(
         )
 }
 
-/// 小号卡片容器。
+/// 小号卡片容器（0.5px 发丝边框 + 抬升卡片面）。
 fn card(cx: &mut Context<AppState>) -> gpui_kit::Div {
     v_flex()
         .w_full()
         .p_3()
         .gap_2()
         .rounded(cx.theme().radius)
-        .border_1()
+        .border(BORDER_WIDTH)
         .border_color(cx.theme().border)
         .bg(cx.theme().popover)
 }
@@ -392,7 +394,7 @@ fn render_template_preview(state: &AppState, cx: &mut Context<AppState>) -> AnyE
         .into_any_element()
 }
 
-/// 进度态：n/m · 当前文件 + 细进度条 + 取消。
+/// 进度态：n/m + 当前文件 + 细进度条 + 取消。
 fn render_progress(state: &AppState, cx: &mut Context<AppState>) -> AnyElement {
     const BAR_W: f32 = 420.0;
     let total = state.export_total.max(1);
@@ -459,13 +461,14 @@ fn render_results(state: &AppState, cx: &mut Context<AppState>) -> AnyElement {
     let success = state.export_results.iter().filter(|(_, r)| r.is_ok()).count();
     let failed = state.export_results.iter().filter(|(_, r)| r.is_err()).count();
     let dest = state.export.dest_dir.clone();
+    let sem = semantic_colors(cx);
 
     let mut body = card(cx)
         .child(card_title("导出结果", cx))
         .child(
             div()
                 .text_xs()
-                .text_color(cx.theme().foreground)
+                .text_color(if failed > 0 { sem.review } else { sem.verified })
                 .child(format!("成功 {success} 张，失败 {failed} 张 → {dest}")),
         );
 
@@ -473,7 +476,7 @@ fn render_results(state: &AppState, cx: &mut Context<AppState>) -> AnyElement {
         body = body.child(
             div()
                 .text_xs()
-                .text_color(cx.theme().warning)
+                .text_color(sem.review)
                 .child("失败明细（原文件未被修改）："),
         );
         body = body.child(v_flex().w_full().gap_1().children(
@@ -529,11 +532,12 @@ fn render_footer(state: &AppState, cx: &mut Context<AppState>) -> AnyElement {
 
     h_flex()
         .w_full()
-        .h(px(56.))
+        .h(px(48.))
         .items_center()
         .justify_between()
         .px_4()
-        .border_t_1()
+        .bg(cx.theme().sidebar)
+        .border_t(BORDER_WIDTH)
         .border_color(cx.theme().border)
         .child(
             div()

@@ -125,6 +125,148 @@ pub fn set_flag_for_paths(state: &mut AppState, paths: &[String], flag: Option<F
     );
 }
 
+/// 归一化关键词列表：去首尾空白、去空串、保序去重。
+pub fn normalize_keywords(keywords: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(keywords.len());
+    let mut seen: HashSet<String> = HashSet::new();
+    for raw in keywords {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
+/// 将关键词写入内存 `CaptureMeta` 与 `FolderDb`（纯数据路径，供单测直接校验）。
+fn apply_keywords_with_db(
+    items: &mut [CaptureMeta],
+    folder_db: Option<&photo_engine::folder_db::FolderDb>,
+    indices: &[usize],
+    mut transform: impl FnMut(&[String]) -> Vec<String>,
+) -> usize {
+    let mut updated = 0usize;
+    for &idx in indices {
+        let Some(item) = items.get_mut(idx) else {
+            continue;
+        };
+        let next = normalize_keywords(&transform(&item.keywords));
+        if item.keywords == next {
+            continue;
+        }
+        item.keywords = next.clone();
+        if let Some(db) = folder_db
+            && let Err(e) = db.set_keywords(&item.primary_path, &next)
+        {
+            tracing::warn!("写入关键词失败 {}: {e}", item.primary_path);
+        }
+        updated += 1;
+    }
+    updated
+}
+
+/// 乐观全量替换选中照片（或当前主选照片）的关键词并落盘 `FolderDb::set_keywords`。
+pub fn set_keywords(state: &mut AppState, keywords: Vec<String>) {
+    let normalized = normalize_keywords(&keywords);
+    let indices = state.mark_indices();
+    if indices.is_empty() {
+        return;
+    }
+    let updated = apply_keywords_with_db(
+        &mut state.items,
+        state.folder_db.as_ref(),
+        &indices,
+        |_| normalized.clone(),
+    );
+    if updated > 0 {
+        state.recompute_pipeline();
+        if updated > 1 {
+            state.set_status_message(format!("已为 {updated} 张照片更新关键词"));
+        } else {
+            state.set_status_message("已更新关键词");
+        }
+    }
+}
+
+impl AppState {
+    /// 全量替换当前标记目标的关键词并持久化至 `folder_db`。
+    pub fn set_keywords(&mut self, keywords: Vec<String>) {
+        set_keywords(self, keywords);
+    }
+
+    /// 向当前标记目标追加一个或多个关键词（支持逗号/顿号分隔；多选时保留各自原有关键词）。
+    pub fn add_keyword(&mut self, raw: &str) -> bool {
+        let to_add: Vec<String> = raw
+            .split([',', '，', '、'])
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+        if to_add.is_empty() {
+            return false;
+        }
+        let indices = self.mark_indices();
+        if indices.is_empty() {
+            return false;
+        }
+        let updated = apply_keywords_with_db(
+            &mut self.items,
+            self.folder_db.as_ref(),
+            &indices,
+            |cur| {
+                let mut next = cur.to_vec();
+                for kw in &to_add {
+                    if !next.iter().any(|existing| existing == kw) {
+                        next.push(kw.clone());
+                    }
+                }
+                next
+            },
+        );
+        if updated > 0 {
+            self.recompute_pipeline();
+            let summary = to_add.join(" / ");
+            if updated > 1 {
+                self.set_status_message(format!("已为 {updated} 张照片添加关键词：{summary}"));
+            } else {
+                self.set_status_message(format!("已添加关键词：{summary}"));
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    /// 从当前标记目标移除指定关键词并持久化至 `folder_db`。
+    pub fn remove_keyword(&mut self, keyword: &str) -> bool {
+        let target = keyword.trim();
+        if target.is_empty() {
+            return false;
+        }
+        let indices = self.mark_indices();
+        if indices.is_empty() {
+            return false;
+        }
+        let updated = apply_keywords_with_db(
+            &mut self.items,
+            self.folder_db.as_ref(),
+            &indices,
+            |cur| cur.iter().filter(|k| k.as_str() != target).cloned().collect(),
+        );
+        if updated > 0 {
+            self.recompute_pipeline();
+            if updated > 1 {
+                self.set_status_message(format!("已从 {updated} 张照片移除关键词：{target}"));
+            } else {
+                self.set_status_message(format!("已移除关键词：{target}"));
+            }
+            true
+        } else {
+            false
+        }
+    }
+}
+
 // ── 批量操作（复制 / 移动 / 重命名 / 删除）──
 
 /// 批量操作的作用域快照（当前目录 + 递归开关 + 卡上跳过 RAW 开关 + 可见顺序里的主文件路径）。
@@ -513,6 +655,11 @@ pub fn apply_context_menu_action(
                 }
             });
         }
+        A::DeleteSubject(subj_idx) => {
+            state_entity.update(cx, |state, cx| {
+                crate::state::review_ops::delete_subject(state, subj_idx, cx);
+            });
+        }
     }
 }
 
@@ -709,6 +856,59 @@ mod tests {
         assert_eq!(xmp1.color_label(), ColorLabel::Blue);
         assert_eq!(xmp1.flag(), Some(Flag::Reject));
         assert!(db.get_xmp(&base.join("c.jpg")).unwrap().is_none());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_keywords_persist_normalize_and_preserve_per_item() {
+        let base = std::env::temp_dir().join(format!("ftpt-batch-kw-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        let db = FolderDb::open_in_dir(&base).expect("开 folder_db");
+        let mut items = make_items(&base, &["a.jpg", "b.jpg"]);
+
+        let updated = apply_keywords_with_db(&mut items, Some(&db), &[0, 1], |_| {
+            vec![
+                " 飞版 ".to_string(),
+                "".to_string(),
+                "水倒影".to_string(),
+                "飞版".to_string(),
+            ]
+        });
+        assert_eq!(updated, 2);
+        assert_eq!(items[0].keywords, vec!["飞版", "水倒影"]);
+        assert_eq!(items[1].keywords, vec!["飞版", "水倒影"]);
+
+        // 单独给 b.jpg 追加「觅食」，不动 a.jpg
+        let added = apply_keywords_with_db(&mut items, Some(&db), &[1], |cur| {
+            let mut next = cur.to_vec();
+            next.push("觅食".to_string());
+            next
+        });
+        assert_eq!(added, 1);
+        assert_eq!(items[0].keywords, vec!["飞版", "水倒影"]);
+        assert_eq!(items[1].keywords, vec!["飞版", "水倒影", "觅食"]);
+
+        // 单独从 a.jpg 移除「水倒影」
+        let removed = apply_keywords_with_db(&mut items, Some(&db), &[0], |cur| {
+            cur.iter().filter(|k| k.as_str() != "水倒影").cloned().collect()
+        });
+        assert_eq!(removed, 1);
+        assert_eq!(items[0].keywords, vec!["飞版"]);
+
+        // 读回 FolderDb 验证持久化一致
+        let persisted = db.all_keywords().expect("读 keywords 表");
+        assert_eq!(
+            persisted.get(&items[0].primary_path).map(Vec::as_slice),
+            Some(&["飞版".to_string()][..])
+        );
+        let b_kws = persisted.get(&items[1].primary_path).unwrap();
+        assert_eq!(b_kws.len(), 3);
+        assert!(b_kws.contains(&"飞版".to_string()));
+        assert!(b_kws.contains(&"水倒影".to_string()));
+        assert!(b_kws.contains(&"觅食".to_string()));
 
         let _ = std::fs::remove_dir_all(&base);
     }

@@ -8,14 +8,21 @@
 //! 边缘拖宽、折叠显隐、宽度持久化都由 dock 负责；set_locked(true) 只锁重排，
 //! 不锁拖宽——照片工具不需要把面板拖来拖去，但需要能拉宽左栏看长目录名。
 
+use std::rc::Rc;
+use std::sync::Arc;
+
+use gpui_kit::assets::IconName;
+use gpui_kit::base::ResizeHandleContext;
 use gpui_kit::component::dock::{
-    BasePanel, DockArea, DockLayout, DockPlacement, DockSkin, InsertTarget, NodeId, Panel,
-    PanelControl, PanelEvent, PanelId, PaneRef, panel_handle,
+    BasePanel, BasePanelView, DockArea, DockAreaRenderer, DockContext, DockLayout, DockPlacement,
+    DockSkin, InsertTarget, NodeId, Panel, PanelControl, PanelEvent, PanelId, PanelState, PaneRef,
+    TabGroupRenderer, panel_handle,
 };
-use gpui_kit::component::v_flex;
+use gpui_kit::component::{ActiveTheme as _, Icon, StyledExt as _, h_flex, v_flex};
 use gpui_kit::{
-    AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable, IntoElement, Render,
-    SharedString, Subscription, Window, div, prelude::*, px,
+    AnyElement, App, Axis, Context, Div, Entity, EventEmitter, FocusHandle, Focusable, IntoElement,
+    Pixels, Render, SharedString, Stateful, Subscription, TestSupportExt as _, WeakEntity, Window,
+    div, prelude::*, px,
 };
 
 use crate::state::engine_ops::{
@@ -25,7 +32,7 @@ use crate::state::{AppState, ViewMode};
 use crate::views::{
     render_adjustments_tab, render_batch_ops_tab, render_copy_panel, render_file_tree_tab,
     render_filter_bar, render_info_tab, render_photo_grid, render_photo_preview, render_slideshow,
-    render_source_bar, render_stats_view, render_subject_review_panel,
+    render_stats_view, render_subject_review_panel,
 };
 
 /// Dock 面板种类：决定 panel_name（持久化标识）、标签名与内容。
@@ -87,10 +94,10 @@ impl DockPanelKind {
 /// 视图模式 → 中文名（中央面板标题用）。
 fn view_label(mode: ViewMode) -> &'static str {
     match mode {
-        ViewMode::Grid => "网格",
+        ViewMode::Grid => "图库",
         ViewMode::Preview => "预览",
         ViewMode::Slideshow => "幻灯片",
-        ViewMode::Stats => "统计",
+        ViewMode::Stats => "名录",
     }
 }
 
@@ -184,27 +191,50 @@ impl DockPanel {
             }
             DockPanelKind::Center => self.app.update(cx, |state, cx| {
                 let is_grid = state.view_mode == ViewMode::Grid;
-                // 来源栏必须在筛选栏之上（方案 C）：先回答「我在哪、看什么范围」，
-                // 再回答「筛选什么」。空态（未打开目录）没有可导航位置，不画来源栏。
-                let source_bar = (is_grid && state.current_dir.is_some())
-                    .then(|| render_source_bar(state, cx).into_any_element());
-                let filter_bar =
-                    is_grid.then(|| render_filter_bar(state, window, cx).into_any_element());
+                let dark_theme = crate::theme::is_dark(cx);
+                let search_focused = state
+                    .search_input
+                    .as_ref()
+                    .is_some_and(|i| i.read(cx).focus_handle(cx).is_focused(window));
+                let filter_bar = is_grid.then(|| {
+                    crate::theme::lights_out_chrome(
+                        "lights-out-scrim-filter",
+                        render_filter_bar(state, window, cx),
+                        state.lights_out,
+                        search_focused,
+                        dark_theme,
+                    )
+                });
+                let toast = state
+                    .lights_out_toast
+                    .map(|(mode, _)| render_lights_out_toast(mode, cx));
                 v_flex()
                     .size_full()
                     .overflow_hidden()
-                    .children(source_bar)
                     .children(filter_bar)
-                    .child(match state.view_mode {
-                        ViewMode::Grid => render_photo_grid(state, window, cx).into_any_element(),
-                        ViewMode::Preview => {
-                            render_photo_preview(state, window, cx).into_any_element()
-                        }
-                        ViewMode::Slideshow => {
-                            render_slideshow(state, window, cx).into_any_element()
-                        }
-                        ViewMode::Stats => render_stats_view(state, window, cx).into_any_element(),
-                    })
+                    .child(
+                        div()
+                            .relative()
+                            .flex_1()
+                            .min_h(px(0.))
+                            .w_full()
+                            .overflow_hidden()
+                            .child(match state.view_mode {
+                                ViewMode::Grid => {
+                                    render_photo_grid(state, window, cx).into_any_element()
+                                }
+                                ViewMode::Preview => {
+                                    render_photo_preview(state, window, cx).into_any_element()
+                                }
+                                ViewMode::Slideshow => {
+                                    render_slideshow(state, window, cx).into_any_element()
+                                }
+                                ViewMode::Stats => {
+                                    render_stats_view(state, window, cx).into_any_element()
+                                }
+                            })
+                            .children(toast),
+                    )
                     .into_any_element()
             }),
         }
@@ -273,10 +303,182 @@ impl Panel for DockPanel {
 
 impl Render for DockPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // 熄灯模式（L）：左右停靠区随之淡出，中央主视图不动——
-        // 淡出的是「侧栏」而不是整块 DockArea（后者会把照片一起淡掉）。
-        let dim = self.kind != DockPanelKind::Center && self.app.read(cx).lights_out;
-        crate::theme::lights_out(self.render_body(window, cx), dim)
+        // 左右停靠区的关灯黑幕已统一上移至 `PhotoDockRenderer::render_dock`，
+        // 同时覆盖 Dock 标签栏、边框、拖宽手柄与面板正文，且不再破坏子面板的 `size_full()` 滚动高度。
+        self.render_body(window, cx)
+    }
+}
+
+/// 关灯切档时在画布正上方短暂浮现的极简深色浮标（1.6s 自动消退，不拦截下方点击）。
+fn render_lights_out_toast(
+    mode: crate::theme::LightsOutMode,
+    cx: &Context<AppState>,
+) -> AnyElement {
+    let (title, hint) = mode.toast_parts();
+    let icon_color = if mode.is_active() {
+        let p = cx.theme().primary;
+        if p.l < 0.45 {
+            gpui_kit::Hsla { l: 0.68, ..p }
+        } else {
+            p
+        }
+    } else {
+        gpui_kit::rgba(0x9a9a_9eff).into()
+    };
+    let pill_bg = gpui_kit::rgba(0x1416_15eb);
+    let pill_border = gpui_kit::rgba(0xffff_ff28);
+    let fg = gpui_kit::rgba(0xeded_efff);
+    let muted = gpui_kit::rgba(0xa0a2_a8ff);
+
+    div()
+        .absolute()
+        .top(px(12.))
+        .left_0()
+        .right_0()
+        .flex()
+        .justify_center()
+        .child(
+            h_flex()
+                .id("lights-out-toast")
+                .test_support()
+                .items_center()
+                .gap_2()
+                .px_3()
+                .py_1()
+                .rounded(px(6.))
+                .bg(pill_bg)
+                .border(crate::theme::BORDER_WIDTH)
+                .border_color(pill_border)
+                .shadow(crate::theme::floating_toolbar_shadow(cx))
+                .text_xs()
+                .child(Icon::new(IconName::Aperture).size(px(12.)).text_color(icon_color))
+                .child(div().font_medium().text_color(fg).child(title))
+                .child(
+                    div()
+                        .w(crate::theme::BORDER_WIDTH)
+                        .h(px(11.))
+                        .bg(pill_border),
+                )
+                .child(div().text_color(muted).child(hint)),
+        )
+        .into_any_element()
+}
+
+/// 包装官方 `DockSkin`：在关灯模式下为整块左右停靠区（含标签栏、折叠按钮、分隔线与面板正文）
+/// 叠加可悬停唤醒的纯黑幕布，彻底消除 Dock 顶栏漏光。
+struct PhotoDockRenderer {
+    inner: Rc<DockSkin>,
+    app: WeakEntity<AppState>,
+}
+
+impl PhotoDockRenderer {
+    fn lights_out_mode(&self, cx: &App) -> crate::theme::LightsOutMode {
+        self.app
+            .upgrade()
+            .map(|app| app.read(cx).lights_out)
+            .unwrap_or_default()
+    }
+}
+
+impl DockAreaRenderer for PhotoDockRenderer {
+    fn closed_dock_extent(&self, placement: DockPlacement) -> Pixels {
+        self.inner.closed_dock_extent(placement)
+    }
+
+    fn frame(&self, window: &mut Window, cx: &mut App) -> Stateful<Div> {
+        let base = self.inner.frame(window, cx);
+        if self.lights_out_mode(cx).is_active() {
+            base.bg(crate::theme::hex_to_hsla(crate::theme::CANVAS_BLACKOUT_BG))
+        } else {
+            base
+        }
+    }
+
+    fn center_frame(&self, window: &mut Window, cx: &mut App) -> Stateful<Div> {
+        self.inner.center_frame(window, cx)
+    }
+
+    fn render_split_handle(
+        &self,
+        handle: &ResizeHandleContext,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<AnyElement> {
+        self.inner.render_split_handle(handle, window, cx)
+    }
+
+    fn split_frame(&self, node: NodeId, axis: Axis, window: &mut Window, cx: &mut App) -> Stateful<Div> {
+        let base = self.inner.split_frame(node, axis, window, cx);
+        if self.lights_out_mode(cx).is_active() {
+            base.bg(crate::theme::hex_to_hsla(crate::theme::CANVAS_BLACKOUT_BG))
+        } else {
+            base
+        }
+    }
+
+    fn render_dock(
+        &self,
+        dock: &DockContext,
+        content: AnyElement,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> AnyElement {
+        let rendered = self.inner.render_dock(dock, content, window, cx);
+        let placement = dock.placement();
+        if placement == DockPlacement::Center || !dock.is_open() {
+            return rendered;
+        }
+        let Some(app) = self.app.upgrade() else {
+            return rendered;
+        };
+        let (mode, suppress) = {
+            let s = app.read(cx);
+            let sup = match placement {
+                // 右栏在主动校核、名录搜索或关键词输入框持焦时自动揭幕，避免盲操作
+                DockPlacement::Right => {
+                    s.subject_review_focus
+                        || s.catalog_search_open
+                        || s.keyword_input
+                            .as_ref()
+                            .is_some_and(|i| i.read(cx).focus_handle(cx).is_focused(window))
+                }
+                _ => false,
+            };
+            (s.lights_out, sup)
+        };
+        if !mode.is_active() || suppress {
+            return rendered;
+        }
+        let id = match placement {
+            DockPlacement::Left => "lights-out-scrim-left-dock",
+            DockPlacement::Right => "lights-out-scrim-right-dock",
+            DockPlacement::Bottom => "lights-out-scrim-bottom-dock",
+            DockPlacement::Center => unreachable!(),
+        };
+        let dark_theme = crate::theme::is_dark(cx);
+        div()
+            .flex()
+            .size_full()
+            .relative()
+            .child(rendered)
+            .child(crate::theme::lights_out_overlay(
+                id,
+                mode.scrim_alpha(dark_theme),
+            ))
+            .into_any_element()
+    }
+
+    fn build_placeholder(
+        &self,
+        state: &PanelState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<Arc<dyn BasePanelView>> {
+        self.inner.build_placeholder(state, window, cx)
+    }
+
+    fn tab_group_renderer(&self) -> Rc<dyn TabGroupRenderer> {
+        self.inner.tab_group_renderer()
     }
 }
 
@@ -290,7 +492,15 @@ pub fn create_dock(
     window: &mut Window,
     cx: &mut Context<AppState>,
 ) -> Entity<DockArea> {
-    let (area, _skin) = DockSkin::dock_area("photo-ui-dock", Some(1), window, cx);
+    let app_weak = app.downgrade();
+    let area = cx.new(|cx| {
+        let skin = DockSkin::new(cx);
+        let renderer = Rc::new(PhotoDockRenderer {
+            inner: skin,
+            app: app_weak,
+        });
+        DockArea::new("photo-ui-dock", Some(1), window, cx).with_renderer(renderer)
+    });
 
     let file_tree = DockPanel::new(app.clone(), DockPanelKind::FileTree, cx);
     let batch_ops = DockPanel::new(app.clone(), DockPanelKind::BatchOps, cx);

@@ -1,7 +1,7 @@
-//! 无头冒烟：观片人机工程三件套（观片背景 / 熄灯模式 / 主体框居中）。
+//! 无头冒烟：预览显示人机工程三件套（画布背景 / 熄灯模式 / 主体框居中）。
 //!
 //! 覆盖（都不需要模型，只用自建 JPEG）：
-//!   1) 观片背景四档：写入配置、四档颜色互不相同、`set_viewing_background` 幂等
+//!   1) 画布背景四档：写入配置、四档颜色互不相同、`set_viewing_background` 幂等
 //!   2) 熄灯模式：action → 状态翻转；**不重排布局**（停靠区宽度与显隐不变）
 //!   3) 主体框居中（Z）：无选中 / 无检测框 / 视口未就绪三条守卫各给状态栏提示；
 //!      就绪后按下 Z 会把检测框放大到视口 70% 并居中（用与渲染同源的数学反算屏幕位置）
@@ -14,11 +14,44 @@ use std::path::Path;
 use std::time::Duration;
 
 use gpui_kit::component::dock::DockPlacement;
-use gpui_kit::{AppContext as _, Bounds, Point, WindowBounds, WindowOptions, px, size};
+use gpui_kit::{AppContext as _, Bounds, ElementId, Point, WindowBounds, WindowOptions, px, size};
 use photo_config::ViewingBackground;
 use photo_domain::BBox;
-use photo_ui::actions::{CenterSubject, Rescan, ToggleLightsOut};
+use photo_ui::actions::{CenterSubject, Escape, Rescan, ToggleLightsOut};
 use photo_ui::state::{AppState, ViewMode};
+use photo_ui::theme::LightsOutMode;
+
+fn has_element(
+    async_cx: &mut gpui_kit::AsyncApp,
+    handle: gpui_kit::AnyWindowHandle,
+    id: &'static str,
+) -> bool {
+    async_cx.update(|cx| {
+        handle
+            .update(cx, |_view, window, _cx| {
+                use gpui_kit::test::TestWindowExt as _;
+                window.try_find(ElementId::from(id)).is_some()
+            })
+            .ok()
+            .unwrap_or(false)
+    })
+}
+
+fn element_bounds(
+    async_cx: &mut gpui_kit::AsyncApp,
+    handle: gpui_kit::AnyWindowHandle,
+    id: &'static str,
+) -> Option<Bounds<gpui_kit::Pixels>> {
+    async_cx.update(|cx| {
+        handle
+            .update(cx, |_view, window, _cx| {
+                use gpui_kit::test::TestWindowExt as _;
+                window.try_find(ElementId::from(id)).map(|s| s.bounds())
+            })
+            .ok()
+            .flatten()
+    })
+}
 
 /// 在窗口上派发一个动作（与视图里 `window.dispatch_action(...)` 同一条路径）。
 fn fire(
@@ -52,14 +85,49 @@ fn write_jpeg(path: &Path) {
     img.save(path).expect("写测试 JPEG 失败");
 }
 
+fn maybe_snap(shot_dir: Option<&Path>, name: &str) {
+    let Some(dir) = shot_dir else {
+        return;
+    };
+    let _ = std::fs::create_dir_all(dir);
+    let out = dir.join(format!("{name}.png"));
+    let _ = std::process::Command::new("import")
+        .args(["-window", "root", out.to_string_lossy().as_ref()])
+        .status();
+}
+
 fn main() {
     // 无头冒烟固定走 Xvfb 的 X11 后端：Wayland 会话下窗口会落到真实桌面，渲染帧不可控
     photo_ui::app::prepare_headless_smoke();
 
+    let shot_dir: Option<std::path::PathBuf> = std::env::var_os("PHOTO_VIEWING_SCREENSHOT_DIR")
+        .filter(|s| !s.is_empty())
+        .map(std::path::PathBuf::from);
     let dir = std::env::temp_dir().join("pt_viewing_smoke");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("建素材目录失败");
-    write_jpeg(&dir.join("v_0.jpg"));
+    if let Some(src_dir) = std::env::var_os("PHOTO_VIEWING_SRC_DIR").filter(|s| !s.is_empty()) {
+        let mut copied = 0usize;
+        if let Ok(entries) = std::fs::read_dir(&src_dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("jpg")) {
+                    if let Some(name) = p.file_name() {
+                        let _ = std::fs::copy(&p, dir.join(name));
+                        copied += 1;
+                    }
+                }
+            }
+        }
+        if copied == 0 {
+            write_jpeg(&dir.join("v_0.jpg"));
+        }
+    } else {
+        write_jpeg(&dir.join("v_0.jpg"));
+    }
+
+    let win_w = if shot_dir.is_some() { 1366. } else { 1100. };
+    let win_h = if shot_dir.is_some() { 768. } else { 760. };
 
     let app = gpui_kit::application().with_assets(gpui_kit::assets::AllAssets);
     app.run(move |cx| {
@@ -73,7 +141,7 @@ fn main() {
                     x: px(0.),
                     y: px(0.),
                 },
-                size: size(px(1100.), px(760.)),
+                size: size(px(win_w), px(win_h)),
             })),
             titlebar: None,
             ..Default::default()
@@ -112,13 +180,13 @@ fn main() {
                 pump(async_cx, 1200).await;
 
                 let count = read_state!(|s: &AppState| s.items.len());
-                check!("扫描到 1 张素材", count == 1);
-                if count != 1 {
+                check!("扫描到至少 1 张素材", count >= 1);
+                if count < 1 {
                     eprintln!("FAIL: 素材不足，后续检查无意义");
                     std::process::exit(1);
                 }
 
-                // ── 1) 观片背景五档（默认跟随主题 + 四档固定暗房灰阶） ──
+                // ── 1) 画布背景五档（默认跟随主题 + 四档固定暗房灰阶） ──
                 let presets = [
                     ViewingBackground::FollowTheme,
                     ViewingBackground::Black,
@@ -134,7 +202,7 @@ fn main() {
                         });
                     });
                     let got = read_state!(|s: &AppState| s.app_config.viewing_background);
-                    check!(format!("观片背景切到 {bg:?} 并写入配置"), got == bg);
+                    check!(format!("画布背景切到 {bg:?} 并写入配置"), got == bg);
                     let color = async_cx
                         .update(|cx| photo_ui::theme::viewing_background_color(bg, cx));
                     colors.push(color);
@@ -174,7 +242,16 @@ fn main() {
                         == ViewingBackground::FollowTheme)
                 );
 
-                // ── 2) 熄灯模式：状态翻转 + 不重排布局 ──
+                // 确保从图库网格态开始（避免复用未清空的 XDG_CONFIG_HOME 时恢复到上次保存的预览态）
+                async_cx.update(|cx| {
+                    task_state.update(cx, |state, cx| {
+                        state.view_mode = ViewMode::Grid;
+                        cx.notify();
+                    });
+                });
+                pump(async_cx, 250).await;
+
+                // ── 2) 关灯模式（L 三态循环 + 全区黑幕无漏光 + 浅色画布同步压黑 + 顶浮标 + Esc 退出） ──
                 // 布局快照直接写在 update 回调里（不走 read_state! 宏：宏里 `$f` 内的 `cx`
                 // 会按调用处作用域解析，嵌套闭包用它会直接编译不过）
                 let snapshot = |async_cx: &mut gpui_kit::AsyncApp| {
@@ -192,17 +269,103 @@ fn main() {
                     })
                 };
                 let layout_before = snapshot(async_cx);
-                fire(async_cx, handle, Box::new(ToggleLightsOut));
-                pump(async_cx, 200).await;
-                check!("L 打开熄灯模式", read_state!(|s: &AppState| s.lights_out));
-                let layout_after = snapshot(async_cx);
                 check!(
-                    "熄灯模式不重排布局（停靠区宽度与显隐不变）",
-                    layout_before == layout_after
+                    "关灯默认关闭且无黑幕元素",
+                    read_state!(|s: &AppState| s.lights_out == LightsOutMode::Off)
+                        && !has_element(async_cx, handle, "lights-out-scrim-header")
                 );
+
+                // 第 1 次按 L -> 暗光（Dim）
+                maybe_snap(shot_dir.as_deref(), "01_light_grid_off");
                 fire(async_cx, handle, Box::new(ToggleLightsOut));
-                pump(async_cx, 200).await;
-                check!("再按 L 关闭熄灯模式", !read_state!(|s: &AppState| s.lights_out));
+                pump(async_cx, 250).await;
+                maybe_snap(shot_dir.as_deref(), "02_light_grid_dim");
+                check!(
+                    "第 1 次按 L 进入暗光模式 (Dim)",
+                    read_state!(|s: &AppState| s.lights_out == LightsOutMode::Dim)
+                );
+                let layout_dim = snapshot(async_cx);
+                check!(
+                    "暗光模式不重排布局（停靠区宽度与显隐不变）",
+                    layout_before == layout_dim
+                );
+                let dim_canvas_light = async_cx.update(|cx| {
+                    photo_ui::theme::viewing_canvas_style_for(
+                        ViewingBackground::FollowTheme,
+                        LightsOutMode::Dim,
+                        cx,
+                    )
+                });
+                check!(
+                    "浅色主题进入暗光态画布同步压黑（非浅灰）",
+                    !dim_canvas_light.is_light && dim_canvas_light.bg.l < 0.06
+                );
+                check!(
+                    "暗光态顶栏/状态栏/左右Dock/筛选动作栏全覆盖黑幕",
+                    has_element(async_cx, handle, "lights-out-scrim-header")
+                        && has_element(async_cx, handle, "lights-out-scrim-status")
+                        && has_element(async_cx, handle, "lights-out-scrim-left-dock")
+                        && has_element(async_cx, handle, "lights-out-scrim-right-dock")
+                        && has_element(async_cx, handle, "lights-out-scrim-filter")
+                );
+                // 验证左/右 Dock 遮罩覆盖完整高度（含 Dock 顶部的标签栏，消除漏光）
+                let left_scrim_h = element_bounds(async_cx, handle, "lights-out-scrim-left-dock")
+                    .map(|b| f32::from(b.size.height))
+                    .unwrap_or(0.0);
+                let right_scrim_h =
+                    element_bounds(async_cx, handle, "lights-out-scrim-right-dock")
+                        .map(|b| f32::from(b.size.height))
+                        .unwrap_or(0.0);
+                check!(
+                    format!("左右 Dock 黑幕覆盖含标签栏整高（左={left_scrim_h:.0}px 右={right_scrim_h:.0}px）"),
+                    left_scrim_h > 650.0 && right_scrim_h > 650.0
+                );
+                check!(
+                    "切档时画布顶部弹出深色浮标提示",
+                    has_element(async_cx, handle, "lights-out-toast")
+                );
+
+                // 第 2 次按 L -> 全黑关灯（Blackout）
+                fire(async_cx, handle, Box::new(ToggleLightsOut));
+                pump(async_cx, 250).await;
+                maybe_snap(shot_dir.as_deref(), "03_light_grid_blackout");
+                check!(
+                    "第 2 次按 L 进入全黑关灯 (Blackout)",
+                    read_state!(|s: &AppState| s.lights_out == LightsOutMode::Blackout)
+                );
+                let layout_blackout = snapshot(async_cx);
+                check!(
+                    "全黑关灯不重排布局（停靠区宽度与显隐不变）",
+                    layout_before == layout_blackout
+                );
+                let blackout_canvas = async_cx.update(|cx| {
+                    photo_ui::theme::viewing_canvas_style_for(
+                        ViewingBackground::Gray18,
+                        LightsOutMode::Blackout,
+                        cx,
+                    )
+                });
+                check!(
+                    "全黑关灯即使 18% 灰也压成纯黑 #000000",
+                    !blackout_canvas.is_light && blackout_canvas.bg.l == 0.0
+                );
+
+                // 第 3 次按 L -> 正常（Off）
+                fire(async_cx, handle, Box::new(ToggleLightsOut));
+                pump(async_cx, 250).await;
+                check!(
+                    "第 3 次按 L 退出关灯回到正常 (Off)",
+                    read_state!(|s: &AppState| s.lights_out == LightsOutMode::Off)
+                        && !has_element(async_cx, handle, "lights-out-scrim-header")
+                );
+
+                // 等待 1.8s 验证顶部浮标自动消退
+                pump(async_cx, 1800).await;
+                check!(
+                    "切档浮标 1.6s 后自动消退",
+                    read_state!(|s: &AppState| s.lights_out_toast.is_none())
+                        && !has_element(async_cx, handle, "lights-out-toast")
+                );
 
                 // ── 3) 主体框居中（Z）──
                 fire(async_cx, handle, Box::new(CenterSubject));
@@ -291,11 +454,71 @@ fn main() {
                     offset_x <= 1e-6
                 );
 
+                // ── 4) 预览态关灯：胶片条黑幕 + 悬浮 HUD 退让 + Esc 仅退出关灯不离预览 ──
+                if shot_dir.is_some() {
+                    // 复位缩放到适应窗口，以便完整目检单图预览 + 胶片条 + 底部 HUD
+                    async_cx.update(|cx| {
+                        task_state.update(cx, |state, cx| {
+                            state.preview_zoom = 1.0;
+                            state.preview_pan = (0.0, 0.0);
+                            state.items[0].taxon_bbox = None;
+                            cx.notify();
+                        });
+                    });
+                    pump(async_cx, 300).await;
+                    maybe_snap(shot_dir.as_deref(), "04_light_preview_off");
+                }
+                fire(async_cx, handle, Box::new(ToggleLightsOut)); // Off -> Dim
+                pump(async_cx, 250).await;
+                maybe_snap(shot_dir.as_deref(), "05_light_preview_dim");
+                fire(async_cx, handle, Box::new(ToggleLightsOut)); // Dim -> Blackout
+                pump(async_cx, 250).await;
+                maybe_snap(shot_dir.as_deref(), "06_light_preview_blackout");
+                if shot_dir.is_some() {
+                    // 切到深色主题拍 Dim 与 Blackout 对比
+                    let _ = async_cx.update(|cx| {
+                        let _ = handle.update(cx, |_view, window, cx| {
+                            photo_ui::theme::apply(None, true, None, Some(window), cx);
+                        });
+                    });
+                    pump(async_cx, 300).await;
+                    maybe_snap(shot_dir.as_deref(), "07_dark_preview_blackout");
+                    async_cx.update(|cx| {
+                        task_state.update(cx, |state, cx| {
+                            state.set_lights_out(LightsOutMode::Dim, cx);
+                        });
+                    });
+                    pump(async_cx, 300).await;
+                    maybe_snap(shot_dir.as_deref(), "08_dark_preview_dim");
+                    // 再切回 Blackout 以继续下面的 Esc 断言
+                    async_cx.update(|cx| {
+                        task_state.update(cx, |state, cx| {
+                            state.set_lights_out(LightsOutMode::Blackout, cx);
+                        });
+                    });
+                    pump(async_cx, 250).await;
+                }
+                check!(
+                    "预览态全黑关灯覆盖胶片条与底部 HUD",
+                    read_state!(|s: &AppState| s.view_mode == ViewMode::Preview
+                        && s.lights_out == LightsOutMode::Blackout)
+                        && has_element(async_cx, handle, "lights-out-scrim-filmstrip")
+                        && has_element(async_cx, handle, "lights-out-hud-preview")
+                );
+                fire(async_cx, handle, Box::new(Escape));
+                pump(async_cx, 250).await;
+                check!(
+                    "预览态按 Esc 直接退出关灯且停留在预览视图",
+                    read_state!(|s: &AppState| s.lights_out == LightsOutMode::Off
+                        && s.view_mode == ViewMode::Preview)
+                        && !has_element(async_cx, handle, "lights-out-scrim-filmstrip")
+                );
+
                 // 恢复默认，避免污染（配置目录已由 XDG_CONFIG_HOME 隔离）
                 async_cx.update(|cx| {
                     task_state.update(cx, |state, cx| {
                         state.set_viewing_background(ViewingBackground::FollowTheme, cx);
-                        state.lights_out = false;
+                        state.lights_out = LightsOutMode::Off;
                         cx.notify();
                     });
                 });

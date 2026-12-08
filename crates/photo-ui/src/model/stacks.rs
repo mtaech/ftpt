@@ -236,3 +236,202 @@ pub fn group_by_time(indices: &[usize], items: &[CaptureMeta], gap_ms: i64) -> V
     groups.sort_by_key(|(_, pos)| *pos);
     groups.into_iter().map(|(g, _)| g).collect()
 }
+
+/// 单张照片的紧凑格式短标签（网格徽标与堆叠成员切换条共用）。
+///
+/// - `JPEG` / `JPG` 归一为 `"JPG"`；
+/// - `OTHER`（视频等）取主路径真实大写扩展名（无扩展名回落 `"视频"`）；
+/// - 其余格式直接大写返回（如 `"ARW"` / `"NEF"` / `"CR3"` / `"RW2"` / `"PNG"`）。
+pub fn format_short_label(meta: &CaptureMeta) -> String {
+    let fmt = meta.primary_format.trim();
+    if fmt.eq_ignore_ascii_case("JPEG") || fmt.eq_ignore_ascii_case("JPG") {
+        return "JPG".to_string();
+    }
+    if fmt.eq_ignore_ascii_case("OTHER") || fmt.is_empty() {
+        let ext = ext_of(&meta.primary_path);
+        if !ext.is_empty() {
+            return ext.to_ascii_uppercase();
+        }
+        return if fmt.eq_ignore_ascii_case("OTHER") {
+            "视频".to_string()
+        } else {
+            String::new()
+        };
+    }
+    fmt.to_ascii_uppercase()
+}
+
+/// 判断堆叠组是否为「同画面多格式堆叠」（全部有效成员位于同一目录且 `base_name` 相同，如 JPG+ARW）。
+pub fn is_format_stack(group: &StackGroup, items: &[CaptureMeta]) -> bool {
+    if group.members.len() <= 1 {
+        return false;
+    }
+    let mut first: Option<(&str, &str)> = None;
+    let mut valid_count = 0usize;
+    for &idx in &group.members {
+        let Some(meta) = items.get(idx) else {
+            continue;
+        };
+        if meta.base_name.is_empty() {
+            return false;
+        }
+        let key = (dir_of(&meta.primary_path), meta.base_name.as_str());
+        match first {
+            None => first = Some(key),
+            Some(ref f) if f != &key => return false,
+            Some(_) => {}
+        }
+        valid_count += 1;
+    }
+    valid_count > 1
+}
+
+/// 计算堆叠组的语义角标文案：
+/// - 单张组返回 `None`；
+/// - 同画面多格式堆叠返回精确格式组合（如 `JPG+ARW` / `JPG+CR3` / `JPG+RAW`）；
+/// - 跨快门连拍堆叠返回 `连拍 ×N`。
+pub fn stack_badge_label(group: &StackGroup, items: &[CaptureMeta]) -> Option<String> {
+    if group.members.len() <= 1 {
+        return None;
+    }
+    if is_format_stack(group, items) {
+        let mut formats: Vec<String> = Vec::new();
+        // 按主格式优先顺序排列（JPG 在前、RAW 在后），确保角标稳定可读
+        let mut ordered_members = group.members.clone();
+        ordered_members.sort_by_key(|&idx| {
+            let ext = items
+                .get(idx)
+                .map(|m| ext_of(&m.primary_path))
+                .unwrap_or_default();
+            PRIMARY_ORDER
+                .iter()
+                .position(|&x| x == ext)
+                .unwrap_or(usize::MAX)
+        });
+        for idx in ordered_members {
+            let Some(meta) = items.get(idx) else {
+                continue;
+            };
+            let label = format_short_label(meta);
+            if !label.is_empty() && !formats.iter().any(|existing| existing == &label) {
+                formats.push(label);
+            }
+        }
+        return Some(match formats.len() {
+            0 | 1 => format!("堆叠 ×{}", group.members.len()),
+            2 => format!("{}+{}", formats[0], formats[1]),
+            3 => format!("{}+{}+{}", formats[0], formats[1], formats[2]),
+            _ => format!("{}+{} +{}", formats[0], formats[1], formats.len() - 2),
+        });
+    }
+    Some(format!("连拍 ×{}", group.members.len()))
+}
+
+/// 堆叠成员切换条里单项芯片的短文案：
+/// - 同画面多格式堆叠显示精确格式（如 `JPG` / `ARW`）；
+/// - 连拍堆叠显示 1 基帧序号（`1` / `2` / `3`）。
+pub fn stack_member_chip_label(
+    group: &StackGroup,
+    member_pos: usize,
+    item_idx: usize,
+    items: &[CaptureMeta],
+) -> String {
+    if is_format_stack(group, items) {
+        if let Some(meta) = items.get(item_idx) {
+            let fmt = format_short_label(meta);
+            if !fmt.is_empty() {
+                return fmt;
+            }
+        }
+    }
+    format!("{}", member_pos + 1)
+}
+
+/// 成员切换条窗口化：连拍帧数超出 `max_chips` 时围绕当前激活帧居中截取连续窗口，
+/// 避免超长连拍把网格卡片底带撑爆。
+pub fn visible_stack_member_positions(
+    total: usize,
+    active_pos: usize,
+    max_chips: usize,
+) -> Vec<usize> {
+    if total == 0 || max_chips == 0 {
+        return Vec::new();
+    }
+    if total <= max_chips {
+        return (0..total).collect();
+    }
+    let clamped_active = active_pos.min(total - 1);
+    let half = max_chips / 2;
+    let start = clamped_active
+        .saturating_sub(half)
+        .min(total - max_chips);
+    (start..start + max_chips).collect()
+}
+
+#[cfg(test)]
+mod display_tests {
+    use super::*;
+    use photo_domain::{Capture, ImageFormat, SourceFile};
+    use std::path::PathBuf;
+
+    fn make_meta(path: &str, base: &str, format: ImageFormat) -> CaptureMeta {
+        CaptureMeta::from_capture(
+            &Capture {
+                base_name: base.to_string(),
+                source_files: vec![SourceFile {
+                    path: PathBuf::from(path),
+                    format,
+                    file_size: Some(2048),
+                }],
+                primary_index: 0,
+            },
+            0,
+        )
+    }
+
+    #[test]
+    fn test_format_stack_badge_and_member_chips() {
+        let items = vec![
+            make_meta("/p/DSC04812.ARW", "DSC04812", ImageFormat::Raw("ARW".into())),
+            make_meta("/p/DSC04812.JPG", "DSC04812", ImageFormat::Jpeg),
+        ];
+        let group = StackGroup {
+            key: "DSC04812".to_string(),
+            members: vec![0, 1],
+            active: 1,
+        };
+        assert!(is_format_stack(&group, &items));
+        assert_eq!(
+            stack_badge_label(&group, &items).as_deref(),
+            Some("JPG+ARW")
+        );
+        assert_eq!(stack_member_chip_label(&group, 0, 0, &items), "ARW");
+        assert_eq!(stack_member_chip_label(&group, 1, 1, &items), "JPG");
+    }
+
+    #[test]
+    fn test_burst_stack_badge_and_windowing() {
+        let items = vec![
+            make_meta("/p/DSC04812.JPG", "DSC04812", ImageFormat::Jpeg),
+            make_meta("/p/DSC04813.JPG", "DSC04813", ImageFormat::Jpeg),
+            make_meta("/p/DSC04814.JPG", "DSC04814", ImageFormat::Jpeg),
+        ];
+        let group = StackGroup {
+            key: "t-1000".to_string(),
+            members: vec![0, 1, 2],
+            active: 0,
+        };
+        assert!(!is_format_stack(&group, &items));
+        assert_eq!(
+            stack_badge_label(&group, &items).as_deref(),
+            Some("连拍 ×3")
+        );
+        assert_eq!(stack_member_chip_label(&group, 0, 0, &items), "1");
+        assert_eq!(stack_member_chip_label(&group, 2, 2, &items), "3");
+
+        assert_eq!(visible_stack_member_positions(3, 1, 5), vec![0, 1, 2]);
+        assert_eq!(visible_stack_member_positions(10, 0, 5), vec![0, 1, 2, 3, 4]);
+        assert_eq!(visible_stack_member_positions(10, 5, 5), vec![3, 4, 5, 6, 7]);
+        assert_eq!(visible_stack_member_positions(10, 9, 5), vec![5, 6, 7, 8, 9]);
+    }
+}

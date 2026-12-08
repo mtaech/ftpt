@@ -44,9 +44,10 @@ use crate::state::engine_ops::{
     set_copy_scope,
 };
 use crate::state::{AppState, CopyOutcome, CopyScope};
+use crate::theme::{BORDER_WIDTH, semantic_colors};
 use crate::views::right_panel::components::{
-    RP_BORDER_WIDTH, SegmentedItem, rp_body, rp_inset_box, rp_kv_row, rp_kv_row_with_tooltip,
-    rp_section, rp_section_first, rp_section_header, rp_segmented, rp_shell,
+    SegmentedItem, rp_body, rp_inset_box, rp_kv_row, rp_kv_row_with_tooltip, rp_section,
+    rp_section_first, rp_section_header, rp_segmented, rp_shell,
 };
 
 /// 渲染右栏「保存」面板。
@@ -166,7 +167,7 @@ fn render_scope_section(state: &AppState, cx: &mut Context<AppState>) -> Div {
 fn render_dest_section(state: &AppState, cx: &mut Context<AppState>) -> Div {
     let fg = cx.theme().foreground;
     let muted = cx.theme().muted_foreground;
-    let danger = cx.theme().danger;
+    let danger = semantic_colors(cx).reject;
 
     let dest_ref = state
         .copy
@@ -254,7 +255,7 @@ fn render_dest_section(state: &AppState, cx: &mut Context<AppState>) -> Div {
 
 /// ③ 计划摘要：紧凑等宽 KV 行；仅存在冲突或跳过时才条件展示对应行。
 fn render_plan_summary_section(state: &AppState, cx: &Context<AppState>) -> Div {
-    let warning = cx.theme().warning;
+    let warning = semantic_colors(cx).review;
     let muted = cx.theme().muted_foreground;
     let files = state.copy.preview_files;
     let bytes = state.copy.preview_bytes;
@@ -292,7 +293,7 @@ fn render_plan_summary_section(state: &AppState, cx: &Context<AppState>) -> Div 
 /// ④ 失败清单（条件段）：标题 + 语义红标计数 + 按 stem 聚合文件名（`+RAW`）+ 错误详情 tooltip。
 fn render_failures_section(rows: &[FailureRow], cx: &Context<AppState>) -> Div {
     let fg = cx.theme().foreground;
-    let danger = cx.theme().danger;
+    let danger = semantic_colors(cx).reject;
     let radius = cx.theme().radius;
     let mono = cx.theme().mono_font_family.clone();
 
@@ -302,7 +303,7 @@ fn render_failures_section(rows: &[FailureRow], cx: &Context<AppState>) -> Div {
         .py(px(1.))
         .rounded(radius)
         .bg(danger.opacity(0.12))
-        .border(px(RP_BORDER_WIDTH))
+        .border(BORDER_WIDTH)
         .border_color(danger.opacity(0.4))
         .font_family(mono)
         .text_xs()
@@ -465,10 +466,11 @@ fn render_done(state: &AppState, cx: &mut Context<AppState>) -> impl IntoElement
     let (copied, skipped, failed) = copy_outcome_counts(&state.copy_results);
     let summary = copy_summary(copied, skipped, failed, state.copy_cancelled);
     let is_warning = done_is_warning(failed, state.copy_cancelled);
+    let sem = semantic_colors(cx);
     let status_color = if is_warning {
-        cx.theme().warning
+        sem.review
     } else {
-        cx.theme().success
+        sem.verified
     };
     let status_icon = if is_warning {
         SharedIconName::TriangleAlert

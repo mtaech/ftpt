@@ -1,17 +1,18 @@
 //! 顶层应用根视图实现（对应 §2 界面结构与 §5 交互契约）。
 //!
 //! 包含：
-//! - 5 栏布局（左活动栏 48px + 左栏 200–480px + 中间主视图 + 右栏 200–480px + 右活动栏 48px）
-//! - 自定义标题栏 (36px) 与顶栏 Header (44px)
+//! - 精简三栏工作区（左 Dock 200–480px + 中间主视图 + 右 Dock 240–480px）
+//! - 可选客户端自绘标题栏 (34px) 与统一工作区顶栏 Header (40px)
 //! - 底部状态栏 (24px)
-//! - 模态弹窗系统（设置、导出、查重、纠错、连拍选优、批量确认）
+//! - 模态弹窗系统（导入、设置、导出、查重、连拍选优、批量确认、删除确认、批量重命名）
 //! - 全局动作分发与快捷键（§5.4 Esc 优先级链与 §5.6 键位总表）
 
 use gpui_kit::component::combobox::{ComboboxEvent, ComboboxState};
 use gpui_kit::component::dock::DockPlacement;
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::searchable_list::{SearchableListDelegate as _, SearchableVec};
 use gpui_kit::component::select::{SelectEvent, SelectState};
-use gpui_kit::component::{ActiveTheme as _, h_flex, input::InputState, v_flex};
+use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit::{
     App, Context, Decorations, IntoElement, KeyBinding, Render, SharedString, Window, div,
     prelude::*,
@@ -201,6 +202,39 @@ impl AppState {
         state.export_template_input = Some(cx.new(|cx| {
             InputState::new(window, cx).placeholder("{name}_{species}_{seq}（占位符见弹窗内说明）")
         }));
+        // Wave 2 预接线输入框：图库检索 / 右栏关键词编辑 / 鸟种名录搜索
+        let search_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("搜索文件名、鸟种、镜头或关键词 (Ctrl+F)")
+        });
+        let search_input_sub =
+            cx.subscribe(&search_input, |this, entity, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    let next = entity.read(cx).value().to_string();
+                    if this.criteria.search_query != next {
+                        this.criteria.search_query = next;
+                        this.recompute_pipeline();
+                        cx.notify();
+                    }
+                }
+            });
+        state.search_input = Some(search_input);
+        state._search_input_sub = Some(search_input_sub);
+
+        state.keyword_input = Some(cx.new(|cx| {
+            InputState::new(window, cx).placeholder("添加关键词，回车确认")
+        }));
+
+        let atlas_search_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("搜索鸟种 / 学名")
+        });
+        let atlas_search_sub =
+            cx.subscribe(&atlas_search_input, |_this, _entity, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            });
+        state.atlas_search_input = Some(atlas_search_input);
+        state._atlas_search_sub = Some(atlas_search_sub);
         // Dock 工作区：左右停靠区 + 中央主视图（建面板实体需要 window）
         state.init_dock(window, cx);
         // 识别器空闲自动卸载（#17）：常驻约 600MB，按配置的空闲阈值自动释放
@@ -262,11 +296,13 @@ impl AppState {
             KeyBinding::new("v", ToggleBbox, Some("PhotoBrowser")),
             KeyBinding::new("f", ToggleFocus, Some("PhotoBrowser")),
             KeyBinding::new("o", ToggleClipping, Some("PhotoBrowser")),
-            // 观片人机工程：Z = 主体框放大居中（无检测框时提示并保持现状），
+            // 预览显示人机工程：Z = 主体框放大居中（无检测框时提示并保持现状），
             // L = 熄灯模式（淡出顶栏/侧栏/状态栏，聚焦照片；再按恢复）。
             // 键位与产品干路无冲突：z 空闲（Ctrl+Z 仍是撤销），l 自对比视图删除后空闲。
             KeyBinding::new("z", CenterSubject, Some("PhotoBrowser")),
             KeyBinding::new("l", ToggleLightsOut, Some("PhotoBrowser")),
+            KeyBinding::new("ctrl-f", FocusSearch, Some("PhotoBrowser")),
+            KeyBinding::new("c", ToggleCompare, Some("PhotoBrowser")),
             // 调整微调：[ / ] = 0.3 EV（一档），Shift 加速到 0.9 EV（三档）——与滑杆同一步进
             KeyBinding::new("ctrl-shift-c", CopyAdjustments, Some("PhotoBrowser")),
             KeyBinding::new("ctrl-shift-v", PasteAdjustments, Some("PhotoBrowser")),
@@ -396,8 +432,14 @@ impl Render for AppState {
                 window.on_next_frame(move |window, cx| root.focus(window, cx));
             }
         }
-        // 熄灯模式（L）：只淡出四周 chrome，中央画面与布局不变
+        // 关灯模式（L 三态循环：正常 → 暗光 → 全黑）：四周壳体叠加纯黑暗房幕布，不重排布局
         let lights_out = self.lights_out;
+        let dark_theme = crate::theme::is_dark(cx);
+        let root_bg = if lights_out.is_active() {
+            crate::theme::hex_to_hsla(crate::theme::CANVAS_BLACKOUT_BG)
+        } else {
+            cx.theme().background
+        };
         let root_key_context = if self.active_dialog.is_some() {
             "PhotoModal"
         } else if self.catalog_search_open {
@@ -411,7 +453,7 @@ impl Render for AppState {
             // 模态弹窗与校核搜索拥有本地键盘；校核态切到 SubjectReview 避免 1–5 触发照片评分。
             .key_context(root_key_context)
             .size_full()
-            .bg(cx.theme().background)
+            .bg(root_bg)
             .text_color(cx.theme().foreground)
             .font_family(cx.theme().font_family.clone())
             .when_some(self.focus_handle.clone(), |this, handle| {
@@ -471,12 +513,24 @@ impl Render for AppState {
             // ── 键位动作绑定 ──
             .on_action(cx.listener(|this, _: &Escape, window, cx| {
                 let had_dialog = this.active_dialog.is_some();
+                let prev_lights_out = this.lights_out;
+                let prev_review_or_search = this.subject_review_focus || this.catalog_search_open;
                 if !this.handle_escape() {
                     if this.selected_indices.len() > 1 {
                         if let Some(&first) = this.selected_indices.first() {
                             this.select_single(first);
                         }
                     }
+                }
+                if prev_lights_out.is_active() && !this.lights_out.is_active() {
+                    this.trigger_lights_out_feedback(crate::theme::LightsOutMode::Off, cx);
+                } else if prev_review_or_search
+                    && this.lights_out.is_active()
+                    && !this.subject_review_focus
+                    && !this.catalog_search_open
+                    && let Some(area) = this.dock_area.clone()
+                {
+                    area.update(cx, |_, cx| cx.notify());
                 }
                 if had_dialog && this.active_dialog.is_none() {
                     if let Some(focus) = this.focus_handle.clone() {
@@ -750,22 +804,39 @@ impl Render for AppState {
             .on_action(cx.listener(|this, _: &CenterSubject, _window, cx| {
                 this.center_on_subject(cx);
             }))
-            // L：熄灯模式（只淡出四周 UI，不重排布局）
+            // L：关灯模式三态循环（正常 → 暗光 → 全黑关灯 → 正常，零布局重排）
             .on_action(cx.listener(|this, _: &ToggleLightsOut, _window, cx| {
-                this.lights_out = !this.lights_out;
-                this.set_status_message(if this.lights_out {
-                    "熄灯模式已开启（L 恢复）"
+                this.cycle_lights_out(cx);
+            }))
+            // Ctrl+F：聚焦检索框（名录态聚焦名录搜索，否则聚焦图库检索）
+            .on_action(cx.listener(|this, _: &FocusSearch, window, cx| {
+                let target = if this.view_mode == ViewMode::Stats {
+                    this.atlas_search_input.clone()
                 } else {
-                    "熄灯模式已关闭"
-                });
+                    if this.view_mode != ViewMode::Grid {
+                        this.view_mode = ViewMode::Grid;
+                    }
+                    this.search_input.clone()
+                };
+                if let Some(input) = target {
+                    input.update(cx, |s, cx| s.focus(window, cx));
+                }
                 cx.notify();
             }))
-            .on_action(cx.listener(|this, _: &ToggleRegionSelect, _window, cx| {
-                // 框选模式：关时清掉框与拖拽状态（开时保留进行中的框，继续画）
-                this.region_select = !this.region_select;
-                this.region_drag_start = None;
-                if !this.region_select {
-                    this.region_bbox = None;
+            // C：双图并排对比模式开关
+            .on_action(cx.listener(|this, _: &ToggleCompare, _window, cx| {
+                this.toggle_compare_mode(cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleRegionSelect, window, cx| {
+                // 框选模式：关时彻底清掉拖拽/已画框并作废在途框选识别；开时保留并确保根视图持焦以响应 Esc
+                if this.region_select {
+                    this.exit_region_mode();
+                } else {
+                    this.region_select = true;
+                    this.region_drag_start = None;
+                }
+                if let Some(focus) = this.focus_handle.clone() {
+                    window.on_next_frame(move |window, cx| focus.focus(window, cx));
                 }
                 cx.notify();
             }))
@@ -977,22 +1048,32 @@ impl Render for AppState {
             // 系统已经画了标题栏（服务端装饰）就不要再画一条，避免两条标题栏。
             .when(
                 matches!(window.window_decorations(), Decorations::Client { .. }),
-                |this| this.child(crate::theme::lights_out(render_title_bar(self, window, cx), lights_out)),
+                |this| {
+                    this.child(crate::theme::lights_out_chrome(
+                        "lights-out-scrim-titlebar",
+                        render_title_bar(self, window, cx),
+                        lights_out,
+                        false,
+                        dark_theme,
+                    ))
+                },
             )
-            // ── 2. 顶栏 Header (44px) ──
-            .child(crate::theme::lights_out(render_header(self, window, cx), lights_out))
-            // ── 3. 主体工作区（左活动栏 + Dock 工作区 + 右活动栏） ──
+            // ── 2. 统一工作区顶栏 Header (40px) ──
+            // 「显示」浮层打开时自动揭幕顶栏，避免点开设置时顶栏瞬间变黑
+            .child(crate::theme::lights_out_chrome(
+                "lights-out-scrim-header",
+                render_header(self, window, cx),
+                lights_out,
+                self.viewing_popover_open,
+                dark_theme,
+            ))
+            // ── 3. 主体工作区（三栏 Dock：左停靠区 + 中央主视图 + 右停靠区） ──
             .child(
                 h_flex()
                     .w_full()
                     .flex_1()
                     .overflow_hidden()
-                    // 左活动栏 40px
-                    .child(crate::theme::lights_out(
-                        render_left_activity_bar(self, window, cx),
-                        lights_out,
-                    ))
-                    // Dock 工作区：左停靠区（文件树/批量操作）+ 中央主视图 + 右停靠区（信息/调整/保存）
+                    // Dock 工作区：左停靠区（文件树/批量操作）+ 中央主视图 + 右停靠区（信息/调整/校核/保存）
                     // 边缘可拖宽、Ctrl+[ / Ctrl+] 折叠显隐，宽度持久化到配置
                     .child(
                         div()
@@ -1003,7 +1084,13 @@ impl Render for AppState {
                     ),
             )
             // ── 4. 底部状态栏 (24px) ──
-            .child(crate::theme::lights_out(render_status_bar(self, window, cx), lights_out))
+            .child(crate::theme::lights_out_chrome(
+                "lights-out-scrim-status",
+                render_status_bar(self, window, cx),
+                lights_out,
+                false,
+                dark_theme,
+            ))
             // ── 5. 活动弹窗遮罩 ──
             .when_some(self.active_dialog.clone(), |this, dialog| {
                 this.child(match dialog {

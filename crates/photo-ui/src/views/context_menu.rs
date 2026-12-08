@@ -1,13 +1,10 @@
-//! 照片右键菜单浮层（§13.4）：键盘导航 + 最大高度滚动。
+//! 照片右键菜单浮层（§13.4 + `DESIGN_SYSTEM.md` §7.1）：键盘导航 + 最大高度滚动 + `0.5px` 发丝边框。
 //!
-//! 为什么自绘而不用 gpui-component 的 ContextMenu/PopupMenu：那套只处理点击，
-//! 整个 menu 模块没有一处键盘处理（grep 无 on_key_down / ArrowUp / Enter），
-//! 直接用等于把「右键菜单无键盘导航、无最大高度滚动」这条缺口原样搬过来。
-//!
-//! 本模块负责画与鼠标交互；键盘（Up/Down/Enter/Esc）在 app.rs 的根视图
-//! on_key_down + handle_escape 里（根视图持有焦点，菜单作为子节点不用抢焦点）。
+//! 保持与 `model::context_menu::menu_height` 精确对齐（单项高 `ITEM_H = 28px`，`py_1` 内边距），
+//! 确保 10 项在常规窗口一次看全不出现伪滚动条，并完整保留 `Role::Menu` / `Role::MenuItem` 无障碍属性。
 
-use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
+use gpui_kit::assets::IconName;
+use gpui_kit::component::{ActiveTheme as _, Icon, h_flex, v_flex};
 use gpui_kit::{
     Context, IntoElement, MouseButton, Role, SharedString, TestSupportExt as _, Window, div,
     prelude::*, px,
@@ -17,8 +14,9 @@ use crate::model::context_menu::{ContextMenuAction, ITEM_H, menu_height};
 use crate::state::AppState;
 use crate::state::app_state::PhotoContextMenu;
 use crate::state::engine_ops::defer_entity_action;
+use crate::theme::{BORDER_WIDTH, semantic_colors};
 
-const MENU_W: f32 = 252.0;
+const MENU_W: f32 = 256.0;
 
 /// 关菜单 + 派发动作（点击与回车共用；动作本身必须 defer 到实体归还之后）
 pub fn run_context_menu_action(
@@ -35,56 +33,138 @@ pub fn run_context_menu_action(
     });
 }
 
+fn action_icon_and_shortcut(action: ContextMenuAction) -> (IconName, &'static str, bool) {
+    match action {
+        ContextMenuAction::OpenPreview => (IconName::Eye, "G", false),
+        ContextMenuAction::CopyImage => (IconName::Image, "", false),
+        ContextMenuAction::CopyPath => (IconName::Copy, "", false),
+        ContextMenuAction::OpenFolder => (IconName::FolderOpen, "", false),
+        ContextMenuAction::SetPick => (IconName::Check, "P", false),
+        ContextMenuAction::SetReject => (IconName::X, "X", false),
+        ContextMenuAction::ClearFlag => (IconName::Minus, "U", false),
+        ContextMenuAction::RateFive => (IconName::Star, "5", false),
+        ContextMenuAction::Recognize => (IconName::Sparkles, "B", false),
+        ContextMenuAction::MoveToTrash => (IconName::Delete, "Del", true),
+        ContextMenuAction::DeleteSubject(_) => (IconName::X, "", true),
+    }
+}
+
 pub fn render_photo_context_menu(
     state: &AppState,
     menu: &PhotoContextMenu,
-    _window: &mut Window,
+    window: &mut Window,
     cx: &mut Context<AppState>,
 ) -> impl IntoElement + use<> {
-    // 高度按内容给（放得下就不滚动）；只有窗口装不下才限高并滚动
-    let viewport = _window.viewport_size();
+    let viewport = window.viewport_size();
     let viewport_h = f32::from(viewport.height);
     let height = menu_height(menu.items.len(), viewport_h);
     let x = menu
         .x
-        .min((f32::from(viewport.width) - MENU_W - 4.0).max(0.0));
+        .min((f32::from(viewport.width) - MENU_W - 6.0).max(0.0));
     let y = menu
         .y
-        .min((f32::from(viewport.height) - height - 4.0).max(0.0));
+        .min((f32::from(viewport.height) - height - 6.0).max(0.0));
+
+    let sem = semantic_colors(cx);
+    let (popover_bg, border, fg, muted, primary, selection, radius, radius_lg, mono) = {
+        let t = cx.theme();
+        (
+            t.popover,
+            t.border,
+            t.foreground,
+            t.muted_foreground,
+            t.primary,
+            t.selection,
+            t.radius,
+            t.radius_lg,
+            t.mono_font_family.clone(),
+        )
+    };
 
     let rows = v_flex()
         .w_full()
         .py_1()
+        .px_1()
         .children(menu.items.iter().enumerate().map(|(i, item)| {
             let action = item.action;
             let target = menu.target.clone();
             let disabled = item.disabled;
             let highlighted = i == menu.selected && !disabled;
+            let (icon_name, shortcut, is_danger) = action_icon_and_shortcut(action);
+            let group_divider = matches!(
+                action,
+                ContextMenuAction::SetPick
+                    | ContextMenuAction::Recognize
+                    | ContextMenuAction::MoveToTrash
+            ) && i > 0;
+
+            let icon_color = match action {
+                ContextMenuAction::SetPick => sem.pick,
+                ContextMenuAction::SetReject
+                | ContextMenuAction::MoveToTrash
+                | ContextMenuAction::DeleteSubject(_) => sem.reject,
+                ContextMenuAction::RateFive => sem.rating,
+                ContextMenuAction::Recognize => primary,
+                _ => muted,
+            };
+            let label_color = if is_danger { sem.reject } else { fg };
+            let highlight_bg = if is_danger {
+                sem.reject.opacity(0.14)
+            } else {
+                selection
+            };
+
             div()
                 .id(SharedString::from(format!("context-menu-item-{i}")))
                 .w_full()
                 .h(px(ITEM_H))
-                .px_3()
+                .px_2()
+                .rounded(radius)
                 .flex()
                 .items_center()
-                .when(disabled, |this| this.opacity(0.4))
+                .justify_between()
+                .gap_2()
+                .when(group_divider, |this| {
+                    this.border_t(BORDER_WIDTH).border_color(border.opacity(0.55))
+                })
+                .when(disabled, |this| this.opacity(0.42))
                 .when(!disabled, |this| this.cursor_pointer())
-                .when(highlighted, |this| this.bg(cx.theme().selection))
+                .when(highlighted, |this| this.bg(highlight_bg))
                 .child(
-                    div()
-                        .text_xs()
-                        .text_color(cx.theme().foreground)
-                        .child(item.label.clone()),
+                    h_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .items_center()
+                        .gap_2()
+                        .child(Icon::new(icon_name).size(px(13.)).text_color(icon_color))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_xs()
+                                .text_color(label_color)
+                                .child(item.label.clone()),
+                        ),
                 )
+                .when(!shortcut.is_empty(), |this| {
+                    this.child(
+                        div()
+                            .flex_shrink_0()
+                            .font_family(mono.clone())
+                            .text_xs()
+                            .text_color(muted)
+                            .child(shortcut),
+                    )
+                })
                 .on_mouse_move(cx.listener(move |state, _, _, cx| {
                     if disabled {
                         return;
                     }
-                    if let Some(menu) = &mut state.context_menu {
-                        if menu.selected != i {
-                            menu.selected = i;
-                            cx.notify();
-                        }
+                    if let Some(menu) = &mut state.context_menu
+                        && menu.selected != i
+                    {
+                        menu.selected = i;
+                        cx.notify();
                     }
                 }))
                 .when(!disabled, |this| {
@@ -92,8 +172,6 @@ pub fn render_photo_context_menu(
                         run_context_menu_action(state, action, target.clone(), cx);
                     }))
                 })
-                // 无障碍（§13.4）：菜单项 = MenuItem + 名称；键盘高亮项报 selected。
-                // a11y 里没有 aria-disabled 通道，置灰项在名称里明说「（不可用）」。
                 .role(Role::MenuItem)
                 .aria_label(crate::model::menu_item_label(&item.label, disabled))
                 .aria_selected(highlighted)
@@ -105,8 +183,6 @@ pub fn render_photo_context_menu(
         .occlude()
         .absolute()
         .inset_0()
-        // 背景层：点空白关菜单。卡片是它的**后一个兄弟**（在它之上），
-        // 所以点菜单项不会同时命中这层（GPUI 命中取最上面的元素）。
         .child(
             div()
                 .id("context-menu-backdrop")
@@ -128,10 +204,10 @@ pub fn render_photo_context_menu(
                 .top(px(y))
                 .w(px(MENU_W))
                 .h(px(height))
-                .bg(cx.theme().popover)
-                .rounded(cx.theme().radius_lg)
-                .border_1()
-                .border_color(cx.theme().border)
+                .bg(popover_bg)
+                .rounded(radius_lg)
+                .border(BORDER_WIDTH)
+                .border_color(border)
                 .shadow(crate::theme::overlay_shadow())
                 .overflow_hidden()
                 .child(h_flex().size_full().child(

@@ -1,25 +1,27 @@
-//! 右栏「信息」面板（极简暗房风格，对齐 #4 §4.1 与 Q3=A）。
+//! 右栏「信息」面板（极简暗房风格，对齐 #4 §4.1、Q3=A 与 Modern Birding 设计系统）。
 //!
 //! 区块优先级自上而下：
 //! 1. 文件概览（文件名 + 格式徽标 + 分辨率/体积 + 0B 警告 + 直方图[仅就绪时展示]）
 //! 2. 快速标记（评分 / 旗标分段 / 色标方片合并为一节，1366×768 首屏触达）
-//! 3. 物种识别（状态 Tag + 物种主名 + 相似度/间隔 + 失败/候选 + 多主体列表 + 重认/检测框/校核）
-//! 4. 关键词（条件节：仅 `meta.keywords` 非空时展示中性只读 Chips）
+//! 3. 物种识别（语义状态芯片 + 物种中文名 + 斜体拉丁学名 + 相似度/间隔 + 失败/候选 + 多主体列表 + 重认/检测框/校核）
+//! 4. 关键词（可移除 Chips + 内联回车新增输入 + 一键观鸟快捷标签）
 //! 5. 拍摄参数（2×2 曝光四格 + 可折叠扩展 EXIF：相机/镜头/时间/GPS/对焦点）
 
 use std::path::Path;
 
+use gpui_kit::assets::IconName;
+use gpui_kit::component::input::Input;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, IconName, Selectable as _, Sizable as _, StyledExt as _,
+    ActiveTheme as _, Icon, Sizable as _, StyledExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     rating::Rating as ComponentRating,
-    tag::Tag,
     v_flex,
 };
 use gpui_kit::{
-    Context, Hsla, IntoElement, SharedString, TestSupportExt as _, div, prelude::*, px,
+    Context, Hsla, IntoElement, KeyDownEvent, SharedString, TestSupportExt as _, div, prelude::*,
+    px,
 };
 use photo_domain::{
     CaptureMeta, ColorLabel, Flag, FocusPoint, FocusShape, Rating, RecognitionFailureStage,
@@ -30,14 +32,18 @@ use crate::actions::{OpenSubjectReview, RecognizeSelected, ToggleBbox};
 use crate::state::AppState;
 use crate::state::engine_ops::{set_color_label, set_flag, set_rating};
 use crate::theme::{
-    COLOR_LABEL_BLUE, COLOR_LABEL_GREEN, COLOR_LABEL_PURPLE, COLOR_LABEL_RED, COLOR_LABEL_YELLOW,
+    BORDER_WIDTH, COLOR_LABEL_BLUE, COLOR_LABEL_GREEN, COLOR_LABEL_PURPLE, COLOR_LABEL_RED,
+    COLOR_LABEL_YELLOW, is_dark, semantic_colors,
 };
 use crate::views::histogram::render_histogram_card;
 use crate::views::right_panel::components::{
-    RP_BORDER_WIDTH, SegmentedItem, rp_body, rp_empty_state, rp_inset_box, rp_keyword_chips,
-    rp_kv_row, rp_kv_row_with_tooltip, rp_list_row, rp_mono_badge, rp_multi_select_banner,
-    rp_section, rp_section_first, rp_section_header, rp_segmented, rp_shell,
+    SegmentedItem, rp_body, rp_empty_state, rp_inset_box, rp_kv_row, rp_kv_row_with_tooltip,
+    rp_list_row, rp_mono_badge, rp_multi_select_banner, rp_section, rp_section_first,
+    rp_section_header, rp_segmented, rp_shell,
 };
+
+/// 观鸟高频一键快捷关键词。
+const BIRDING_QUICK_KEYWORDS: &[&str] = &["飞版", "呆版", "觅食", "水倒影"];
 
 /// 渲染右栏「信息」Tab。
 pub fn render_info_tab(
@@ -50,22 +56,14 @@ pub fn render_info_tab(
     };
 
     let sticky_top = (state.selected_indices.len() > 1)
-        .then(|| rp_multi_select_banner(state.selected_indices.len(), cx));
+        .then(|| rp_multi_select_banner(state, cx));
 
-    let mut body = rp_body()
+    let body = rp_body()
         .child(render_file_overview(state, meta, cx))
         .child(render_quick_marks(meta, cx))
-        .child(render_recognition_section(state, meta, cx));
-
-    if !meta.keywords.is_empty() {
-        body = body.child(
-            rp_section(cx)
-                .child(rp_section_header("关键词", None, cx))
-                .child(rp_keyword_chips(&meta.keywords, cx)),
-        );
-    }
-
-    body = body.child(render_shooting_section(state, meta, cx));
+        .child(render_recognition_section(state, meta, cx))
+        .child(render_keywords_section(state, meta, cx))
+        .child(render_shooting_section(state, meta, cx));
 
     rp_shell(
         "info-panel",
@@ -86,9 +84,10 @@ fn render_file_overview(
     cx: &mut Context<AppState>,
 ) -> impl IntoElement + use<> {
     let theme = cx.theme();
+    let sem = semantic_colors(cx);
     let fg = theme.foreground;
     let muted = theme.muted_foreground;
-    let danger = theme.danger;
+    let danger = sem.reject;
     let mono = theme.mono_font_family.clone();
 
     let display_name = meta.display_name();
@@ -331,7 +330,7 @@ fn render_color_dot(
         .flex()
         .items_center()
         .justify_center()
-        .border(px(RP_BORDER_WIDTH))
+        .border(BORDER_WIDTH)
         .border_color(if is_selected {
             primary
         } else {
@@ -349,48 +348,93 @@ fn render_color_dot(
                 .h(px(16.))
                 .rounded(radius)
                 .bg(color)
-                .border(px(RP_BORDER_WIDTH))
+                .border(BORDER_WIDTH)
                 .border_color(border.opacity(0.6))
                 .into_any_element(),
             None => div()
                 .w(px(16.))
                 .h(px(16.))
                 .rounded(radius)
-                .border(px(RP_BORDER_WIDTH))
+                .border(BORDER_WIDTH)
                 .border_color(border)
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(Icon::new(IconName::Close).size(px(10.)).text_color(muted))
+                .child(Icon::new(IconName::X).size(px(12.)).text_color(muted))
                 .into_any_element(),
         })
 }
 
-/// ③ 物种识别：状态 Tag + 主物种 + 相似度/间隔 + 失败/候选 + 多主体列表 + 操作行。
+/// 抽取主物种拉丁学名（优先当前选中主体，其次主主体；与展示名重复时省略）。
+fn primary_latin_name(meta: &CaptureMeta, selected_idx: Option<u32>, species_name: &str) -> Option<String> {
+    let subj = selected_idx
+        .and_then(|idx| meta.subjects.iter().find(|s| s.index == idx))
+        .or_else(|| meta.subjects.first())?;
+    let latin = subj.latin_name.trim();
+    if latin.is_empty() || latin == species_name.trim() {
+        None
+    } else {
+        Some(latin.to_string())
+    }
+}
+
+/// ③ 物种识别：语义状态芯片 + 主物种 + 斜体拉丁学名 + 相似度/间隔 + 失败/候选 + 多主体列表 + 操作行。
 fn render_recognition_section(
     state: &AppState,
     meta: &CaptureMeta,
     cx: &mut Context<AppState>,
 ) -> impl IntoElement + use<> {
+    let dark = is_dark(cx);
     let theme = cx.theme();
+    let sem = semantic_colors(cx);
     let fg = theme.foreground;
     let muted = theme.muted_foreground;
-    let danger = theme.danger;
-    let success = theme.success;
-    let warning = theme.warning;
+    let danger = sem.reject;
+    let success = sem.verified;
+    let warning = sem.review;
+    let primary = theme.primary;
+    let secondary_bg = theme.secondary;
+    let secondary_hover = theme.secondary_hover;
+    let border = theme.border;
+    let radius = theme.radius;
     let mono = theme.mono_font_family.clone();
 
-    let status_tag = match meta.recognition_status {
-        Some(RecognitionStatus::Confirmed) => Tag::success().small().child("已识别"),
-        Some(RecognitionStatus::NeedsReview) => Tag::warning().small().child("待复核"),
-        Some(RecognitionStatus::Unrecognized) => Tag::secondary().small().child("未识别"),
-        None => Tag::secondary().small().child("未检测"),
+    let (status_label, status_fg, status_bg, status_border) = match meta.recognition_status {
+        Some(RecognitionStatus::Confirmed) => (
+            "已识别",
+            success,
+            success.opacity(0.14),
+            success.opacity(0.38),
+        ),
+        Some(RecognitionStatus::NeedsReview) => (
+            "待复核",
+            warning,
+            warning.opacity(0.14),
+            warning.opacity(0.40),
+        ),
+        Some(RecognitionStatus::Unrecognized) => {
+            ("未识别", muted, theme.muted.opacity(0.55), border.opacity(0.7))
+        }
+        None => ("未检测", muted, theme.muted.opacity(0.55), border.opacity(0.7)),
     };
+    let status_chip = div()
+        .flex_shrink_0()
+        .px_1p5()
+        .py(px(1.))
+        .rounded(radius)
+        .bg(status_bg)
+        .border(BORDER_WIDTH)
+        .border_color(status_border)
+        .text_xs()
+        .font_medium()
+        .text_color(status_fg)
+        .child(status_label);
 
     let species_name = meta
         .taxon_name
         .clone()
         .unwrap_or_else(|| "无记录".to_string());
+    let latin_name = primary_latin_name(meta, state.selected_subject_index, &species_name);
     let metric_text = meta.taxon_confidence.map(|conf| match meta.taxon_gap {
         Some(gap) => format!("相似度 {conf:.1}% / 间隔 {gap:.1}"),
         None => format!("相似度 {conf:.1}%"),
@@ -421,7 +465,7 @@ fn render_recognition_section(
         .gap_2()
         .child(rp_section_header(
             "物种识别",
-            Some(status_tag.into_any_element()),
+            Some(status_chip.into_any_element()),
             cx,
         ))
         .child(
@@ -436,6 +480,21 @@ fn render_recognition_section(
                         .truncate()
                         .child(species_name),
                 )
+                .when_some(latin_name, |col, latin| {
+                    let tip = latin.clone();
+                    col.child(
+                        div()
+                            .id("info-species-latin")
+                            .italic()
+                            .text_xs()
+                            .text_color(muted)
+                            .truncate()
+                            .tooltip(move |window, cx| {
+                                Tooltip::new(tip.clone()).build(window, cx)
+                            })
+                            .child(latin),
+                    )
+                })
                 .when_some(metric_text, |col, txt| {
                     col.child(
                         div()
@@ -521,6 +580,57 @@ fn render_recognition_section(
         );
     }
 
+    // 检测框开关：浅色宣纸与深岩暗房下均给明确强调底 + 0.5px 强调边框 + 强调字色，消除 ON/OFF 不可辨问题
+    let bbox_on = state.show_bbox;
+    let bbox_bg = if bbox_on {
+        primary.opacity(if dark { 0.22 } else { 0.14 })
+    } else {
+        secondary_bg
+    };
+    let bbox_hover_bg = if bbox_on {
+        primary.opacity(if dark { 0.30 } else { 0.22 })
+    } else {
+        secondary_hover
+    };
+    let bbox_border = if bbox_on { primary } else { border };
+    let bbox_fg = if bbox_on { primary } else { fg };
+
+    let toggle_bbox_btn = h_flex()
+        .id("btn-toggle-bbox")
+        .test_support()
+        .flex_1()
+        .min_w(px(0.))
+        .h(px(24.))
+        .px_1p5()
+        .rounded(radius)
+        .bg(bbox_bg)
+        .border(BORDER_WIDTH)
+        .border_color(bbox_border)
+        .items_center()
+        .justify_center()
+        .gap_1()
+        .cursor_pointer()
+        .hover(move |s| s.bg(bbox_hover_bg))
+        .tooltip(|window, cx| Tooltip::new("切换检测框显示 (V)").build(window, cx))
+        .on_click(|_, window, cx| {
+            window.dispatch_action(Box::new(ToggleBbox), cx);
+        })
+        .child(
+            Icon::new(IconName::Scan)
+                .size(px(12.))
+                .flex_shrink_0()
+                .text_color(bbox_fg),
+        )
+        .child(
+            div()
+                .min_w(px(0.))
+                .truncate()
+                .text_xs()
+                .when(bbox_on, |el| el.font_semibold())
+                .text_color(bbox_fg)
+                .child("检测框"),
+        );
+
     sec.child(
         h_flex()
             .w_full()
@@ -534,27 +644,14 @@ fn render_recognition_section(
                     .xsmall()
                     .flex_1()
                     .justify_center()
-                    .icon(IconName::Asterisk)
+                    .icon(IconName::Sparkles)
                     .label("重认")
                     .tooltip("重新识别选中照片 (B)")
                     .on_click(|_, window, cx| {
                         window.dispatch_action(Box::new(RecognizeSelected), cx);
                     }),
             )
-            .child(
-                Button::new("btn-toggle-bbox")
-                    .secondary()
-                    .xsmall()
-                    .flex_1()
-                    .justify_center()
-                    .icon(IconName::Eye)
-                    .label("检测框")
-                    .selected(state.show_bbox)
-                    .tooltip("切换检测框显示 (V)")
-                    .on_click(|_, window, cx| {
-                        window.dispatch_action(Box::new(ToggleBbox), cx);
-                    }),
-            )
+            .child(toggle_bbox_btn)
             .child(
                 Button::new("btn-open-review")
                     .secondary()
@@ -569,6 +666,165 @@ fn render_recognition_section(
                     }),
             ),
     )
+}
+
+/// ④ 关键词编辑节：已有标签可点 `×` 移除、内联输入框回车/点 `+` 新增、一键观鸟快捷标签。
+fn render_keywords_section(
+    state: &AppState,
+    meta: &CaptureMeta,
+    cx: &mut Context<AppState>,
+) -> impl IntoElement + use<> {
+    let dark = is_dark(cx);
+    let theme = cx.theme();
+    let fg = theme.foreground;
+    let muted = theme.muted_foreground;
+    let primary = theme.primary;
+    let chip_bg = theme.muted.opacity(0.45);
+    let hover_bg = theme.list_hover;
+    let border = theme.border.opacity(0.65);
+    let radius = theme.radius;
+    let keyword_input = state.keyword_input.clone();
+
+    let count_badge = (!meta.keywords.is_empty())
+        .then(|| rp_mono_badge(format!("{}", meta.keywords.len()), None, cx).into_any_element());
+
+    let mut sec = rp_section(cx)
+        .gap_1p5()
+        .child(rp_section_header("关键词", count_badge, cx));
+
+    if !meta.keywords.is_empty() {
+        let chips: Vec<_> = meta
+            .keywords
+            .iter()
+            .enumerate()
+            .map(|(i, kw)| {
+                let kw_remove = kw.clone();
+                let kw_label = kw.clone();
+                h_flex()
+                    .id(SharedString::from(format!("info-keyword-chip-{i}")))
+                    .max_w_full()
+                    .items_center()
+                    .gap_1()
+                    .px_1p5()
+                    .py(px(1.))
+                    .rounded(radius)
+                    .bg(chip_bg)
+                    .border(BORDER_WIDTH)
+                    .border_color(border)
+                    .text_xs()
+                    .text_color(fg)
+                    .child(div().min_w(px(0.)).truncate().child(kw_label))
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("info-keyword-remove-{i}")))
+                            .flex_shrink_0()
+                            .cursor_pointer()
+                            .rounded(px(2.))
+                            .hover(move |s| s.bg(hover_bg))
+                            .tooltip(|window, cx| Tooltip::new("移除关键词").build(window, cx))
+                            .on_click(cx.listener(move |state, _, _, cx| {
+                                state.remove_keyword(&kw_remove);
+                                cx.notify();
+                            }))
+                            .child(Icon::new(IconName::X).size(px(12.)).text_color(muted)),
+                    )
+            })
+            .collect();
+        sec = sec.child(h_flex().w_full().flex_wrap().gap_1().children(chips));
+    }
+
+    if let Some(input) = keyword_input {
+        let input_for_enter = input.clone();
+        let input_for_btn = input.clone();
+        sec = sec.child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .gap_1()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .capture_key_down(cx.listener(
+                            move |state, event: &KeyDownEvent, window, cx| {
+                                if matches!(event.keystroke.key.as_str(), "enter" | "return")
+                                    && !event.is_held
+                                {
+                                    let val = input_for_enter.read(cx).value().to_string();
+                                    if state.add_keyword(&val) {
+                                        input_for_enter.update(cx, |s, cx| {
+                                            s.set_value("", window, cx);
+                                        });
+                                        cx.notify();
+                                    }
+                                    cx.stop_propagation();
+                                }
+                            },
+                        ))
+                        .child(Input::new(&input).small().w_full()),
+                )
+                .child(
+                    Button::new("info-keyword-add")
+                        .secondary()
+                        .xsmall()
+                        .flex_shrink_0()
+                        .icon(IconName::Plus)
+                        .tooltip("添加关键词 (Enter)")
+                        .on_click(cx.listener(move |state, _, window, cx| {
+                            let val = input_for_btn.read(cx).value().to_string();
+                            if state.add_keyword(&val) {
+                                input_for_btn.update(cx, |s, cx| {
+                                    s.set_value("", window, cx);
+                                });
+                                cx.notify();
+                            }
+                        })),
+                ),
+        );
+    }
+
+    // 一键观鸟快捷标签（点击即切换增删，当前已拥有时用强调微底标示）
+    let quick_chips: Vec<_> = BIRDING_QUICK_KEYWORDS
+        .iter()
+        .enumerate()
+        .map(|(i, &tag)| {
+            let active = meta.keywords.iter().any(|k| k == tag);
+            let bg = if active {
+                primary.opacity(if dark { 0.20 } else { 0.12 })
+            } else {
+                chip_bg
+            };
+            let bd = if active { primary.opacity(0.65) } else { border };
+            let txt_color = if active { primary } else { muted };
+            div()
+                .id(SharedString::from(format!("info-quick-kw-{i}")))
+                .px_1p5()
+                .py(px(1.))
+                .rounded(radius)
+                .bg(bg)
+                .border(BORDER_WIDTH)
+                .border_color(bd)
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover_bg))
+                .text_xs()
+                .text_color(txt_color)
+                .on_click(cx.listener(move |state, _, _, cx| {
+                    if active {
+                        state.remove_keyword(tag);
+                    } else {
+                        state.add_keyword(tag);
+                    }
+                    cx.notify();
+                }))
+                .child(if active {
+                    format!("✓ {tag}")
+                } else {
+                    format!("+ {tag}")
+                })
+        })
+        .collect();
+
+    sec.child(h_flex().w_full().flex_wrap().gap_1().children(quick_chips))
 }
 
 /// ⑤ 拍摄参数：2×2 曝光四格（0.5px 发丝边框）+ 可折叠扩展 EXIF（相机/镜头/时间/GPS/对焦点）。

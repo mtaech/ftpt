@@ -35,6 +35,7 @@ use crate::state::import_session::{
     ALL_SUBDIR_RULES, FormatFilter, ImportCompletionSummary, ImportPhase, ImportProgressView,
     ImportSession, NoticeTone, format_bytes, subdir_rule_key, subdir_rule_label,
 };
+use crate::theme::{BORDER_WIDTH, semantic_colors};
 use crate::views::scroll_area::scroll_area_v;
 
 /// 网格每行水平内边距与列间距（与 `import_thumbnail_edge` 同源，修改一处必须同步）。
@@ -111,10 +112,12 @@ fn parent_dir_name(path: &std::path::Path) -> String {
 impl Render for ImportSession {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.flush_pending_inputs(window, cx);
+        let compact = f32::from(window.viewport_size().width) < 1480.0;
         let theme = cx.theme();
         let sidebar_bg = theme.sidebar;
         let border = theme.border;
         let radius_lg = theme.radius_lg;
+        let overlay = theme.overlay;
 
         div()
             .id("import-modal-overlay")
@@ -123,7 +126,7 @@ impl Render for ImportSession {
             .absolute()
             .inset_0()
             .p_4()
-            .bg(gpui_kit::rgba(0x0000_0088))
+            .bg(overlay)
             .flex()
             .items_center()
             .justify_center()
@@ -136,7 +139,7 @@ impl Render for ImportSession {
                     .size_full()
                     .min_h_0()
                     .bg(sidebar_bg)
-                    .border_1()
+                    .border(BORDER_WIDTH)
                     .border_color(border)
                     .rounded(radius_lg)
                     .shadow(crate::theme::overlay_shadow())
@@ -162,9 +165,9 @@ impl Render for ImportSession {
                             .w_full()
                             .flex_1()
                             .min_h_0()
-                            .child(self.render_sources(cx))
+                            .child(self.render_sources(compact, cx))
                             .child(self.render_photos(window, cx))
-                            .child(self.render_options(cx)),
+                            .child(self.render_options(compact, cx)),
                     )
                     .child(self.render_bottom_dock(cx)),
             )
@@ -177,12 +180,11 @@ impl ImportSession {
     fn render_header(&self, cx: &mut Context<Self>) -> AnyElement {
         let blocked = self.is_blocked();
         let busy = self.is_busy();
+        let sem = semantic_colors(cx);
         let theme = cx.theme();
         let border = theme.border;
         let fg = theme.foreground;
         let muted = theme.muted_foreground;
-        let success = theme.success;
-        let warning = theme.warning;
         let popover = theme.popover;
         let tab_bar = theme.tab_bar;
         let radius = theme.radius;
@@ -198,7 +200,7 @@ impl ImportSession {
             .px_4()
             .gap_3()
             .bg(theme.sidebar)
-            .border_b_1()
+            .border_b(BORDER_WIDTH)
             .border_color(border)
             // 左：标题与来源属性标签
             .child(
@@ -210,37 +212,57 @@ impl ImportSession {
                     .child(
                         div()
                             .flex_shrink_0()
-                            .text_sm()
+                            .text_size(px(15.))
                             .font_semibold()
                             .text_color(fg)
                             .child("导入照片"),
                     )
                     .when(self.source_is_removable, |el| {
                         el.child(
-                            div()
+                            h_flex()
                                 .flex_shrink_0()
+                                .items_center()
+                                .gap_1()
                                 .px_1p5()
                                 .py_0p5()
                                 .rounded(radius)
-                                .bg(success.opacity(0.14))
-                                .text_xs()
-                                .font_medium()
-                                .text_color(success)
-                                .child("存储卡"),
+                                .bg(sem.verified.opacity(0.12))
+                                .border(BORDER_WIDTH)
+                                .border_color(sem.verified.opacity(0.36))
+                                .child(div().size(px(6.)).rounded_full().bg(sem.verified))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_medium()
+                                        .text_color(sem.verified)
+                                        .child("存储卡"),
+                                ),
                         )
                     })
                     .when(self.source_read_only, |el| {
                         el.child(
-                            div()
+                            h_flex()
                                 .flex_shrink_0()
+                                .items_center()
+                                .gap_1()
                                 .px_1p5()
                                 .py_0p5()
                                 .rounded(radius)
-                                .bg(warning.opacity(0.16))
-                                .text_xs()
-                                .font_medium()
-                                .text_color(warning)
-                                .child("只读保护"),
+                                .bg(sem.review.opacity(0.14))
+                                .border(BORDER_WIDTH)
+                                .border_color(sem.review.opacity(0.4))
+                                .child(
+                                    Icon::new(SharedIconName::ShieldCheck)
+                                        .size(px(12.))
+                                        .text_color(sem.review),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_medium()
+                                        .text_color(sem.review)
+                                        .child("只读卡保护"),
+                                ),
                         )
                     })
                     .when_some(source_name, |el, name| {
@@ -254,63 +276,89 @@ impl ImportSession {
                         )
                     }),
             )
-            // 中：Linear 风格模式分段控制器（复制 / 移动 / 添加）
+            // 中：模式分段控制器（复制 / 移动 / 添加）+ 只读卡行内禁用原因
             .child(
                 h_flex()
                     .flex_shrink_0()
                     .items_center()
-                    .p(px(2.))
-                    .gap(px(2.))
-                    .rounded(radius)
-                    .bg(tab_bar)
-                    .border_1()
-                    .border_color(border)
-                    .children([ImportMode::Copy, ImportMode::Move, ImportMode::Add].into_iter().map(
-                        |mode| {
-                            let active = self.mode == mode;
-                            let disabled =
-                                blocked || (mode == ImportMode::Move && self.source_read_only);
-                            let tip = match mode {
-                                ImportMode::Copy => "复制到目标目录，源照片保持不变",
-                                ImportMode::Move if self.source_read_only => {
-                                    "来源介质为只读保护，无法移动"
-                                }
-                                ImportMode::Move => "移动到目标目录，成功后移除源照片（需确认）",
-                                ImportMode::Add => "直接浏览来源目录，不搬动任何文件",
-                            };
-                            let seg_id = SharedString::from(format!("import-mode-{mode:?}"));
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .flex_shrink_0()
+                            .items_center()
+                            .p(px(2.))
+                            .gap(px(2.))
+                            .rounded(radius)
+                            .bg(tab_bar)
+                            .border(BORDER_WIDTH)
+                            .border_color(border)
+                            .children(
+                                [ImportMode::Copy, ImportMode::Move, ImportMode::Add]
+                                    .into_iter()
+                                    .map(|mode| {
+                                        let active = self.mode == mode;
+                                        let disabled = blocked
+                                            || (mode == ImportMode::Move && self.source_read_only);
+                                        let tip = match mode {
+                                            ImportMode::Copy => "复制到目标目录，源照片保持不变",
+                                            ImportMode::Move if self.source_read_only => {
+                                                "来源介质为只读保护，无法移动"
+                                            }
+                                            ImportMode::Move => {
+                                                "移动到目标目录，成功后移除源照片（需确认）"
+                                            }
+                                            ImportMode::Add => "直接浏览来源目录，不搬动任何文件",
+                                        };
+                                        let seg_id =
+                                            SharedString::from(format!("import-mode-{mode:?}"));
+                                        div()
+                                            .id(seg_id)
+                                            .test_support()
+                                            .px_3()
+                                            .py_1()
+                                            .rounded(px(3.))
+                                            .text_xs()
+                                            .tooltip(move |window, cx| {
+                                                Tooltip::new(tip).build(window, cx)
+                                            })
+                                            .when(active, |d| {
+                                                d.bg(popover)
+                                                    .text_color(fg)
+                                                    .font_medium()
+                                                    .border(BORDER_WIDTH)
+                                                    .border_color(border)
+                                            })
+                                            .when(!active, |d| {
+                                                d.border(BORDER_WIDTH)
+                                                    .border_color(gpui_kit::rgba(0x0000_0000))
+                                                    .text_color(muted)
+                                            })
+                                            .when(disabled, |d| d.opacity(0.45))
+                                            .when(!disabled, |d| {
+                                                d.cursor_pointer()
+                                                    .when(!active, |d| {
+                                                        d.hover(move |s| s.text_color(fg))
+                                                    })
+                                                    .on_click(cx.listener(
+                                                        move |s, _, window, cx| {
+                                                            s.set_mode(mode, cx);
+                                                            s.focus_grid(window, cx);
+                                                        },
+                                                    ))
+                                            })
+                                            .child(mode.label())
+                                    }),
+                            ),
+                    )
+                    .when(self.source_read_only, |el| {
+                        el.child(
                             div()
-                                .id(seg_id)
-                                .test_support()
-                                .px_3()
-                                .py_1()
-                                .rounded(px(3.))
+                                .flex_shrink_0()
                                 .text_xs()
-                                .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
-                                .when(active, |d| {
-                                    d.bg(popover)
-                                        .text_color(fg)
-                                        .font_medium()
-                                        .border_1()
-                                        .border_color(border)
-                                })
-                                .when(!active, |d| {
-                                    d.border_1()
-                                        .border_color(gpui_kit::rgba(0x0000_0000))
-                                        .text_color(muted)
-                                })
-                                .when(disabled, |d| d.opacity(0.42))
-                                .when(!disabled, |d| {
-                                    d.cursor_pointer()
-                                        .when(!active, |d| d.hover(move |s| s.text_color(fg)))
-                                        .on_click(cx.listener(move |s, _, window, cx| {
-                                            s.set_mode(mode, cx);
-                                            s.focus_grid(window, cx);
-                                        }))
-                                })
-                                .child(mode.label())
-                        },
-                    )),
+                                .text_color(muted)
+                                .child("只读卡不可移动"),
+                        )
+                    }),
             )
             // 右：唯一关闭图标按钮
             .child(
@@ -336,9 +384,9 @@ impl ImportSession {
             .into_any_element()
     }
 
-    // ── 2. 左侧来源栏（220px，全左对齐行，分区前缀 ID 防碰撞） ──
+    // ── 2. 左侧来源栏（220px / 窄屏 200px，全左对齐行，零左彩条） ──
 
-    fn render_sources(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_sources(&self, compact: bool, cx: &mut Context<Self>) -> AnyElement {
         let blocked = self.is_blocked();
         let theme = cx.theme();
         let sidebar_bg = theme.sidebar;
@@ -347,7 +395,8 @@ impl ImportSession {
         let fg = theme.foreground;
         let mono = theme.mono_font_family.clone();
         let radius = theme.radius;
-        let surface_muted = theme.muted;
+        let tab_bar = theme.tab_bar;
+        let left_w = if compact { px(200.) } else { px(220.) };
 
         let mut content = v_flex()
             .w_full()
@@ -506,7 +555,9 @@ impl ImportSession {
                         .px_2()
                         .py_1()
                         .rounded(radius)
-                        .bg(surface_muted.opacity(0.45))
+                        .bg(tab_bar)
+                        .border(BORDER_WIDTH)
+                        .border_color(border)
                         .font_family(mono)
                         .text_xs()
                         .text_color(fg)
@@ -566,17 +617,17 @@ impl ImportSession {
         }
 
         div()
-            .w(px(220.))
+            .w(left_w)
             .flex_shrink_0()
             .h_full()
             .bg(sidebar_bg)
-            .border_r_1()
+            .border_r(BORDER_WIDTH)
             .border_color(border)
             .child(scroll_area_v("import-sources", &self.places_scroll, content))
             .into_any_element()
     }
 
-    /// 左对齐来源导航行（对齐 `left_panel.rs::render_dir_row`，禁用居中 Button）。
+    /// 左对齐来源导航行（对齐 `left_panel.rs::render_dir_row`，零左彩条，0.5px 选中框）。
     #[allow(clippy::too_many_arguments)]
     fn render_source_row(
         &self,
@@ -590,13 +641,16 @@ impl ImportSession {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let disabled = self.is_blocked();
+        let sem = semantic_colors(cx);
         let theme = cx.theme();
         let hover_bg = theme.accent;
         let selection_bg = theme.selection;
+        let primary = theme.primary;
         let fg = theme.foreground;
         let muted = theme.muted_foreground;
         let radius = theme.radius;
         let full_path = path.to_string_lossy().into_owned();
+        let is_device = matches!(icon, SharedIconName::HardDrive);
 
         v_flex()
             .id(SharedString::from(id))
@@ -606,6 +660,12 @@ impl ImportSession {
             .py_1()
             .gap_0p5()
             .rounded(radius)
+            .border(BORDER_WIDTH)
+            .border_color(if active {
+                primary.opacity(0.45)
+            } else {
+                gpui_kit::rgba(0x0000_0000).into()
+            })
             .aria_label(SharedString::from(full_path.clone()))
             .tooltip(move |window, cx| Tooltip::new(full_path.clone()).build(window, cx))
             .when(active, |el| el.bg(selection_bg))
@@ -628,6 +688,9 @@ impl ImportSession {
                             .size(px(14.))
                             .text_color(if active { fg } else { muted }),
                     )
+                    .when(is_device, |el| {
+                        el.child(div().size(px(6.)).flex_shrink_0().rounded_full().bg(sem.verified))
+                    })
                     .child(
                         div()
                             .flex_1()
@@ -769,11 +832,13 @@ impl ImportSession {
                 cx.stop_propagation();
                 s.toggle_preview(window, cx);
             }))
-            // 顶部单行 36px 筛选与视图工具条
+            // Row 1：顶部单行 36px 筛选与视图工具条
             .child(self.render_review_toolbar(total, cols, cx))
-            // 多拍摄日期时展示紧凑日期分桶条
-            .when(show_date_bar, |el| el.child(self.render_date_buckets_bar(cx)))
-            // 主审阅画布（默认跟随当前主题，可在设置中切换固定暗房灰阶）
+            // Row 2：筛选栏正下方严格独立的左对齐勾选动作与日期分桶栏（仅网格态显示）
+            .when(!self.preview_mode, |el| {
+                el.child(self.render_action_and_date_bar(total, show_date_bar, cx))
+            })
+            // 主审阅画布（Zone A 校准中性画布）
             .child(
                 div()
                     .w_full()
@@ -782,10 +847,6 @@ impl ImportSession {
                     .bg(canvas.bg)
                     .child(canvas_body),
             )
-            // 底部选择与快捷键提示条（仅网格态或总有清晰入口）
-            .when(!self.preview_mode, |el| {
-                el.child(self.render_selection_bar(total, cx))
-            })
             .into_any_element()
     }
 
@@ -821,7 +882,7 @@ impl ImportSession {
             .px_3()
             .gap_2()
             .bg(theme.sidebar)
-            .border_b_1()
+            .border_b(BORDER_WIDTH)
             .border_color(border)
             // 左侧：格式筛选分段 + 仅已选 + 隐藏重复
             .child(
@@ -832,7 +893,7 @@ impl ImportSession {
                     .gap(px(2.))
                     .rounded(radius)
                     .bg(tab_bar)
-                    .border_1()
+                    .border(BORDER_WIDTH)
                     .border_color(border)
                     .children(format_tabs.into_iter().map(|(filter, id, label, count)| {
                         let active = self.format_filter == filter;
@@ -853,11 +914,11 @@ impl ImportSession {
                                 d.bg(popover)
                                     .text_color(fg)
                                     .font_medium()
-                                    .border_1()
+                                    .border(BORDER_WIDTH)
                                     .border_color(border)
                             })
                             .when(!active, |d| {
-                                d.border_1()
+                                d.border(BORDER_WIDTH)
                                     .border_color(gpui_kit::rgba(0x0000_0000))
                                     .text_color(muted)
                                     .hover(move |s| s.text_color(fg))
@@ -878,7 +939,7 @@ impl ImportSession {
                     .py_0p5()
                     .rounded(radius)
                     .cursor_pointer()
-                    .border_1()
+                    .border(BORDER_WIDTH)
                     .border_color(if self.only_selected {
                         primary.opacity(0.6)
                     } else {
@@ -907,7 +968,7 @@ impl ImportSession {
                     .py_0p5()
                     .rounded(radius)
                     .cursor_pointer()
-                    .border_1()
+                    .border(BORDER_WIDTH)
                     .border_color(if self.hide_duplicates {
                         primary.opacity(0.6)
                     } else {
@@ -981,7 +1042,7 @@ impl ImportSession {
                     .gap(px(2.))
                     .rounded(radius)
                     .bg(tab_bar)
-                    .border_1()
+                    .border(BORDER_WIDTH)
                     .border_color(border)
                     .child(
                         div()
@@ -999,11 +1060,11 @@ impl ImportSession {
                                 d.bg(popover)
                                     .text_color(fg)
                                     .font_medium()
-                                    .border_1()
+                                    .border(BORDER_WIDTH)
                                     .border_color(border)
                             })
                             .when(self.preview_mode, |d| {
-                                d.border_1()
+                                d.border(BORDER_WIDTH)
                                     .border_color(gpui_kit::rgba(0x0000_0000))
                                     .text_color(muted)
                                     .hover(move |s| s.text_color(fg))
@@ -1027,11 +1088,11 @@ impl ImportSession {
                                 d.bg(popover)
                                     .text_color(fg)
                                     .font_medium()
-                                    .border_1()
+                                    .border(BORDER_WIDTH)
                                     .border_color(border)
                             })
                             .when(!self.preview_mode, |d| {
-                                d.border_1()
+                                d.border(BORDER_WIDTH)
                                     .border_color(gpui_kit::rgba(0x0000_0000))
                                     .text_color(muted)
                             })
@@ -1089,132 +1150,203 @@ impl ImportSession {
             .into_any_element()
     }
 
-    fn render_date_buckets_bar(&self, cx: &mut Context<Self>) -> AnyElement {
+    /// Row 2：筛选栏正下方严格独立的左对齐勾选动作与日期分桶栏（32px，0.5px 底线）。
+    fn render_action_and_date_bar(
+        &self,
+        total: usize,
+        show_date_bar: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let theme = cx.theme();
         let border = theme.border;
+        let bg = theme.background;
         let fg = theme.foreground;
         let muted = theme.muted_foreground;
         let selection = theme.selection;
         let primary = theme.primary;
+        let primary_fg = theme.primary_foreground;
         let radius = theme.radius;
         let mono = theme.mono_font_family.clone();
+        let busy = self.is_busy();
 
         h_flex()
             .w_full()
-            .h(px(30.))
+            .h(px(32.))
             .flex_shrink_0()
             .items_center()
             .px_3()
             .gap_1p5()
-            .bg(theme.sidebar)
-            .border_b_1()
+            .bg(bg)
+            .border_b(BORDER_WIDTH)
             .border_color(border)
             .overflow_x_hidden()
+            // 左：勾选操作组（全选 / 反选 / 清空）
             .child(
-                div()
-                    .flex_shrink_0()
-                    .text_xs()
-                    .text_color(muted)
-                    .child("拍摄日期"),
-            )
-            .child(
-                div()
-                    .id("import-date-all")
-                    .test_support()
-                    .flex_shrink_0()
-                    .px_2()
-                    .py_0p5()
-                    .rounded(radius)
-                    .cursor_pointer()
-                    .text_xs()
-                    .bg(if self.date_filter.is_none() {
-                        selection
-                    } else {
-                        gpui_kit::rgba(0x0000_0000).into()
-                    })
-                    .text_color(if self.date_filter.is_none() { fg } else { muted })
-                    .hover(move |s| s.text_color(fg))
+                Button::new("import-select-all")
+                    .xsmall()
+                    .ghost()
+                    .label("全选")
+                    .tooltip("勾选当前筛选列表全部照片 (Ctrl+A)")
+                    .disabled(busy || total == 0)
                     .on_click(cx.listener(|s, _, window, cx| {
-                        s.set_date_filter(None, cx);
+                        s.select_all_visible(cx);
                         s.focus_grid(window, cx);
-                    }))
-                    .child("全部"),
+                    })),
             )
-            .children(self.date_buckets.iter().take(8).map(|bucket| {
-                let date = bucket.date.clone();
-                let date_for_filter = date.clone();
-                let date_for_toggle = date.clone();
-                let active = self.date_filter.as_deref() == Some(date.as_str());
-                let all_checked =
-                    bucket.total_count > 0 && bucket.selected_count >= bucket.total_count;
-                let count_str = format!("{}/{}", bucket.selected_count, bucket.total_count);
-                h_flex()
-                    .id(SharedString::from(format!("import-date-{date}")))
-                    .test_support()
-                    .flex_shrink_0()
-                    .items_center()
-                    .gap_1()
-                    .px_1p5()
-                    .py_0p5()
-                    .rounded(radius)
-                    .cursor_pointer()
-                    .border_1()
-                    .border_color(if active { primary.opacity(0.65) } else { border })
-                    .bg(if active {
-                        selection
-                    } else {
-                        gpui_kit::rgba(0x0000_0000).into()
-                    })
-                    .on_click(cx.listener(move |s, _, window, cx| {
-                        let next = if s.date_filter.as_deref() == Some(date_for_filter.as_str()) {
-                            None
-                        } else {
-                            Some(date_for_filter.clone())
-                        };
-                        s.set_date_filter(next, cx);
+            .child(
+                Button::new("import-invert-selection")
+                    .xsmall()
+                    .ghost()
+                    .label("反选")
+                    .tooltip("反选当前筛选列表 (Ctrl+I)")
+                    .disabled(busy || total == 0)
+                    .on_click(cx.listener(|s, _, window, cx| {
+                        s.invert_selection_visible(cx);
                         s.focus_grid(window, cx);
-                    }))
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("import-date-toggle-{date}")))
-                            .test_support()
-                            .w(px(14.))
-                            .h(px(14.))
-                            .rounded(px(2.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .border_1()
-                            .border_color(if all_checked { primary } else { muted.opacity(0.6) })
-                            .bg(if all_checked {
-                                primary
+                    })),
+            )
+            .child(
+                Button::new("import-select-none")
+                    .xsmall()
+                    .ghost()
+                    .label("清空")
+                    .tooltip("取消全部勾选 (Ctrl+D)")
+                    .disabled(busy || self.selected.is_empty())
+                    .on_click(cx.listener(|s, _, window, cx| {
+                        s.clear_selection(cx);
+                        s.focus_grid(window, cx);
+                    })),
+            )
+            // 多拍摄日期时以 0.5px 竖线分隔后紧接日期分桶芯片（三态勾选）
+            .when(show_date_bar, |bar| {
+                bar.child(
+                    div()
+                        .flex_shrink_0()
+                        .w(BORDER_WIDTH)
+                        .h(px(14.))
+                        .mx_1()
+                        .bg(border),
+                )
+                .child(
+                    div()
+                        .id("import-date-all")
+                        .test_support()
+                        .flex_shrink_0()
+                        .px_2()
+                        .py_0p5()
+                        .rounded(radius)
+                        .border(BORDER_WIDTH)
+                        .border_color(if self.date_filter.is_none() {
+                            primary.opacity(0.6)
+                        } else {
+                            gpui_kit::rgba(0x0000_0000).into()
+                        })
+                        .cursor_pointer()
+                        .text_xs()
+                        .bg(if self.date_filter.is_none() {
+                            selection
+                        } else {
+                            gpui_kit::rgba(0x0000_0000).into()
+                        })
+                        .text_color(if self.date_filter.is_none() { fg } else { muted })
+                        .hover(move |s| s.text_color(fg))
+                        .on_click(cx.listener(|s, _, window, cx| {
+                            s.set_date_filter(None, cx);
+                            s.focus_grid(window, cx);
+                        }))
+                        .child("全部日期"),
+                )
+                .children(self.date_buckets.iter().take(8).map(|bucket| {
+                    let date = bucket.date.clone();
+                    let date_for_filter = date.clone();
+                    let date_for_toggle = date.clone();
+                    let active = self.date_filter.as_deref() == Some(date.as_str());
+                    let all_checked =
+                        bucket.total_count > 0 && bucket.selected_count >= bucket.total_count;
+                    let partial_checked = !all_checked && bucket.selected_count > 0;
+                    let count_str = format!("{}/{}", bucket.selected_count, bucket.total_count);
+                    h_flex()
+                        .id(SharedString::from(format!("import-date-{date}")))
+                        .test_support()
+                        .flex_shrink_0()
+                        .items_center()
+                        .gap_1()
+                        .px_1p5()
+                        .py_0p5()
+                        .rounded(radius)
+                        .cursor_pointer()
+                        .border(BORDER_WIDTH)
+                        .border_color(if active { primary.opacity(0.65) } else { border })
+                        .bg(if active {
+                            selection
+                        } else {
+                            gpui_kit::rgba(0x0000_0000).into()
+                        })
+                        .on_click(cx.listener(move |s, _, window, cx| {
+                            let next = if s.date_filter.as_deref() == Some(date_for_filter.as_str())
+                            {
+                                None
                             } else {
-                                gpui_kit::rgba(0x0000_0000).into()
-                            })
-                            .tooltip(|window, cx| {
-                                Tooltip::new("勾选或取消勾选此日期全部照片").build(window, cx)
-                            })
-                            .on_click(cx.listener(move |s, _, window, cx| {
-                                cx.stop_propagation();
-                                s.toggle_date_bucket_selection(&date_for_toggle, cx);
-                                s.focus_grid(window, cx);
-                            }))
-                            .when(all_checked, |el| {
-                                el.child(
-                                    Icon::new(SharedIconName::Check)
-                                        .size(px(10.))
-                                        .text_color(theme.primary_foreground),
-                                )
-                            }),
-                    )
-                    .child(
-                        div()
-                            .font_family(mono.clone())
-                            .text_xs()
-                            .text_color(if active { fg } else { muted })
-                            .child(format!("{date} ({count_str})")),
-                    )
-            }))
+                                Some(date_for_filter.clone())
+                            };
+                            s.set_date_filter(next, cx);
+                            s.focus_grid(window, cx);
+                        }))
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("import-date-toggle-{date}")))
+                                .test_support()
+                                .w(px(14.))
+                                .h(px(14.))
+                                .rounded(px(2.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .border(BORDER_WIDTH)
+                                .border_color(if all_checked || partial_checked {
+                                    primary
+                                } else {
+                                    muted.opacity(0.65)
+                                })
+                                .bg(if all_checked {
+                                    primary
+                                } else if partial_checked {
+                                    selection
+                                } else {
+                                    gpui_kit::rgba(0x0000_0000).into()
+                                })
+                                .tooltip(|window, cx| {
+                                    Tooltip::new("勾选或取消勾选此日期全部照片").build(window, cx)
+                                })
+                                .on_click(cx.listener(move |s, _, window, cx| {
+                                    cx.stop_propagation();
+                                    s.toggle_date_bucket_selection(&date_for_toggle, cx);
+                                    s.focus_grid(window, cx);
+                                }))
+                                .when(all_checked, |el| {
+                                    el.child(
+                                        Icon::new(SharedIconName::Check)
+                                            .size(px(10.))
+                                            .text_color(primary_fg),
+                                    )
+                                })
+                                .when(partial_checked, |el| {
+                                    el.child(
+                                        Icon::new(SharedIconName::Minus)
+                                            .size(px(10.))
+                                            .text_color(primary),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .font_family(mono.clone())
+                                .text_xs()
+                                .text_color(if active { fg } else { muted })
+                                .child(format!("{date} ({count_str})")),
+                        )
+                }))
+            })
             .into_any_element()
     }
 
@@ -1504,9 +1636,16 @@ impl ImportSession {
         let photo_id = photo.id;
         let label = photo.display_name.clone();
         let size_label = photo.size_label.clone();
-        let badge = photo.format_badge.clone();
+        let badge = if photo.xmp_sidecar.is_some() {
+            SharedString::from(format!("{}+XMP", photo.format_badge))
+        } else {
+            photo.format_badge.clone()
+        };
         let is_video = photo.primary.format.is_other();
-        let show_format_badge = is_video || photo.paired_raw.is_some() || badge.as_ref() != "JPG";
+        let show_format_badge = is_video
+            || photo.paired_raw.is_some()
+            || photo.xmp_sidecar.is_some()
+            || photo.format_badge.as_ref() != "JPG";
         let is_active = self.active_visible_pos == Some(vis);
         let is_selected = self.selected.contains(&ix);
         let is_duplicate = photo.is_duplicate;
@@ -1590,7 +1729,8 @@ impl ImportSession {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .when(!is_selected && !is_active, |d| d.opacity(0.84))
+                            .when(!is_selected && !is_active && is_duplicate, |d| d.opacity(0.65))
+                            .when(!is_selected && !is_active && !is_duplicate, |d| d.opacity(0.86))
                             .child(
                                 img(thumb_path)
                                     .image_cache(&self.thumb_cache)
@@ -1643,7 +1783,7 @@ impl ImportSession {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .border_1()
+                            .border(BORDER_WIDTH)
                             .border_color(if is_selected {
                                 canvas.accent
                             } else {
@@ -1676,8 +1816,13 @@ impl ImportSession {
                                 )
                             }),
                     )
-                    // 右上角：软链接 / 已导入重复徽标
+                    // 右上角：软链接 / 已导入重复徽标（0.5px 描边 + 暗底高对比）
                     .when(is_symlink || is_duplicate, |el| {
+                        let badge_fg = if is_symlink {
+                            canvas.badge_danger
+                        } else {
+                            canvas.badge_warning
+                        };
                         el.child(
                             div()
                                 .absolute()
@@ -1686,18 +1831,16 @@ impl ImportSession {
                                 .px_1p5()
                                 .py_0p5()
                                 .rounded(px(2.))
-                                .bg(gpui_kit::rgba(0x0d0d_0fd0))
+                                .bg(gpui_kit::rgba(0x0d0d_0fd6))
+                                .border(BORDER_WIDTH)
+                                .border_color(badge_fg.opacity(0.45))
                                 .text_xs()
                                 .font_medium()
-                                .text_color(if is_symlink {
-                                    canvas.badge_danger
-                                } else {
-                                    canvas.badge_warning
-                                })
+                                .text_color(badge_fg)
                                 .child(if is_symlink { "软链接" } else { "已导入" }),
                         )
                     })
-                    // 左下角：格式徽标（JPG+RAW / NEF / CR3 / MP4 等）
+                    // 左下角：格式徽标（JPG+RAW+XMP / NEF / CR3 / MP4 等，中性暗底 0.5px 描边）
                     .when(show_format_badge, |el| {
                         el.child(
                             div()
@@ -1707,7 +1850,9 @@ impl ImportSession {
                                 .px_1p5()
                                 .py_0p5()
                                 .rounded(px(2.))
-                                .bg(gpui_kit::rgba(0x0d0d_0fc8))
+                                .bg(gpui_kit::rgba(0x0d0d_0fd4))
+                                .border(BORDER_WIDTH)
+                                .border_color(gpui_kit::rgba(0xffff_ff2e))
                                 .font_family(mono.clone())
                                 .text_xs()
                                 .font_medium()
@@ -1877,7 +2022,7 @@ impl ImportSession {
                                         .py_1p5()
                                         .rounded(radius_lg)
                                         .bg(canvas.hud_bg)
-                                        .border_1()
+                                        .border(BORDER_WIDTH)
                                         .border_color(canvas.hud_border)
                                         .shadow(crate::theme::floating_toolbar_shadow(cx))
                                         .child(
@@ -1907,7 +2052,7 @@ impl ImportSession {
                                         .py_1p5()
                                         .rounded(radius_lg)
                                         .bg(canvas.hud_bg)
-                                        .border_1()
+                                        .border(BORDER_WIDTH)
                                         .border_color(danger.opacity(0.6))
                                         .child(
                                             div()
@@ -1932,7 +2077,7 @@ impl ImportSession {
                     .px_3()
                     .gap_3()
                     .bg(theme.sidebar)
-                    .border_t_1()
+                    .border_t(BORDER_WIDTH)
                     .border_color(border)
                     .child(
                         h_flex()
@@ -2032,79 +2177,11 @@ impl ImportSession {
             .into_any_element()
     }
 
-    /// 网格底选择条（34px）：全选 / 反选 / 清空 + 轻快捷键提示。
-    fn render_selection_bar(&self, total: usize, cx: &mut Context<Self>) -> AnyElement {
-        let theme = cx.theme();
-        let border = theme.border;
-        let muted = theme.muted_foreground;
-        let busy = self.is_busy();
+    // ── 4. 右侧目标与规则栏（292px / 窄屏 276px） ──
 
-        h_flex()
-            .w_full()
-            .h(px(34.))
-            .flex_shrink_0()
-            .items_center()
-            .px_3()
-            .gap_2()
-            .bg(theme.sidebar)
-            .border_t_1()
-            .border_color(border)
-            .child(
-                Button::new("import-select-all")
-                    .xsmall()
-                    .ghost()
-                    .label("全选")
-                    .tooltip("勾选当前筛选列表全部照片 (Ctrl+A)")
-                    .disabled(busy || total == 0)
-                    .on_click(cx.listener(|s, _, window, cx| {
-                        s.select_all_visible(cx);
-                        s.focus_grid(window, cx);
-                    })),
-            )
-            .child(
-                Button::new("import-invert-selection")
-                    .xsmall()
-                    .ghost()
-                    .label("反选")
-                    .tooltip("反选当前筛选列表 (Ctrl+I)")
-                    .disabled(busy || total == 0)
-                    .on_click(cx.listener(|s, _, window, cx| {
-                        s.invert_selection_visible(cx);
-                        s.focus_grid(window, cx);
-                    })),
-            )
-            .child(
-                Button::new("import-select-none")
-                    .xsmall()
-                    .ghost()
-                    .label("清空")
-                    .tooltip("取消全部勾选 (Ctrl+D)")
-                    .disabled(busy || self.selected.is_empty())
-                    .on_click(cx.listener(|s, _, window, cx| {
-                        s.clear_selection(cx);
-                        s.focus_grid(window, cx);
-                    })),
-            )
-            .child(div().flex_1().min_w_0())
-            .child(
-                h_flex()
-                    .flex_shrink_0()
-                    .items_center()
-                    .gap_3()
-                    .overflow_hidden()
-                    .child(div().text_xs().text_color(muted).child("方向键 移动"))
-                    .child(div().text_xs().text_color(muted).child("空格 勾选"))
-                    .child(div().text_xs().text_color(muted).child("Enter 预览"))
-                    .child(div().text_xs().text_color(muted).child("Shift 连选"))
-                    .child(div().text_xs().text_color(muted).child("Esc 返回")),
-            )
-            .into_any_element()
-    }
-
-    // ── 4. 右侧目标与规则栏（292px） ──
-
-    fn render_options(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_options(&self, compact: bool, cx: &mut Context<Self>) -> AnyElement {
         let disabled = self.is_busy() || self.mode == ImportMode::Add;
+        let sem = semantic_colors(cx);
         let theme = cx.theme();
         let sidebar_bg = theme.sidebar;
         let border = theme.border;
@@ -2112,13 +2189,14 @@ impl ImportSession {
         let muted = theme.muted_foreground;
         let primary = theme.primary;
         let selection = theme.selection;
-        let danger = theme.danger;
-        let warning = theme.warning;
-        let success = theme.success;
+        let danger = sem.reject;
+        let warning = sem.review;
+        let success = sem.verified;
         let radius = theme.radius;
-        let surface_muted = theme.muted;
+        let tab_bar = theme.tab_bar;
         let popover = theme.popover;
         let mono = theme.mono_font_family.clone();
+        let right_w = if compact { px(276.) } else { px(292.) };
 
         let finished_summary = match &self.phase {
             ImportPhase::Finished(summary) => Some(summary.clone()),
@@ -2221,9 +2299,9 @@ impl ImportSession {
                                     .px_1p5()
                                     .py_0p5()
                                     .rounded(radius)
-                                    .border_1()
+                                    .border(BORDER_WIDTH)
                                     .border_color(border)
-                                    .bg(surface_muted.opacity(0.45))
+                                    .bg(tab_bar)
                                     .text_xs()
                                     .text_color(muted)
                                     .truncate()
@@ -2247,7 +2325,7 @@ impl ImportSession {
                 );
             }
 
-            // 磁盘剩余空间条
+            // 单行磁盘空间预检遥测（余 X / 需 Y + 4px 占用条）
             if let Some(avail) = self.plan.available_bytes {
                 let need = self.plan.total_bytes;
                 let ratio = if avail == 0 {
@@ -2262,44 +2340,36 @@ impl ImportSession {
                 } else {
                     primary
                 };
+                let space_color = if self.plan.insufficient_space {
+                    danger
+                } else {
+                    muted
+                };
                 dest_sec = dest_sec.child(
                     v_flex()
                         .w_full()
                         .gap_1()
                         .child(
-                            h_flex()
+                            div()
                                 .w_full()
-                                .items_center()
-                                .justify_between()
-                                .child(
-                                    div()
-                                        .font_family(mono.clone())
-                                        .text_xs()
-                                        .text_color(if self.plan.insufficient_space {
-                                            danger
-                                        } else {
-                                            muted
-                                        })
-                                        .child(format!("可用 {}", format_bytes(avail))),
-                                )
-                                .child(
-                                    div()
-                                        .font_family(mono.clone())
-                                        .text_xs()
-                                        .text_color(if self.plan.insufficient_space {
-                                            danger
-                                        } else {
-                                            muted
-                                        })
-                                        .child(format!("需要 {}", format_bytes(need))),
-                                ),
+                                .truncate()
+                                .font_family(mono.clone())
+                                .text_xs()
+                                .text_color(space_color)
+                                .child(format!(
+                                    "余 {} / 需 {}",
+                                    format_bytes(avail),
+                                    format_bytes(need)
+                                )),
                         )
                         .child(
                             div()
                                 .w_full()
                                 .h(px(4.))
                                 .rounded(px(2.))
-                                .bg(border)
+                                .bg(tab_bar)
+                                .border(BORDER_WIDTH)
+                                .border_color(border.opacity(0.6))
                                 .overflow_hidden()
                                 .child(
                                     div()
@@ -2338,7 +2408,7 @@ impl ImportSession {
                                     .px_2()
                                     .py_1()
                                     .rounded(radius)
-                                    .border_1()
+                                    .border(BORDER_WIDTH)
                                     .border_color(if selected {
                                         primary.opacity(0.75)
                                     } else {
@@ -2401,8 +2471,8 @@ impl ImportSession {
                         .py_1p5()
                         .gap_0p5()
                         .rounded(radius)
-                        .bg(surface_muted.opacity(0.5))
-                        .border_1()
+                        .bg(tab_bar)
+                        .border(BORDER_WIDTH)
                         .border_color(border)
                         .tooltip(move |window, cx| {
                             Tooltip::new(full_sample.clone()).build(window, cx)
@@ -2550,11 +2620,11 @@ impl ImportSession {
         }
 
         div()
-            .w(px(292.))
+            .w(right_w)
             .flex_shrink_0()
             .h_full()
             .bg(sidebar_bg)
-            .border_l_1()
+            .border_l(BORDER_WIDTH)
             .border_color(border)
             .child(scroll_area_v("import-options", &self.options_scroll, content))
             .into_any_element()
@@ -2590,15 +2660,17 @@ impl ImportSession {
         surface: Hsla,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let sem = semantic_colors(cx);
         let theme = cx.theme();
         let border = theme.border;
         let fg = theme.foreground;
         let muted = theme.muted_foreground;
-        let success = theme.success;
-        let warning = theme.warning;
-        let danger = theme.danger;
+        let success = sem.verified;
+        let warning = sem.review;
+        let danger = sem.reject;
         let radius = theme.radius;
 
+        let is_clean_success = !summary.cancelled && !summary.has_failures();
         let title = if summary.cancelled {
             "导入已取消"
         } else if summary.has_failures() {
@@ -2606,10 +2678,11 @@ impl ImportSession {
         } else {
             "导入已完成"
         };
-        let title_color = if summary.has_failures() || summary.cancelled {
-            warning
+        let title_color = if is_clean_success { success } else { warning };
+        let status_icon = if is_clean_success {
+            SharedIconName::Check
         } else {
-            success
+            SharedIconName::TriangleAlert
         };
 
         let mut card = v_flex()
@@ -2620,19 +2693,29 @@ impl ImportSession {
             .gap_2()
             .rounded(radius)
             .bg(surface)
-            .border_1()
-            .border_color(border)
+            .border(BORDER_WIDTH)
+            .border_color(title_color.opacity(0.45))
             .child(
                 h_flex()
                     .w_full()
                     .items_center()
                     .justify_between()
                     .child(
-                        div()
-                            .text_xs()
-                            .font_semibold()
-                            .text_color(title_color)
-                            .child(title),
+                        h_flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(
+                                Icon::new(status_icon)
+                                    .size(px(14.))
+                                    .text_color(title_color),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_semibold()
+                                    .text_color(title_color)
+                                    .child(title),
+                            ),
                     )
                     .child(
                         Button::new("import-dismiss-results")
@@ -2676,7 +2759,7 @@ impl ImportSession {
                     .w_full()
                     .pt_2()
                     .gap_1p5()
-                    .border_t_1()
+                    .border_t(BORDER_WIDTH)
                     .border_color(border)
                     .child(
                         div()
@@ -2810,7 +2893,7 @@ impl ImportSession {
                         .gap_3()
                         .items_center()
                         .bg(warning.opacity(0.12))
-                        .border_t_1()
+                        .border_t(BORDER_WIDTH)
                         .border_color(warning.opacity(0.35))
                         .child(
                             Icon::new(SharedIconName::TriangleAlert)
@@ -2852,7 +2935,7 @@ impl ImportSession {
                     .px_4()
                     .py_2()
                     .gap_3()
-                    .border_t_1()
+                    .border_t(BORDER_WIDTH)
                     .border_color(border)
                     .child(
                         v_flex()
@@ -2947,7 +3030,7 @@ impl ImportSession {
             .py_2()
             .gap_1p5()
             .bg(theme.popover)
-            .border_t_1()
+            .border_t(BORDER_WIDTH)
             .border_color(border)
             .child(
                 h_flex()

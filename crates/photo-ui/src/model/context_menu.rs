@@ -20,6 +20,8 @@ pub enum ContextMenuAction {
     /// 识别命中/选中的照片（作用域 = AppState::mark_indices()：多选时整批，与键盘 R 同口径）
     Recognize,
     MoveToTrash,
+    /// 删除预览画布上右键命中的单个识别主体框（`SubjectSummary.index`；`Ctrl+Z` 可撤销）
+    DeleteSubject(u32),
 }
 
 /// 一个菜单项

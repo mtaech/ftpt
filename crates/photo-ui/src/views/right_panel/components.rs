@@ -9,10 +9,13 @@ use gpui_kit::{
     AnyElement, App, ClickEvent, Div, Hsla, IntoElement, ScrollHandle, SharedString,
     TestSupportExt as _, Window, div, prelude::*, px,
 };
+use photo_domain::{CaptureMeta, Flag};
 
+use crate::state::AppState;
+use crate::theme::{BORDER_WIDTH, semantic_colors};
 use crate::views::scroll_area::scroll_area_v;
 
-/// 右栏统一发丝边框宽度（0.5px）。
+/// 右栏统一发丝边框宽度（0.5px，与全局 `theme::BORDER_WIDTH` 同源）。
 pub const RP_BORDER_WIDTH: f32 = 0.5;
 
 /// 分段控制器内部选中滑块圆角（外框 `theme.radius = 4px` 内缩 `1px` 几何内角，仅此处集中定义）。
@@ -382,35 +385,133 @@ pub fn rp_empty_state<S: Into<SharedString>>(
         .when_some(action, |col, btn| col.child(btn))
 }
 
-/// 多选态顶部上下文提示条（`selected_count > 1` 时供信息/调整面板 `sticky_top` 使用）。
-pub fn rp_multi_select_banner(selected_count: usize, cx: &App) -> AnyElement {
-    let theme = cx.theme();
+/// 多选汇总数据（纯逻辑，供多选提示条与单测复用）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MultiSelectSummary {
+    pub count: usize,
+    pub picks: usize,
+    pub rejects: usize,
+    pub unflagged: usize,
+    pub total_bytes: u64,
+}
 
-    h_flex()
+/// 统计当前选中集的张数、旗标分布与总字节数。
+pub fn summarize_selection(items: &[CaptureMeta], selected_indices: &[usize]) -> MultiSelectSummary {
+    let mut picks = 0usize;
+    let mut rejects = 0usize;
+    let mut unflagged = 0usize;
+    let mut total_bytes = 0u64;
+    for &idx in selected_indices {
+        let Some(meta) = items.get(idx) else {
+            continue;
+        };
+        match meta.flag {
+            Some(Flag::Pick) => picks += 1,
+            Some(Flag::Reject) => rejects += 1,
+            None => unflagged += 1,
+        }
+        total_bytes = total_bytes.saturating_add(meta.file_size.unwrap_or(0));
+    }
+    MultiSelectSummary {
+        count: selected_indices.len(),
+        picks,
+        rejects,
+        unflagged,
+        total_bytes,
+    }
+}
+
+/// 紧凑体积格式化（KB / MB / GB，零中点）。
+fn format_compact_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    let b = bytes as f64;
+    if b >= KB * KB * KB {
+        format!("{:.2} GB", b / (KB * KB * KB))
+    } else if b >= KB * KB {
+        format!("{:.1} MB", b / (KB * KB))
+    } else if b >= KB {
+        format!("{:.0} KB", b / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+/// 多选态顶部上下文提示条（`selected_indices.len() > 1` 时供信息/调整面板 `sticky_top` 使用）。
+///
+/// 保留精确 ElementId `rp-multi-select-banner`，提供张数、总大小与入选/淘汰/未标统计（240–480px 零溢出）。
+pub fn rp_multi_select_banner(state: &AppState, cx: &App) -> AnyElement {
+    let theme = cx.theme();
+    let sem = semantic_colors(cx);
+    let summary = summarize_selection(&state.items, &state.selected_indices);
+    let size_text = format_compact_bytes(summary.total_bytes);
+    let mono = theme.mono_font_family.clone();
+
+    v_flex()
         .id("rp-multi-select-banner")
         .test_support()
         .w_full()
-        .items_center()
-        .justify_between()
-        .gap_1p5()
+        .gap_1()
         .px_2()
-        .py_1()
+        .py_1p5()
         .rounded(theme.radius)
         .bg(theme.selection)
-        .border(px(RP_BORDER_WIDTH))
-        .border_color(theme.border.opacity(0.6))
+        .border(BORDER_WIDTH)
+        .border_color(theme.primary.opacity(0.42))
         .child(
-            div()
-                .text_xs()
-                .font_medium()
-                .text_color(theme.foreground)
-                .child(format!("已选 {selected_count} 张")),
+            h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap_1p5()
+                .child(
+                    div()
+                        .min_w(px(0.))
+                        .truncate()
+                        .text_xs()
+                        .font_semibold()
+                        .text_color(theme.foreground)
+                        .child(format!("已选 {} 张", summary.count)),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .font_family(mono.clone())
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(size_text),
+                ),
         )
         .child(
-            div()
+            h_flex()
+                .w_full()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
                 .text_xs()
-                .text_color(theme.muted_foreground)
-                .child("编辑应用于全部"),
+                .when(summary.picks > 0, |row| {
+                    row.child(
+                        div()
+                            .font_family(mono.clone())
+                            .text_color(sem.pick)
+                            .child(format!("入选 {}", summary.picks)),
+                    )
+                })
+                .when(summary.rejects > 0, |row| {
+                    row.child(
+                        div()
+                            .font_family(mono.clone())
+                            .text_color(sem.reject)
+                            .child(format!("淘汰 {}", summary.rejects)),
+                    )
+                })
+                .when(summary.unflagged > 0, |row| {
+                    row.child(
+                        div()
+                            .font_family(mono)
+                            .text_color(theme.muted_foreground)
+                            .child(format!("未标 {}", summary.unflagged)),
+                    )
+                }),
         )
         .into_any_element()
 }
@@ -433,7 +534,7 @@ pub fn rp_keyword_chips(keywords: &[String], cx: &App) -> Div {
                 .py(px(1.))
                 .rounded(radius)
                 .bg(bg)
-                .border(px(RP_BORDER_WIDTH))
+                .border(BORDER_WIDTH)
                 .border_color(border)
                 .text_xs()
                 .text_color(fg)
@@ -454,10 +555,70 @@ pub fn rp_mono_badge(
         .py(px(1.))
         .rounded(theme.radius)
         .bg(theme.muted.opacity(0.5))
-        .border(px(RP_BORDER_WIDTH))
+        .border(BORDER_WIDTH)
         .border_color(theme.border.opacity(0.6))
         .font_family(theme.mono_font_family.clone())
         .text_xs()
         .text_color(text_color.unwrap_or(theme.muted_foreground))
         .child(text.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{format_compact_bytes, summarize_selection};
+    use photo_domain::{CaptureMeta, ColorLabel, Flag, Rating};
+
+    fn stub_meta(index: usize, flag: Option<Flag>, size: Option<u64>) -> CaptureMeta {
+        CaptureMeta {
+            index,
+            base_name: format!("IMG_{index}"),
+            primary_path: format!("/tmp/IMG_{index}.jpg"),
+            primary_format: "JPEG".to_string(),
+            file_size: size,
+            date_taken: None,
+            extensions: vec![],
+            camera_make: None,
+            camera_model: None,
+            lens: None,
+            exposure_time: None,
+            f_number: None,
+            iso: None,
+            focal_length: None,
+            image_width: None,
+            image_height: None,
+            gps_lat: None,
+            gps_lon: None,
+            focus_point: None,
+            rating: Rating::None,
+            color_label: ColorLabel::None,
+            flag,
+            keywords: vec![],
+            taxon_name: None,
+            taxon_confidence: None,
+            taxon_gap: None,
+            recognition_status: None,
+            taxon_bbox: None,
+            subjects: vec![],
+            failure_stage: None,
+            candidates: vec![],
+            has_adjustments: false,
+        }
+    }
+
+    #[test]
+    fn test_summarize_selection_counts_flags_and_bytes() {
+        let items = vec![
+            stub_meta(0, Some(Flag::Pick), Some(10 * 1024 * 1024)),
+            stub_meta(1, Some(Flag::Reject), Some(5 * 1024 * 1024)),
+            stub_meta(2, None, Some(2 * 1024 * 1024)),
+            stub_meta(3, Some(Flag::Pick), None),
+        ];
+        let s = summarize_selection(&items, &[0, 1, 2, 3]);
+        assert_eq!(s.count, 4);
+        assert_eq!(s.picks, 2);
+        assert_eq!(s.rejects, 1);
+        assert_eq!(s.unflagged, 1);
+        assert_eq!(s.total_bytes, 17 * 1024 * 1024);
+        assert_eq!(format_compact_bytes(s.total_bytes), "17.0 MB");
+    }
 }

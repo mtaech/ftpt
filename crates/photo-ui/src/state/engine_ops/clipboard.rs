@@ -1,4 +1,4 @@
-//! 系统剪贴板写入（文本路径 + 源文件原字节 / RGBA 回退）。
+//! 系统剪贴板写入（文本路径 + 常规图原字节 / RAW 内嵌 JPG + RGBA 回退）。
 
 use gpui_kit::{App, Entity};
 use photo_domain::{ImageFormat, SourceFile};
@@ -34,13 +34,26 @@ pub fn copy_text_to_system_clipboard(text: &str) -> Result<(), String> {
 
 /// 剪贴板写入结果（只用于状态栏文案）。
 enum ClipboardWriteOutcome {
-    /// 源文件原字节 + 文件路径（快路径），MIME 是它自己的
+    /// 常规图源文件原字节 + 文件路径（快路径）
     RawFile(&'static str),
+    /// RAW 提取的内嵌 JPG 原字节（无 `.RW2` 文件 URI，零解码）
+    RawEmbeddedJpeg {
+        dims: Option<(u32, u32)>,
+        bytes: usize,
+    },
+    /// RAW 无内嵌 JPG 时回退预览 JPG 字节
+    RawPreviewJpeg {
+        dims: Option<(u32, u32)>,
+        bytes: usize,
+    },
     /// 回退路径：解码成 RGBA 后由 arboard 编码 PNG
     Png { w: u32, h: u32, mb: f64 },
 }
 
-/// 复制图片到系统剪贴板（优先源文件原字节，RAW/异常回退全尺寸 RGBA）。
+/// 复制图片到系统剪贴板：
+/// - 常规图：优先源文件原字节 + 文件路径（Wayland 不可用时自动回退 X11/Xwayland，支持 INCR 大图与懒转 PNG）；
+/// - RAW：优先提取相机内嵌 JPG 字节写入剪贴板（不挂 RAW 文件 URI）；无内嵌时回退 2560px 预览 JPG；
+/// - 非 Linux 或强制旧路径时回退 `arboard` RGBA→PNG。
 pub fn copy_image_to_clipboard(
     state_entity: Entity<AppState>,
     manager: ImageManager,
@@ -64,20 +77,55 @@ pub fn copy_image_to_clipboard(
         let copied = async_cx
             .background_executor()
             .spawn(async move {
-                if !crate::state::clipboard_file::legacy_png_forced()
-                    && let Some(mime) = crate::state::clipboard_file::image_mime_for(&source.format)
-                {
-                    match crate::state::clipboard_file::copy_file_as_image(&source.path, mime) {
-                        Ok(()) => {
-                            return Ok::<ClipboardWriteOutcome, String>(
-                                ClipboardWriteOutcome::RawFile(mime),
-                            );
+                if !crate::state::clipboard_file::legacy_png_forced() {
+                    if let Some(mime) = crate::state::clipboard_file::image_mime_for(&source.format)
+                    {
+                        match crate::state::clipboard_file::copy_file_as_image(&source.path, mime) {
+                            Ok(()) => {
+                                return Ok::<ClipboardWriteOutcome, String>(
+                                    ClipboardWriteOutcome::RawFile(mime),
+                                );
+                            }
+                            Err(err) => {
+                                tracing::warn!("原字节挂剪贴板失败，回退解码 PNG：{err}");
+                            }
                         }
-                        Err(err) => {
-                            tracing::warn!("原字节挂剪贴板失败，回退解码 PNG：{err}");
+                    } else if matches!(source.format, ImageFormat::Raw(_)) {
+                        match extract_raw_jpeg_for_clipboard(&source.path) {
+                            Ok((jpeg_bytes, is_embedded)) => {
+                                let dims = photo_engine::thumbnail::jpeg_dimensions(&jpeg_bytes);
+                                let byte_len = jpeg_bytes.len();
+                                match crate::state::clipboard_file::copy_image_bytes(
+                                    jpeg_bytes,
+                                    "image/jpeg",
+                                ) {
+                                    Ok(()) => {
+                                        return Ok(if is_embedded {
+                                            ClipboardWriteOutcome::RawEmbeddedJpeg {
+                                                dims,
+                                                bytes: byte_len,
+                                            }
+                                        } else {
+                                            ClipboardWriteOutcome::RawPreviewJpeg {
+                                                dims,
+                                                bytes: byte_len,
+                                            }
+                                        });
+                                    }
+                                    Err(err) => {
+                                        tracing::warn!(
+                                            "RAW 内嵌 JPG 挂剪贴板失败，回退解码 PNG：{err}"
+                                        );
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                tracing::warn!("提取 RAW 内嵌/预览 JPG 失败，回退全尺寸：{err}");
+                            }
                         }
                     }
                 }
+
                 let (w, h, rgba) = decode_full_rgba(&manager, &source)?;
                 let mb = rgba.len() as f64 / (1024.0 * 1024.0);
                 write_image_to_system_clipboard(w, h, rgba)?;
@@ -91,6 +139,22 @@ pub fn copy_image_to_clipboard(
                     Ok(ClipboardWriteOutcome::RawFile(mime)) => state.set_status_message(format!(
                         "已复制 {name}（{mime} 原文件 + 文件路径，未重编码）"
                     )),
+                    Ok(ClipboardWriteOutcome::RawEmbeddedJpeg { dims, bytes }) => {
+                        let kb = bytes as f64 / 1024.0;
+                        let detail = match dims {
+                            Some((w, h)) => format!("内嵌 JPG，{w}×{h}，{kb:.0} KB"),
+                            None => format!("内嵌 JPG，{kb:.0} KB"),
+                        };
+                        state.set_status_message(format!("已复制 {name}（{detail}）"));
+                    }
+                    Ok(ClipboardWriteOutcome::RawPreviewJpeg { dims, bytes }) => {
+                        let kb = bytes as f64 / 1024.0;
+                        let detail = match dims {
+                            Some((w, h)) => format!("RAW 预览 JPG，{w}×{h}，{kb:.0} KB"),
+                            None => format!("RAW 预览 JPG，{kb:.0} KB"),
+                        };
+                        state.set_status_message(format!("已复制 {name}（{detail}）"));
+                    }
                     Ok(ClipboardWriteOutcome::Png { w, h, mb }) => state.set_status_message(format!(
                         "已复制图片到剪贴板：{name}（{w}×{h}，RGBA {mb:.1} MB）"
                     )),
@@ -101,6 +165,17 @@ pub fn copy_image_to_clipboard(
         });
     })
     .detach();
+}
+
+/// 为 RAW 提取待复制的 JPEG 字节：优先直接取相机内嵌 JPG（`true`），
+/// 若容器无内嵌 JPEG 则回退 FlashRaw 2560px 预览 JPG（`false`）。
+fn extract_raw_jpeg_for_clipboard(path: &std::path::Path) -> Result<(Vec<u8>, bool), String> {
+    if let Ok(embedded) = photo_engine::thumbnail::extract_raw_embedded_jpeg(path) {
+        return Ok((embedded, true));
+    }
+    let preview = photo_engine::thumbnail::decode_raw_preview(path, 2560)
+        .map_err(|e| format!("解码 RAW 预览失败：{e}"))?;
+    Ok((preview, false))
 }
 
 /// 把 RGBA8 像素写进系统剪贴板。
@@ -116,7 +191,9 @@ fn write_image_to_system_clipboard(width: u32, height: u32, rgba: Vec<u8>) -> Re
     })
 }
 
-/// 取全尺寸 RGBA：返回（宽、高、RGBA8 字节）。
+/// 取待写入 `arboard` 的 RGBA8 像素（回退路径用）：
+/// - RAW：优先解相机内嵌 JPG（按 EXIF Orientation 旋正），避免 44MP 爆内存/超限；无内嵌再退预览图。
+/// - 常规图：优先解码原文件（按 EXIF Orientation 旋正），失败回退母版。
 fn decode_full_rgba(
     manager: &ImageManager,
     source: &SourceFile,
@@ -124,9 +201,17 @@ fn decode_full_rgba(
     let is_raw = matches!(source.format, ImageFormat::Raw(_));
     let mut errors: Vec<String> = Vec::new();
 
-    if !is_raw {
+    if is_raw {
+        match extract_raw_jpeg_for_clipboard(&source.path) {
+            Ok((jpeg_bytes, _)) => match decode_rgba_oriented(&jpeg_bytes) {
+                Ok(v) => return Ok(v),
+                Err(e) => errors.push(format!("RAW 内嵌/预览 JPG 解码失败：{e}")),
+            },
+            Err(e) => errors.push(e),
+        }
+    } else {
         match std::fs::read(&source.path) {
-            Ok(bytes) => match decode_rgba(&bytes) {
+            Ok(bytes) => match decode_rgba_oriented(&bytes) {
                 Ok(v) => return Ok(v),
                 Err(e) => errors.push(format!("原文件解码失败：{e}")),
             },
@@ -135,7 +220,7 @@ fn decode_full_rgba(
     }
 
     match manager.load_full_image(source, None) {
-        Ok(img) => match decode_rgba(&img.bytes) {
+        Ok(img) => match decode_rgba_oriented(&img.bytes) {
             Ok(v) => return Ok(v),
             Err(e) => errors.push(format!("全尺寸母版解码失败：{e}")),
         },
@@ -145,11 +230,21 @@ fn decode_full_rgba(
     Err(errors.join("；"))
 }
 
-fn decode_rgba(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
-    let img = image::load_from_memory(bytes)
-        .map_err(|e| e.to_string())?
-        .to_rgba8();
-    Ok((img.width(), img.height(), img.into_raw()))
+/// 解码内存图片字节为 RGBA8，并应用 EXIF Orientation 旋正（防止竖拍图粘贴后倒置）。
+fn decode_rgba_oriented(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+    use image::ImageDecoder;
+    use image::metadata::Orientation;
+    use std::io::Cursor;
+
+    let reader = image::ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| e.to_string())?;
+    let mut decoder = reader.into_decoder().map_err(|e| e.to_string())?;
+    let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+    let mut img = image::DynamicImage::from_decoder(decoder).map_err(|e| e.to_string())?;
+    img.apply_orientation(orientation);
+    let rgba = img.to_rgba8();
+    Ok((rgba.width(), rgba.height(), rgba.into_raw()))
 }
 
 #[cfg(test)]

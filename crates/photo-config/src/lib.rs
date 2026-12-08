@@ -22,7 +22,7 @@ pub enum Theme {
     Dark,
 }
 
-/// 观片背景灰度（网格 / 导入 / 单图 / 幻灯片背后的画布底色）。
+/// 画布背景灰度（网格 / 导入 / 单图 / 幻灯片背后的画布底色）。
 /// 默认跟随当前明暗主题（浅色模式柔和浅灰、深色模式柔和深灰）；
 /// 需要校色或看高光时可手动切换四档固定中性灰：纯黑看高光、中灰看亮部层次、18% 灰看整体曝光。
 #[cfg_attr(feature = "specta", derive(specta::Type))]
@@ -231,7 +231,7 @@ pub struct AppConfig {
     pub remember_browse_position: bool,
     pub browse_positions: Vec<BrowsePosition>,
     pub theme: Theme,
-    /// Material You 主题 seed 色（`#RRGGBB`）。None = 用默认墨黑 seed `#111111`。
+    /// 主题强调色 seed（`#RRGGBB`）。None = 用默认林苔绿 seed `#4e7a5b`。
     /// 读入/保存时统一归一为小写带 `#` 的六位十六进制；非法值归一为 None。
     #[serde(default)]
     pub accent_color: Option<String>,
@@ -294,7 +294,7 @@ pub struct AppConfig {
     /// 网格堆叠模式（默认 None = 不堆叠；旧配置无此字段时回退默认）。
     #[serde(default)]
     pub stack_mode: StackMode,
-    /// 观片背景灰度（网格 / 导入 / 单图 / 幻灯片的画布底色）。默认跟随当前明暗主题；
+    /// 画布背景灰度（网格 / 导入 / 单图 / 幻灯片的画布底色）。默认跟随当前明暗主题；
     /// 旧配置无此字段时回退默认（serde 静默忽略缺键）。
     #[serde(default)]
     pub viewing_background: ViewingBackground,
@@ -558,8 +558,8 @@ pub fn normalize_accent_hex(input: &str) -> Option<String> {
     Some(format!("#{}", body.to_ascii_lowercase()))
 }
 
-/// 默认 seed：近黑。色相无关、chroma ≈ 0，生成"墨白"单色 accent。
-pub const DEFAULT_ACCENT_HEX: &str = "#111111";
+/// 默认 seed：林苔绿（Moss `#4e7a5b`），与 UI 双区色彩系统默认预设保持一致。
+pub const DEFAULT_ACCENT_HEX: &str = "#4e7a5b";
 
 /// 配置目录（config.toml 与 logs/ 都在这里）。
 ///

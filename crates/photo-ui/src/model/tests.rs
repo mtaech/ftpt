@@ -615,23 +615,24 @@ fn test_region_hint_text_mentions_shift_and_active_mode() {
 
 #[test]
 fn test_region_escape_action_priority() {
-    // 拖拽中优先取消拖拽；只剩框时清框；都没有则不吃 Esc
-    assert_eq!(
-        crate::model::region::region_escape_action(true, true),
-        crate::model::region::RegionEscape::CancelDrag
-    );
-    assert_eq!(
-        crate::model::region::region_escape_action(true, false),
-        crate::model::region::RegionEscape::CancelDrag
-    );
-    assert_eq!(
-        crate::model::region::region_escape_action(false, true),
-        crate::model::region::RegionEscape::ClearBox
-    );
-    assert_eq!(
-        crate::model::region::region_escape_action(false, false),
-        crate::model::region::RegionEscape::None
-    );
+    use crate::model::region::{RegionEscape, is_region_result_current, region_escape_action};
+    // 拖拽中优先取消拖拽（无论是否有框、是否开启框选模式）
+    assert_eq!(region_escape_action(true, true, true), RegionEscape::CancelDrag);
+    assert_eq!(region_escape_action(true, true, false), RegionEscape::CancelDrag);
+    assert_eq!(region_escape_action(true, false, true), RegionEscape::CancelDrag);
+    assert_eq!(region_escape_action(true, false, false), RegionEscape::CancelDrag);
+    // 已有框（或在途框选识别）时清框，不直接退出框选模式
+    assert_eq!(region_escape_action(false, true, true), RegionEscape::ClearBox);
+    assert_eq!(region_escape_action(false, true, false), RegionEscape::ClearBox);
+    // 仅开启框选模式且无框时退出框选模式
+    assert_eq!(region_escape_action(false, false, true), RegionEscape::ExitMode);
+    // 全无时交由下游 Esc 链处理
+    assert_eq!(region_escape_action(false, false, false), RegionEscape::None);
+
+    // 在途框选识别世代守卫
+    assert!(is_region_result_current(3, 3, 7, 7));
+    assert!(!is_region_result_current(3, 4, 7, 7));
+    assert!(!is_region_result_current(3, 3, 7, 8));
 }
 
 #[test]

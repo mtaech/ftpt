@@ -45,9 +45,11 @@ actions!(
         ToggleFocus,
         ToggleClipping,
         ToggleRegionSelect,
-        // 观片人机工程（Z = 主体框放大居中；L = 熄灯模式）
+        // 预览显示人机工程（Z = 主体框放大居中；L = 熄灯模式；Ctrl+F = 聚焦检索；C = 双图对比）
         CenterSubject,
         ToggleLightsOut,
+        FocusSearch,
+        ToggleCompare,
         // 调整参数的复制 / 粘贴（Ctrl+Shift+C / Ctrl+Shift+V；不用系统剪贴板）
         CopyAdjustments,
         PasteAdjustments,

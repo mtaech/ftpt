@@ -19,11 +19,13 @@
 use std::path::Path;
 use std::time::Duration;
 
+use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AppContext as _, Bounds, Point, WindowBounds, WindowOptions, px, size};
 use photo_domain::BBox;
 
-use photo_ui::actions::{RecognizeAllUnrecognized, Rescan, ToggleRegionSelect};
-use photo_ui::state::AppState;
+use photo_ui::actions::{Escape, RecognizeAllUnrecognized, Rescan, ToggleRegionSelect, Undo};
+use photo_ui::model::context_menu::ContextMenuAction;
+use photo_ui::state::{AppState, ViewMode};
 use photo_ui::state::engine_ops::start_region_recognition;
 
 const PHOTOS: usize = 2;
@@ -46,6 +48,65 @@ async fn pump(async_cx: &mut gpui_kit::AsyncApp, ms: u64) {
         .background_executor()
         .timer(Duration::from_millis(ms))
         .await;
+}
+
+fn has_box(
+    async_cx: &mut gpui_kit::AsyncApp,
+    handle: gpui_kit::AnyWindowHandle,
+    id: &str,
+) -> bool {
+    async_cx.update(|cx| {
+        handle
+            .update(cx, |_view, window, cx| {
+                window.render_frame(cx);
+                let b = window.find(id.to_string()).bounds();
+                f32::from(b.size.width) > 1.0 && f32::from(b.size.height) > 1.0
+            })
+            .unwrap_or(false)
+    })
+}
+
+fn click_id(async_cx: &mut gpui_kit::AsyncApp, handle: gpui_kit::AnyWindowHandle, id: &str) {
+    async_cx.update(|cx| {
+        let _ = handle.update(cx, |_view, window, cx| {
+            window.render_frame(cx);
+            window.click(id.to_string(), cx);
+            window.render_frame(cx);
+        });
+    });
+}
+
+fn right_click_id(async_cx: &mut gpui_kit::AsyncApp, handle: gpui_kit::AnyWindowHandle, id: &str) {
+    async_cx.update(|cx| {
+        let _ = handle.update(cx, |_view, window, cx| {
+            window.render_frame(cx);
+            let b = window.find(id.to_string()).bounds();
+            let pos = Point {
+                x: b.origin.x + b.size.width * 0.5,
+                y: b.origin.y + b.size.height * 0.5,
+            };
+            window.dispatch_event(
+                gpui_kit::PlatformInput::MouseDown(gpui_kit::MouseDownEvent {
+                    button: gpui_kit::MouseButton::Right,
+                    position: pos,
+                    modifiers: Default::default(),
+                    click_count: 1,
+                    first_mouse: false,
+                }),
+                cx,
+            );
+            window.dispatch_event(
+                gpui_kit::PlatformInput::MouseUp(gpui_kit::MouseUpEvent {
+                    button: gpui_kit::MouseButton::Right,
+                    position: pos,
+                    modifiers: Default::default(),
+                    click_count: 1,
+                }),
+                cx,
+            );
+            window.render_frame(cx);
+        });
+    });
 }
 
 /// 1600x1200 的基线 JPEG（带色阶，便于人眼分辨；尺寸够大让单张推理不至于瞬时完成）
@@ -169,11 +230,15 @@ fn main() {
 
                 // ── 3) 第一次框选（冷启动：装配 + 识别）→ 首次建立结论 ──
                 let t_first = std::time::Instant::now();
+                let first_bbox = BBox::new(0.15, 0.15, 0.65, 0.75);
                 async_cx.update(|cx| {
+                    task_state.update(cx, |s, _| {
+                        s.region_bbox = Some(first_bbox);
+                    });
                     start_region_recognition(
                         task_state.clone(),
                         path.clone(),
-                        BBox::new(0.15, 0.15, 0.65, 0.75),
+                        first_bbox,
                         cx,
                     );
                 });
@@ -198,6 +263,10 @@ fn main() {
                 check!(
                     format!("第一次框选在 40s 内完成并建立结论（{after_first} 个主体）[状态栏: {status_msg:?}]"),
                     finished && after_first == 1
+                );
+                check!(
+                    "框选识别完成后自动收起临时橙色框选叠加层（region_bbox == None）",
+                    read_state!(|s: &AppState| s.region_bbox.is_none())
                 );
 
                 // ── 4) 常驻缓存：槽位已装配并保持 ──
@@ -448,6 +517,161 @@ fn main() {
                 check!(
                     format!("存量坏数据重扫后仍显示物种（{reload_name:?} / {reload_conf:?}）"),
                     reload_name.as_deref() == Some("Padda oryzivora")
+                );
+
+                // ── 11) 框选取消与画布主体删除回归（#69 用户报「框选识图没法取消已画的框」）──
+                async_cx.update(|cx| {
+                    task_state.update(cx, |s, cx| {
+                        s.select_single(0);
+                        s.view_mode = ViewMode::Preview;
+                        s.show_bbox = true;
+                        s.region_select = true;
+                        s.region_bbox = Some(BBox::new(0.15, 0.15, 0.65, 0.65));
+                        cx.notify();
+                    });
+                });
+                pump(async_cx, 200).await;
+                check!(
+                    "已画框时渲染 preview-region-bbox 与右上角取消按钮 preview-region-bbox-cancel",
+                    has_box(async_cx, handle, "preview-region-bbox")
+                        && has_box(async_cx, handle, "preview-region-bbox-cancel")
+                        && has_box(async_cx, handle, "preview-region-clear")
+                );
+
+                // 11a) 点击框右上角 × 清除已画框（保持预览与框选模式）
+                click_id(async_cx, handle, "preview-region-bbox-cancel");
+                pump(async_cx, 100).await;
+                check!(
+                    "点击框右上角 × 立即清除 region_bbox 且停留在预览/框选态",
+                    read_state!(|s: &AppState| s.region_bbox.is_none()
+                        && s.region_select
+                        && s.view_mode == ViewMode::Preview)
+                );
+
+                // 11b) 画布右键清除已画框，且不弹右键菜单
+                async_cx.update(|cx| {
+                    task_state.update(cx, |s, cx| {
+                        s.region_bbox = Some(BBox::new(0.2, 0.2, 0.6, 0.6));
+                        cx.notify();
+                    });
+                });
+                pump(async_cx, 100).await;
+                right_click_id(async_cx, handle, "photo-preview-viewport");
+                pump(async_cx, 100).await;
+                check!(
+                    "预览画布右键立即清除已画框且不打开右键菜单",
+                    read_state!(|s: &AppState| s.region_bbox.is_none()
+                        && s.context_menu.is_none()
+                        && s.view_mode == ViewMode::Preview)
+                );
+
+                // 11c) Esc 三级取消链：清框 -> 退出框选模式 -> 退出预览回网格
+                async_cx.update(|cx| {
+                    task_state.update(cx, |s, cx| {
+                        s.region_select = true;
+                        s.region_bbox = Some(BBox::new(0.2, 0.2, 0.6, 0.6));
+                        cx.notify();
+                    });
+                });
+                pump(async_cx, 80).await;
+                fire(async_cx, handle, Box::new(Escape));
+                pump(async_cx, 80).await;
+                check!(
+                    "Esc 第 1 下清除已画框、保持框选模式与预览视图",
+                    read_state!(|s: &AppState| s.region_bbox.is_none()
+                        && s.region_select
+                        && s.view_mode == ViewMode::Preview)
+                );
+                fire(async_cx, handle, Box::new(Escape));
+                pump(async_cx, 80).await;
+                check!(
+                    "Esc 第 2 下退出框选模式、仍停留在预览视图",
+                    read_state!(|s: &AppState| !s.region_select && s.view_mode == ViewMode::Preview)
+                );
+                fire(async_cx, handle, Box::new(Escape));
+                pump(async_cx, 80).await;
+                check!(
+                    "Esc 第 3 下从预览返回网格",
+                    read_state!(|s: &AppState| s.view_mode == ViewMode::Grid)
+                );
+
+                // 11d) 在途框选识别期间点击胶囊「取消」：立即清框 + 世代守卫丢弃迟到结果
+                let before_cancel = read_state!(|s: &AppState| s.items[0].subjects.len());
+                let cancel_bbox = BBox::new(0.12, 0.12, 0.48, 0.48);
+                async_cx.update(|cx| {
+                    task_state.update(cx, |s, cx| {
+                        s.view_mode = ViewMode::Preview;
+                        s.region_select = true;
+                        s.region_bbox = Some(cancel_bbox);
+                        cx.notify();
+                    });
+                    start_region_recognition(
+                        task_state.clone(),
+                        path.clone(),
+                        cancel_bbox,
+                        cx,
+                    );
+                });
+                let cancel_btn_visible = has_box(async_cx, handle, "preview-region-cancel");
+                click_id(async_cx, handle, "preview-region-cancel");
+                pump(async_cx, 100).await;
+                let cleared_immediately = read_state!(|s: &AppState| {
+                    !s.region_recognizing && s.region_bbox.is_none()
+                });
+                // 等后台推理收尾，确认世代号守卫丢弃了被取消的迟到结果
+                pump(async_cx, 1800).await;
+                let after_cancel = read_state!(|s: &AppState| s.items[0].subjects.len());
+                check!(
+                    format!("在途框选识别可立即点击取消且迟到结果被丢弃（主体数 {before_cancel} → {after_cancel}）"),
+                    cancel_btn_visible && cleared_immediately && after_cancel == before_cancel
+                );
+
+                // 11e) 画布已落库主体框直接点 `×` 删除（Ctrl+Z 可撤销）+ 主体右键菜单
+                async_cx.update(|cx| {
+                    task_state.update(cx, |s, cx| {
+                        s.region_select = false;
+                        s.show_bbox = true;
+                        s.selected_subject_index = Some(0);
+                        cx.notify();
+                    });
+                });
+                pump(async_cx, 120).await;
+                let has_del_btn = has_box(async_cx, handle, "preview-subject-delete-0");
+                click_id(async_cx, handle, "preview-subject-delete-0");
+                pump(async_cx, 120).await;
+                let after_del = read_state!(|s: &AppState| s.items[0].subjects.len());
+                fire(async_cx, handle, Box::new(Undo));
+                pump(async_cx, 120).await;
+                let after_undo = read_state!(|s: &AppState| s.items[0].subjects.len());
+                check!(
+                    format!("选中主体框画布点 × 直接删除并可 Ctrl+Z 撤销（{before_cancel} → {after_del} → {after_undo}）"),
+                    has_del_btn && after_del + 1 == before_cancel && after_undo == before_cancel
+                );
+
+                let (subj_menu_len, first_is_del) = async_cx.update(|cx| {
+                    task_state.update(cx, |s, cx| {
+                        let p = s.items[0].primary_path.clone();
+                        s.open_subject_context_menu(200.0, 200.0, p, 0, cx);
+                        let res = s
+                            .context_menu
+                            .as_ref()
+                            .map(|m| {
+                                (
+                                    m.items.len(),
+                                    matches!(
+                                        m.items.first().map(|i| &i.action),
+                                        Some(ContextMenuAction::DeleteSubject(0))
+                                    ),
+                                )
+                            })
+                            .unwrap_or((0, false));
+                        s.context_menu = None;
+                        res
+                    })
+                });
+                check!(
+                    format!("右键主体框菜单置顶「删除主体框」（条目数 {subj_menu_len} == 11）"),
+                    subj_menu_len == 11 && first_is_del
                 );
 
                 // ── 6) 识别器空闲自动卸载（#17）──

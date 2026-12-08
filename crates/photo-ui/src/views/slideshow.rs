@@ -1,29 +1,29 @@
 //! 幻灯片视图组件（对应 §3.3、§5.3 与 §5.6）。
 //!
-//! - 全屏单图展示，纯净暗底
-//! - 自动播放（3s 间隔），空格键暂停/继续
-//! - ← / → 切张并重置计时
-//! - 1–5 星评分仅作用于当前展示张
-//! - Esc / G 返回来源视图
+//! - 全屏单图展示，Zone A 校准中性画布
+//! - 极简悬浮控制条（0.5px 发丝边框、零模糊、零中点 `·`、斜体拉丁学名、>=12px 字号）
+//! - 自动播放（3s 间隔），空格键暂停/继续；← / → 切张；Esc / G 返回来源视图
 
-use gpui_kit::component::{
-    ActiveTheme as _, IconName, Sizable as _, StyledExt as _,
-    button::{Button, ButtonVariants as _},
-    h_flex,
-};
-use gpui_kit::{Context, IntoElement, Window, div, img, prelude::*, px};
+use gpui_kit::assets::IconName;
+use gpui_kit::component::{ActiveTheme as _, Icon, StyledExt as _, h_flex, tooltip::Tooltip};
+use gpui_kit::{Context, Hsla, IntoElement, Window, div, img, prelude::*, px};
+use photo_domain::{Flag, RecognitionStatus};
 
 use crate::actions::{Escape, Next, Prev, TogglePlay};
 use crate::image::source_file_of;
 use crate::state::AppState;
 use crate::state::engine_ops::load_preview_image;
+use crate::theme::{
+    BORDER_WIDTH, lights_out_floating, semantic_colors, viewing_canvas_style_for,
+};
 
 pub fn render_slideshow(
     state: &mut AppState,
     _window: &mut Window,
     cx: &mut Context<AppState>,
 ) -> impl IntoElement + use<> {
-    let canvas = crate::theme::viewing_canvas_style(state.app_config.viewing_background, cx);
+    let lights_out = state.lights_out;
+    let canvas = viewing_canvas_style_for(state.app_config.viewing_background, lights_out, cx);
     let total_count = state.display_order.len();
     if total_count == 0 {
         return div()
@@ -85,11 +85,48 @@ pub fn render_slideshow(
         .and_then(|m| state.image_manager.ready_thumb_for_meta(m));
 
     let theme = cx.theme();
-    let hud_bg = theme.popover.opacity(0.92);
-    let hud_border = theme.border;
-    let hud_fg = theme.foreground;
-    let hud_muted = theme.muted_foreground;
-    let hud_success = theme.success;
+    let sem = semantic_colors(cx);
+    let (hud_bg, hud_border, hud_fg, hud_muted, hud_hover): (Hsla, Hsla, Hsla, Hsla, Hsla) =
+        if lights_out.is_active() {
+            (
+                gpui_kit::rgba(0x1416_15eb).into(),
+                gpui_kit::rgba(0xffff_ff28).into(),
+                gpui_kit::rgba(0xeded_efff).into(),
+                gpui_kit::rgba(0xa0a2_a8ff).into(),
+                gpui_kit::rgba(0xffff_ff1a).into(),
+            )
+        } else {
+            (
+                theme.popover.opacity(0.92),
+                theme.border,
+                theme.foreground,
+                theme.muted_foreground,
+                theme.secondary_hover,
+            )
+        };
+    let radius = theme.radius;
+    let mono = theme.mono_font_family.clone();
+
+    let species_name = meta.as_ref().and_then(|m| m.taxon_name.clone());
+    let latin_name = meta.as_ref().and_then(|m| {
+        let primary = m.subjects.first()?;
+        let latin = primary.latin_name.trim();
+        if !latin.is_empty() && Some(latin) != species_name.as_deref() {
+            Some(latin.to_string())
+        } else {
+            None
+        }
+    });
+    let species_color = match meta.as_ref().and_then(|m| m.recognition_status) {
+        Some(RecognitionStatus::NeedsReview) => sem.review,
+        _ => sem.verified,
+    };
+    let flag_badge = meta.as_ref().and_then(|m| match m.flag {
+        Some(Flag::Pick) => Some(("入选", sem.pick)),
+        Some(Flag::Reject) => Some(("淘汰", sem.reject)),
+        None => None,
+    });
+    let fname = meta.as_ref().map(|m| m.display_name());
 
     div()
         .w_full()
@@ -120,7 +157,7 @@ pub fn render_slideshow(
                     div().size_full().bg(canvas.tile_well).into_any_element()
                 }),
         )
-        // ── 悬浮信息与控制栏（跟随当前主题确保按钮与文字高对比） ──
+        // ── 极简悬浮信息与控制栏（0.5px 发丝边框、零模糊、零中点；关灯态隐退、悬停唤醒） ──
         .child(
             h_flex()
                 .absolute()
@@ -128,104 +165,189 @@ pub fn render_slideshow(
                 .left_0()
                 .right_0()
                 .justify_center()
-                .child(
+                .px_4()
+                .child(lights_out_floating(
+                    "lights-out-hud-slideshow",
                     h_flex()
+                        .max_w(px(640.))
                         .items_center()
-                        .gap_3()
-                        .px_4()
+                        .gap_2p5()
+                        .px_3()
                         .py_1p5()
                         .rounded(px(6.))
                         .bg(hud_bg)
-                        .border_1()
+                        .border(BORDER_WIDTH)
                         .border_color(hud_border)
                         .shadow(crate::theme::floating_toolbar_shadow(cx))
                         .text_xs()
                         // 计数
                         .child(
                             div()
-                                .font_family(theme.mono_font_family.clone())
+                                .flex_shrink_0()
+                                .font_family(mono)
                                 .font_medium()
                                 .text_color(hud_muted)
                                 .child(format!("{}/{}", pos + 1, total_count)),
                         )
-                        // 文件名
-                        .when_some(meta.as_ref(), |this, m| {
-                            let fname = std::path::Path::new(&m.primary_path)
-                                .file_name()
-                                .map(|n| n.to_string_lossy().to_string())
-                                .unwrap_or_default();
-                            this.child(div().font_medium().text_color(hud_fg).child(fname))
+                        // 物种中文名 + 斜体拉丁学名（未识别时回落文件名）
+                        .when_some(species_name.clone(), |this, name| {
+                            this.child(
+                                h_flex()
+                                    .min_w(px(0.))
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .px_1p5()
+                                            .py(px(1.))
+                                            .rounded(px(3.))
+                                            .bg(species_color.opacity(0.14))
+                                            .border(BORDER_WIDTH)
+                                            .border_color(species_color.opacity(0.38))
+                                            .font_medium()
+                                            .text_color(species_color)
+                                            .child(name),
+                                    )
+                                    .when_some(latin_name.clone(), |row, latin| {
+                                        row.child(
+                                            div()
+                                                .min_w(px(0.))
+                                                .max_w(px(160.))
+                                                .truncate()
+                                                .italic()
+                                                .text_xs()
+                                                .text_color(hud_muted)
+                                                .child(latin),
+                                        )
+                                    }),
+                            )
                         })
-                        // 物种
-                        .when_some(
-                            meta.as_ref().and_then(|m| m.taxon_name.as_ref()),
-                            |this, name| {
-                                this.child(
+                        .when(species_name.is_none(), |this| {
+                            this.when_some(fname.clone(), |row, name| {
+                                row.child(
                                     div()
-                                        .px_2()
-                                        .py_0p5()
-                                        .rounded(px(3.))
-                                        .bg(hud_success.opacity(0.16))
-                                        .text_color(hud_success)
-                                        .child(name.clone()),
+                                        .min_w(px(0.))
+                                        .max_w(px(180.))
+                                        .truncate()
+                                        .font_medium()
+                                        .text_color(hud_fg)
+                                        .child(name),
                                 )
-                            },
-                        )
-                        .child(div().w(px(1.)).h(px(12.)).bg(hud_border))
+                            })
+                        })
+                        .when_some(flag_badge, |this, (label, color)| {
+                            this.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .px_1p5()
+                                    .py(px(1.))
+                                    .rounded(px(3.))
+                                    .bg(color.opacity(0.14))
+                                    .border(BORDER_WIDTH)
+                                    .border_color(color.opacity(0.38))
+                                    .text_xs()
+                                    .text_color(color)
+                                    .child(label),
+                            )
+                        })
+                        .child(div().flex_shrink_0().w(BORDER_WIDTH).h(px(14.)).bg(hud_border))
                         // 上一张 (←)
                         .child(
-                            Button::new("prev-slide")
-                                .ghost()
-                                .xsmall()
-                                .icon(IconName::ChevronLeft)
-                                .tooltip("上一张 (←)")
+                            div()
+                                .id("prev-slide")
+                                .w(px(22.))
+                                .h(px(22.))
+                                .rounded(radius)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(hud_hover))
+                                .tooltip(|window, cx| Tooltip::new("上一张 (←)").build(window, cx))
+                                .child(Icon::new(IconName::ChevronLeft).size(px(13.)).text_color(hud_fg))
                                 .on_click(|_, window, cx| {
                                     window.dispatch_action(Box::new(Prev), cx);
                                 }),
                         )
                         // 播放 / 暂停 (空格)
-                        .child(
-                            Button::new("toggle-play")
-                                .ghost()
-                                .xsmall()
-                                .icon(if state.slideshow_paused {
-                                    IconName::Play
-                                } else {
-                                    IconName::Pause
+                        .child({
+                            let paused = state.slideshow_paused;
+                            div()
+                                .id("toggle-play")
+                                .w(px(22.))
+                                .h(px(22.))
+                                .rounded(radius)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(hud_hover))
+                                .tooltip(move |window, cx| {
+                                    Tooltip::new(if paused {
+                                        "播放 (空格)"
+                                    } else {
+                                        "暂停 (空格)"
+                                    })
+                                    .build(window, cx)
                                 })
-                                .tooltip(if state.slideshow_paused {
-                                    "播放 (空格)"
-                                } else {
-                                    "暂停 (空格)"
-                                })
+                                .child(
+                                    Icon::new(if paused {
+                                        IconName::Play
+                                    } else {
+                                        IconName::Pause
+                                    })
+                                    .size(px(13.))
+                                    .text_color(hud_fg),
+                                )
                                 .on_click(|_, window, cx| {
                                     window.dispatch_action(Box::new(TogglePlay), cx);
-                                }),
-                        )
+                                })
+                        })
                         // 下一张 (→)
                         .child(
-                            Button::new("next-slide")
-                                .ghost()
-                                .xsmall()
-                                .icon(IconName::ChevronRight)
-                                .tooltip("下一张 (→)")
+                            div()
+                                .id("next-slide")
+                                .w(px(22.))
+                                .h(px(22.))
+                                .rounded(radius)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(hud_hover))
+                                .tooltip(|window, cx| Tooltip::new("下一张 (→)").build(window, cx))
+                                .child(
+                                    Icon::new(IconName::ChevronRight)
+                                        .size(px(13.))
+                                        .text_color(hud_fg),
+                                )
                                 .on_click(|_, window, cx| {
                                     window.dispatch_action(Box::new(Next), cx);
                                 }),
                         )
-                        .child(div().w(px(1.)).h(px(12.)).bg(hud_border))
+                        .child(div().flex_shrink_0().w(BORDER_WIDTH).h(px(14.)).bg(hud_border))
                         // 退出 (Esc)
                         .child(
-                            Button::new("exit-slideshow")
-                                .ghost()
-                                .xsmall()
-                                .icon(IconName::Close)
-                                .label("退出")
+                            h_flex()
+                                .id("exit-slideshow")
+                                .h(px(22.))
+                                .px_1p5()
+                                .gap_1()
+                                .items_center()
+                                .rounded(radius)
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(hud_hover))
+                                .text_color(hud_fg)
+                                .tooltip(|window, cx| Tooltip::new("退出幻灯片 (Esc)").build(window, cx))
+                                .child(Icon::new(IconName::X).size(px(12.)).text_color(hud_fg))
+                                .child("退出")
                                 .on_click(|_, window, cx| {
                                     window.dispatch_action(Box::new(Escape), cx);
                                 }),
                         ),
-                ),
+                    lights_out,
+                )),
         )
         .into_any_element()
 }

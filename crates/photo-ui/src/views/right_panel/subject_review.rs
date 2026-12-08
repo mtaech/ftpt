@@ -6,13 +6,13 @@
 //! - 全 `0.5px` 边框、全 `cx.theme()` 令牌、最小 `12px` 字号、零中点 `·`、零阴影、零左彩条；
 //! - 240–480px 全宽与 1366×768 视口下无溢出、无裁切。
 
+use gpui_kit::assets::IconName;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, IconName, Sizable as _, StyledExt as _,
+    ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     input::Input,
-    tag::Tag,
     v_flex,
 };
 use gpui_kit::{
@@ -24,15 +24,16 @@ use photo_domain::{CaptureMeta, RecognitionFailureStage, SubjectSource, SubjectS
 use crate::actions::RecognizeSelected;
 use crate::model::subject_review::{
     SpeciesCluster, aggregate_subjects_by_species, cluster_crop_max_box, fit_crop_box,
-    next_review_subject, single_crop_max_box, subject_ring_color,
+    next_review_subject, single_crop_max_box,
 };
 use crate::state::AppState;
 use crate::state::review_ops::{
     confirm_subject, delete_subject, pick_subject_candidate, request_cluster_crops,
     request_subject_crop, set_subject_manual_taxon,
 };
+use crate::theme::{BORDER_WIDTH, semantic_colors, viewing_canvas_style};
 use crate::views::right_panel::components::{
-    RP_BORDER_WIDTH, rp_body, rp_empty_state, rp_inset_box, rp_list_row, rp_mono_badge, rp_section,
+    rp_body, rp_empty_state, rp_inset_box, rp_list_row, rp_mono_badge, rp_section,
     rp_section_first, rp_section_header, rp_shell,
 };
 
@@ -77,7 +78,7 @@ pub fn render_subject_review_panel(
         let recognize_btn = Button::new("review-recognize-btn")
             .xsmall()
             .secondary()
-            .icon(IconName::Asterisk)
+            .icon(IconName::Sparkles)
             .label(if state.is_recognizing {
                 "识别中…"
             } else {
@@ -96,6 +97,19 @@ pub fn render_subject_review_panel(
             })
             .into_any_element();
 
+        let empty_actions = v_flex()
+            .items_center()
+            .gap_1p5()
+            .child(recognize_btn)
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .text_center()
+                    .child("或在预览画布按住 Shift 拖拽手动框选"),
+            )
+            .into_any_element();
+
         return v_flex()
             .id("subject-review-panel")
             .test_support()
@@ -106,7 +120,7 @@ pub fn render_subject_review_panel(
             .child(rp_empty_state(
                 "subject-review-empty",
                 "暂无主体",
-                Some(recognize_btn),
+                Some(empty_actions),
                 cx,
             ))
             .into_any_element();
@@ -186,31 +200,57 @@ fn render_single_sticky_top(
     cx: &mut Context<AppState>,
 ) -> AnyElement {
     let theme = cx.theme();
+    let sem = semantic_colors(cx);
     let fg = theme.foreground;
     let muted = theme.muted_foreground;
+    let border = theme.border;
     let radius = theme.radius;
     let mono = theme.mono_font_family.clone();
-    let ring_color = subject_ring_color(subject.index, theme);
 
     let threshold = state.app_config.recognition_review_threshold;
     let gap_threshold = state.app_config.recognition_review_gap_threshold;
     let needs_review = subject.needs_review(threshold, gap_threshold);
 
-    // 人工指定改用中性 Tag::secondary()，避免在墨白暗房主题下与主动作按钮争抢视觉权重；
-    // 显式覆写 12px 与 0.5px 边框以严格对齐右栏极简暗房视觉规范。
-    let status_tag = if subject.source == SubjectSource::Manual {
-        Tag::secondary().small().child("人工指定")
-    } else if subject.verified {
-        Tag::success().small().child("已确认")
+    let index_accent = if subject.verified {
+        sem.verified
     } else if needs_review {
-        Tag::warning().small().child("待复核")
+        sem.review
     } else {
-        Tag::secondary().small().child("自动识别")
+        sem.bbox_selected
     };
-    let status_tag = status_tag
+
+    let (status_label, status_fg, status_bg, status_border) =
+        if subject.source == SubjectSource::Manual {
+            ("人工指定", muted, theme.muted.opacity(0.55), border.opacity(0.7))
+        } else if subject.verified {
+            (
+                "已确认",
+                sem.verified,
+                sem.verified.opacity(0.14),
+                sem.verified.opacity(0.38),
+            )
+        } else if needs_review {
+            (
+                "待复核",
+                sem.review,
+                sem.review.opacity(0.14),
+                sem.review.opacity(0.40),
+            )
+        } else {
+            ("自动识别", muted, theme.muted.opacity(0.55), border.opacity(0.7))
+        };
+    let status_tag = div()
+        .flex_shrink_0()
+        .px_1p5()
+        .py(px(1.))
+        .rounded(radius)
+        .bg(status_bg)
+        .border(BORDER_WIDTH)
+        .border_color(status_border)
         .text_xs()
-        .border(px(RP_BORDER_WIDTH))
-        .rounded(radius);
+        .font_medium()
+        .text_color(status_fg)
+        .child(status_label);
 
     let kbd_badge = state.subject_review_focus.then(|| {
         rp_mono_badge("1-5", None, cx)
@@ -249,9 +289,9 @@ fn render_single_sticky_top(
                         .px_1p5()
                         .py(px(1.))
                         .rounded(radius)
-                        .bg(ring_color.opacity(0.18))
-                        .border(px(RP_BORDER_WIDTH))
-                        .border_color(ring_color.opacity(0.65))
+                        .bg(index_accent.opacity(0.16))
+                        .border(BORDER_WIDTH)
+                        .border_color(index_accent.opacity(0.55))
                         .font_family(mono.clone())
                         .text_xs()
                         .font_semibold()
@@ -297,6 +337,8 @@ fn render_single_subject_body(
     cx: &mut Context<AppState>,
 ) -> AnyElement {
     let theme = cx.theme();
+    let sem = semantic_colors(cx);
+    let canvas = viewing_canvas_style(state.app_config.viewing_background, cx);
     let fg = theme.foreground;
     let muted = theme.muted_foreground;
     let border_subtle = theme.border.opacity(0.6);
@@ -304,7 +346,7 @@ fn render_single_subject_body(
     let surface_popover = theme.popover;
     let list_hover = theme.list_hover;
     let radius = theme.radius;
-    let danger_color = theme.danger;
+    let danger_color = sem.reject;
     let mono = theme.mono_font_family.clone();
 
     let subj_idx = subject.index;
@@ -338,11 +380,12 @@ fn render_single_subject_body(
     let latin_name = subject.latin_name.clone();
     let latin_tip = latin_name.clone();
 
-    // ── ① 裁片框（144px 居中内嵌盒，响应式适配 240–480px 零裁切） ──
+    // ── ① 裁片框（144px 居中 Zone A 零彩度画布盒，响应式适配 240–480px 零裁切） ──
     let crop_box = rp_inset_box(cx)
         .id("review-subject-crop")
         .test_support()
         .h(px(144.))
+        .bg(canvas.tile_well)
         .overflow_hidden()
         .items_center()
         .justify_center()
@@ -357,12 +400,12 @@ fn render_single_subject_body(
         } else {
             div()
                 .text_xs()
-                .text_color(muted)
+                .text_color(canvas.ink_muted)
                 .child("载入裁片")
                 .into_any_element()
         });
 
-    // ── ② 物种主信息（14px 主名 + 学名 + 等宽相似度/间隔 + 失败原因） ──
+    // ── ② 物种主信息（14px 主名 + 斜体学名 + 等宽相似度/间隔 + 失败原因） ──
     let species_info = v_flex()
         .w_full()
         .min_w(px(0.))
@@ -386,6 +429,7 @@ fn render_single_subject_body(
                     .id("review-subject-latin")
                     .w_full()
                     .min_w(px(0.))
+                    .italic()
                     .text_xs()
                     .text_color(muted)
                     .truncate()
@@ -540,7 +584,14 @@ fn render_single_subject_body(
                                     .child(primary_label),
                             )
                             .when_some(secondary_label, |col, latin| {
-                                col.child(div().text_xs().text_color(muted).truncate().child(latin))
+                                col.child(
+                                    div()
+                                        .italic()
+                                        .text_xs()
+                                        .text_color(muted)
+                                        .truncate()
+                                        .child(latin),
+                                )
                             }),
                     )
                     .into_any_element()
@@ -573,6 +624,10 @@ fn render_single_subject_body(
                     .unwrap_or_else(|| "-".to_string());
                 let mono_row = mono.clone();
 
+                let cand_latin = (!cand.latin_name.trim().is_empty()
+                    && cand.latin_name.trim() != cand.display_name.trim())
+                .then(|| cand.latin_name.clone());
+
                 rp_list_row(
                     SharedString::from(format!("review-candidate-{subj_idx}-{cand_idx}")),
                     false,
@@ -594,7 +649,7 @@ fn render_single_subject_body(
                                 .flex_shrink_0()
                                 .rounded(radius)
                                 .bg(surface_muted)
-                                .border(px(RP_BORDER_WIDTH))
+                                .border(BORDER_WIDTH)
                                 .border_color(border_subtle)
                                 .flex()
                                 .items_center()
@@ -606,13 +661,26 @@ fn render_single_subject_body(
                                 .child(format!("{}", cand_idx + 1)),
                         )
                         .child(
-                            div()
+                            v_flex()
                                 .flex_1()
                                 .min_w(px(0.))
-                                .text_xs()
-                                .text_color(fg)
-                                .truncate()
-                                .child(cand.display_name.clone()),
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(fg)
+                                        .truncate()
+                                        .child(cand.display_name.clone()),
+                                )
+                                .when_some(cand_latin, |col, latin| {
+                                    col.child(
+                                        div()
+                                            .italic()
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .truncate()
+                                            .child(latin),
+                                    )
+                                }),
                         ),
                 )
                 .child(
@@ -649,7 +717,7 @@ fn render_single_subject_body(
                     .py(px(3.))
                     .rounded(radius)
                     .bg(surface_popover)
-                    .border(px(RP_BORDER_WIDTH))
+                    .border(BORDER_WIDTH)
                     .border_color(border_subtle)
                     .cursor_pointer()
                     .hover(move |s| s.bg(list_hover))
@@ -751,15 +819,16 @@ fn render_cluster_wall_body(
     cx: &mut Context<AppState>,
 ) -> AnyElement {
     let theme = cx.theme();
+    let sem = semantic_colors(cx);
+    let canvas = viewing_canvas_style(state.app_config.viewing_background, cx);
     let fg = theme.foreground;
     let muted = theme.muted_foreground;
     let border_subtle = theme.border.opacity(0.6);
-    let surface_muted = theme.muted;
     let surface_popover = theme.popover;
     let selection_bg = theme.selection;
     let list_hover = theme.list_hover;
-    let warning_color = theme.warning;
-    let success_color = theme.success;
+    let warning_color = sem.review;
+    let success_color = sem.verified;
     let primary_color = theme.primary;
     let radius = theme.radius;
     let mono = theme.mono_font_family.clone();
@@ -821,7 +890,7 @@ fn render_cluster_wall_body(
                     .p_1()
                     .rounded(radius)
                     .bg(card_bg)
-                    .border(px(RP_BORDER_WIDTH))
+                    .border(BORDER_WIDTH)
                     .border_color(card_border)
                     .cursor_pointer()
                     .hover(move |s| s.bg(list_hover))
@@ -837,8 +906,8 @@ fn render_cluster_wall_body(
                             .w_full()
                             .h(px(80.))
                             .rounded(radius)
-                            .bg(surface_muted)
-                            .border(px(RP_BORDER_WIDTH))
+                            .bg(canvas.tile_well)
+                            .border(BORDER_WIDTH)
                             .border_color(border_subtle)
                             .overflow_hidden()
                             .flex()
@@ -858,7 +927,7 @@ fn render_cluster_wall_body(
                             } else {
                                 div()
                                     .text_xs()
-                                    .text_color(muted)
+                                    .text_color(canvas.ink_muted)
                                     .child("载入中")
                                     .into_any_element()
                             }),
@@ -909,6 +978,7 @@ fn render_cluster_wall_body(
                 div()
                     .w_full()
                     .min_w(px(0.))
+                    .italic()
                     .text_xs()
                     .text_color(muted)
                     .truncate()

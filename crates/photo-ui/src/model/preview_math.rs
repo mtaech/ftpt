@@ -320,3 +320,222 @@ pub fn region_bbox_from_drag(
     };
     Some(photo_domain::BBox::new(x1, y1, x2, y2))
 }
+
+// ── 1:1 审焦导航缩略图（Navigator Minimap）纯几何 ──
+
+/// 导航缩略图默认外框尺寸（px）：宽 136 × 高 96，兼顾 3:2/4:3/16:9 常见画幅。
+pub const MINIMAP_W: f64 = 136.0;
+pub const MINIMAP_H: f64 = 96.0;
+
+/// 触发导航缩略图显示的最小相对缩放倍率（略大于适应窗口 1.0，避免浮点抖动误触发）。
+pub const MINIMAP_ZOOM_THRESHOLD: f64 = 1.05;
+
+/// 导航缩略图内嵌几何：微缩图矩形与实时可视视口框（均在 minimap 内部坐标系下）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MinimapGeometry {
+    /// 按原图长宽比 fit 居中的缩略图绘制框 `(left, top, width, height)`
+    pub thumb_rect: (f64, f64, f64, f64),
+    /// 当前可视视口对应的指示矩形 `(left, top, width, height)`（严格落在 `thumb_rect` 内）
+    pub viewport_rect: (f64, f64, f64, f64),
+}
+
+/// 当前缩放与视口下是否应当展示 1:1 导航缩略图。
+///
+/// 统一走 `effective_zoom` 以正确覆盖 `preview_zoom == 0.0`（1:1 哨兵）与连续滚轮放大两类入口，
+/// 并且要求显示尺寸确实溢出视口（小图 1:1 仍完整可见时无需弹出导航框）。
+pub fn should_show_minimap(preview_zoom: f64, fit: f64, disp: Vec2, container: Vec2) -> bool {
+    const OVERFLOW_EPS: f64 = 0.5;
+    effective_zoom(preview_zoom, fit) > MINIMAP_ZOOM_THRESHOLD
+        && (disp.0 > container.0 + OVERFLOW_EPS || disp.1 > container.1 + OVERFLOW_EPS)
+}
+
+/// 计算 1:1 导航缩略图内「缩略图绘制框」与「当前可视视口指示框」的几何坐标。
+///
+/// - `disp`: 当前放大后的图片显示尺寸 `(disp_w, disp_h)`
+/// - `container`: 预览视口容器尺寸 `(container_w, container_h)`
+/// - `pan`: 当前平移偏移 `(pan_x, pan_y)`（函数内按 `clamp_pan_axis` 钳制）
+/// - `box_size`: minimap 内部可用内容区尺寸 `(w, h)`
+///
+/// 任一维度非正或非有限值时返回 `None`。
+pub fn minimap_geometry(
+    disp: Vec2,
+    container: Vec2,
+    pan: Vec2,
+    box_size: Vec2,
+) -> Option<MinimapGeometry> {
+    if !disp.0.is_finite()
+        || !disp.1.is_finite()
+        || !container.0.is_finite()
+        || !container.1.is_finite()
+        || !box_size.0.is_finite()
+        || !box_size.1.is_finite()
+        || disp.0 <= 0.0
+        || disp.1 <= 0.0
+        || container.0 <= 0.0
+        || container.1 <= 0.0
+        || box_size.0 <= 0.0
+        || box_size.1 <= 0.0
+    {
+        return None;
+    }
+
+    // 1. 按图片当前长宽比等比适配并居中放入 box_size
+    let scale = (box_size.0 / disp.0).min(box_size.1 / disp.1);
+    let tw = (disp.0 * scale).max(1.0);
+    let th = (disp.1 * scale).max(1.0);
+    let tx = (box_size.0 - tw) / 2.0;
+    let ty = (box_size.1 - th) / 2.0;
+
+    // 2. 反推可视区域在图片上的归一化区间 [u1, u2] × [v1, v2]
+    let pan_x = clamp_pan_axis(disp.0, container.0, pan.0);
+    let pan_y = clamp_pan_axis(disp.1, container.1, pan.1);
+    let offset_x = preview_center_offset(disp.0, container.0) + pan_x;
+    let offset_y = preview_center_offset(disp.1, container.1) + pan_y;
+
+    let u1 = ((-offset_x) / disp.0).clamp(0.0, 1.0);
+    let u2 = ((container.0 - offset_x) / disp.0).clamp(0.0, 1.0);
+    let v1 = ((-offset_y) / disp.1).clamp(0.0, 1.0);
+    let v2 = ((container.1 - offset_y) / disp.1).clamp(0.0, 1.0);
+
+    // 3. 映射到缩略图内框并保留最小可见尺寸（高倍放大时不至于缩成不可见点）
+    let min_vp_w = tw.min(6.0);
+    let min_vp_h = th.min(6.0);
+    let vw = ((u2 - u1) * tw).clamp(min_vp_w, tw);
+    let vh = ((v2 - v1) * th).clamp(min_vp_h, th);
+    let vx = (tx + u1 * tw).clamp(tx, tx + tw - vw);
+    let vy = (ty + v1 * th).clamp(ty, ty + th - vh);
+
+    Some(MinimapGeometry {
+        thumb_rect: (tx, ty, tw, th),
+        viewport_rect: (vx, vy, vw, vh),
+    })
+}
+
+/// 导航缩略图点击/拖拽 → 预览平移 `pan`：将点击落点对应的图像点居中到主视口中心并钳制边界。
+pub fn minimap_click_to_pan(
+    click_local: Vec2,
+    geom: &MinimapGeometry,
+    disp: Vec2,
+    container: Vec2,
+) -> Vec2 {
+    let (tx, ty, tw, th) = geom.thumb_rect;
+    if tw <= 0.0 || th <= 0.0 {
+        return (0.0, 0.0);
+    }
+    let u = ((click_local.0 - tx) / tw).clamp(0.0, 1.0);
+    let v = ((click_local.1 - ty) / th).clamp(0.0, 1.0);
+    // origin = center_offset + pan; 让 u * disp 落到 container / 2
+    // => pan = container / 2 - (container - disp) / 2 - u * disp = (0.5 - u) * disp
+    let raw_pan_x = (0.5 - u) * disp.0;
+    let raw_pan_y = (0.5 - v) * disp.1;
+    (
+        clamp_pan_axis(disp.0, container.0, raw_pan_x),
+        clamp_pan_axis(disp.1, container.1, raw_pan_y),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_should_show_minimap_handles_fit_zoom_and_one_to_one() {
+        let container = (900.0, 600.0);
+        let natural = (4000.0, 3000.0);
+        let fit = preview_fit(container, natural);
+        let fit_disp = (natural.0 * fit, natural.1 * fit);
+
+        // 适应窗口（1.0）不展示
+        assert!(!should_show_minimap(1.0, fit, fit_disp, container));
+        // 刚过阈值但未超过 1.05 不展示
+        assert!(!should_show_minimap(
+            1.04,
+            fit,
+            (fit_disp.0 * 1.04, fit_disp.1 * 1.04),
+            container
+        ));
+        // 放大到 2× 且溢出视口 → 展示
+        let zoomed_disp = (fit_disp.0 * 2.0, fit_disp.1 * 2.0);
+        assert!(should_show_minimap(2.0, fit, zoomed_disp, container));
+        // 1:1 哨兵（preview_zoom == 0.0）在大图下必须展示
+        assert!(should_show_minimap(0.0, fit, natural, container));
+        // 小图 1:1 完整可见（不溢出视口）→ 不展示
+        let small = (400.0, 300.0);
+        let small_fit = preview_fit(container, small);
+        assert!(!should_show_minimap(0.0, small_fit, small, container));
+    }
+
+    #[test]
+    fn test_minimap_geometry_centered_and_panned_clamps_inside_thumb() {
+        let disp = (2000.0, 1000.0);
+        let container = (1000.0, 500.0);
+        let box_size = (128.0, 88.0);
+
+        // 居中平移：视口宽高应恰好为缩略图一半并居中
+        let g = minimap_geometry(disp, container, (0.0, 0.0), box_size).unwrap();
+        let (tx, ty, tw, th) = g.thumb_rect;
+        let (vx, vy, vw, vh) = g.viewport_rect;
+        assert!((tw - 128.0).abs() < 1e-6);
+        assert!((th - 64.0).abs() < 1e-6);
+        assert!((tx - 0.0).abs() < 1e-6);
+        assert!((ty - 12.0).abs() < 1e-6);
+        assert!((vw - tw / 2.0).abs() < 1e-6);
+        assert!((vh - th / 2.0).abs() < 1e-6);
+        assert!((vx - (tx + tw / 4.0)).abs() < 1e-6);
+        assert!((vy - (ty + th / 4.0)).abs() < 1e-6);
+
+        // 极端正向/负向平移：视口框严格钳制在缩略图边界内
+        let g_tl = minimap_geometry(disp, container, (9999.0, 9999.0), box_size).unwrap();
+        assert!((g_tl.viewport_rect.0 - tx).abs() < 1e-6);
+        assert!((g_tl.viewport_rect.1 - ty).abs() < 1e-6);
+
+        let g_br = minimap_geometry(disp, container, (-9999.0, -9999.0), box_size).unwrap();
+        assert!((g_br.viewport_rect.0 + g_br.viewport_rect.2 - (tx + tw)).abs() < 1e-6);
+        assert!((g_br.viewport_rect.1 + g_br.viewport_rect.3 - (ty + th)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_minimap_geometry_portrait_preserves_aspect_and_degenerate_returns_none() {
+        // 竖构图：高度顶满、左右居中留白
+        let g = minimap_geometry((1000.0, 2000.0), (800.0, 600.0), (0.0, 0.0), (128.0, 88.0))
+            .unwrap();
+        let (tx, ty, tw, th) = g.thumb_rect;
+        assert!((th - 88.0).abs() < 1e-6);
+        assert!((tw - 44.0).abs() < 1e-6);
+        assert!((tx - 42.0).abs() < 1e-6);
+        assert!((ty - 0.0).abs() < 1e-6);
+
+        assert!(minimap_geometry((0.0, 100.0), (800.0, 600.0), (0.0, 0.0), (128.0, 88.0)).is_none());
+        assert!(minimap_geometry((100.0, 100.0), (0.0, 600.0), (0.0, 0.0), (128.0, 88.0)).is_none());
+        assert!(minimap_geometry((100.0, 100.0), (800.0, 600.0), (0.0, 0.0), (0.0, 88.0)).is_none());
+    }
+
+    #[test]
+    fn test_minimap_click_to_pan_centers_target_and_clamps_edges() {
+        let disp = (2000.0, 1000.0);
+        let container = (1000.0, 500.0);
+        let box_size = (128.0, 88.0);
+        let g = minimap_geometry(disp, container, (0.0, 0.0), box_size).unwrap();
+        let (tx, ty, tw, th) = g.thumb_rect;
+
+        // 点中心 → pan 回到 (0, 0)
+        let center_pan = minimap_click_to_pan((tx + tw * 0.5, ty + th * 0.5), &g, disp, container);
+        assert!(center_pan.0.abs() < 1e-6 && center_pan.1.abs() < 1e-6);
+
+        // 点左上角 → 钳制到最大正向 pan（offset_x = 0, offset_y = 0）
+        let tl_pan = minimap_click_to_pan((tx, ty), &g, disp, container);
+        assert!((preview_center_offset(disp.0, container.0) + tl_pan.0).abs() < 1e-6);
+        assert!((preview_center_offset(disp.1, container.1) + tl_pan.1).abs() < 1e-6);
+
+        // 点右下角 → 钳制到最大负向 pan（右底边缘贴齐视口）
+        let br_pan = minimap_click_to_pan((tx + tw, ty + th), &g, disp, container);
+        assert!(
+            (preview_center_offset(disp.0, container.0) + br_pan.0 + disp.0 - container.0).abs()
+                < 1e-6
+        );
+        assert!(
+            (preview_center_offset(disp.1, container.1) + br_pan.1 + disp.1 - container.1).abs()
+                < 1e-6
+        );
+    }
+}
