@@ -197,6 +197,7 @@ fn replay_run(manifest: &EvaluationManifest, path: &Path) -> Result<Value, Evalu
         "",
         false,
         false,
+        false,
         None,
         None,
         0.,
@@ -210,6 +211,7 @@ fn run_json(
     region: &str,
     active: bool,
     bird_detector_active: bool,
+    bird_classifier_active: bool,
     backend: Option<String>,
     version: Option<String>,
     init_ms: f64,
@@ -227,7 +229,7 @@ fn run_json(
         })
         .map(|r| r.id.clone())
         .collect();
-    json!({"mode":mode,"requestedRegion":region,"regionFilterActive":active,"birdDetectorActive":bird_detector_active,"inferenceBackend":backend,"assetVersion":version,"initializationMs":init_ms,"replayProvenance":provenance,"summaries":summaries,"failedSampleIds":failed,"rows":rows})
+    json!({"mode":mode,"requestedRegion":region,"regionFilterActive":active,"birdDetectorActive":bird_detector_active,"birdClassifierActive":bird_classifier_active,"inferenceBackend":backend,"assetVersion":version,"initializationMs":init_ms,"replayProvenance":provenance,"summaries":summaries,"failedSampleIds":failed,"rows":rows})
 }
 fn infer_run(
     manifest: &EvaluationManifest,
@@ -247,6 +249,7 @@ fn infer_run(
     let version = recognizer.asset_version();
     let active = recognizer.region_filter_active();
     let bird_active = recognizer.bird_detector_active();
+    let bird_cls_active = recognizer.bird_classifier_active();
     let mut rows = Vec::new();
     for (sample, capture) in manifest.samples.iter().zip(captures) {
         let started = Instant::now();
@@ -271,6 +274,7 @@ fn infer_run(
         region,
         active,
         bird_active,
+        bird_cls_active,
         Some(backend),
         version,
         initialization,
@@ -370,9 +374,15 @@ fn execute(options: Options) -> Result<bool, EvaluationError> {
         .into_iter()
         .map(|path| signature(&options.data_root.join(path)))
         .collect::<Result<Vec<_>, _>>()?;
-        let bird_det_path = options.data_root.join("models/bird_det.onnx");
-        if bird_det_path.is_file() {
-            list.push(signature(&bird_det_path)?);
+        for optional_rel in [
+            "models/bird_det.onnx",
+            "models/birdtrace.onnx",
+            "data/taxon/birdtrace_map.json",
+        ] {
+            let opt_path = options.data_root.join(optional_rel);
+            if opt_path.is_file() {
+                list.push(signature(&opt_path)?);
+            }
         }
         list
     } else {

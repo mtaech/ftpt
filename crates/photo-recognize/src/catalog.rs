@@ -57,6 +57,32 @@ impl CatalogDb {
         .ok()
     }
 
+    /// 按中文名精确反查拉丁学名（鸟种名录档案页将 `global.db` 物种中文名补全学名与科属用）。
+    ///
+    /// 空串/纯空白、表结构不符或未命中时安静返回 `None`；跳过 `latin_name` 为空的行。
+    pub fn lookup_latin_by_cn(&self, cn_name: &str) -> Option<String> {
+        let cn = cn_name.trim();
+        if cn.is_empty() {
+            return None;
+        }
+        let mut stmt = match self.conn.prepare_cached(
+            "SELECT latin_name FROM animal_info \
+             WHERE cn_name = ?1 AND latin_name IS NOT NULL AND latin_name != '' \
+             ORDER BY id ASC \
+             LIMIT 1",
+        ) {
+            Ok(stmt) => stmt,
+            Err(e) => {
+                tracing::warn!("[名录] 中文名反查学名编译失败（schema 不符？）: {e}");
+                return None;
+            }
+        };
+        stmt.query_row(rusqlite::params![cn], |row| row.get::<_, String>(0))
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    }
+
     /// 按中文名 / 学名模糊检索名录库（§6.4 校核手定物种用）。
     ///
     /// - 空串 / 纯空白 / `limit == 0` 返回空列表；
@@ -182,6 +208,28 @@ mod tests {
         let fish = db.resolve_latin("Fish Y").expect("无中文名也可命中");
         assert_eq!(fish.taxon_id, Some(3));
         assert!(fish.cn_name.is_empty());
+    }
+
+    #[test]
+    fn test_lookup_latin_by_cn_exact_miss_and_empty() {
+        let (_dir, db) = create_test_db();
+        assert_eq!(db.lookup_latin_by_cn("乌鸫").as_deref(), Some("Turdus merula"));
+        assert_eq!(db.lookup_latin_by_cn("  大山雀  ").as_deref(), Some("Parus major"));
+        assert_eq!(db.lookup_latin_by_cn("不存在鸟种"), None);
+        assert_eq!(db.lookup_latin_by_cn(""), None);
+        assert_eq!(db.lookup_latin_by_cn("   "), None);
+
+        // 跳过空学名行，取到有效学名行
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE animal_info (id INTEGER PRIMARY KEY, latin_name TEXT, cn_name TEXT);
+             INSERT INTO animal_info (id, latin_name, cn_name) VALUES (1, '', '普通翠鸟');
+             INSERT INTO animal_info (id, latin_name, cn_name) VALUES (2, NULL, '普通翠鸟');
+             INSERT INTO animal_info (id, latin_name, cn_name) VALUES (3, 'Alcedo atthis', '普通翠鸟');",
+        )
+        .unwrap();
+        let mem = CatalogDb { conn };
+        assert_eq!(mem.lookup_latin_by_cn("普通翠鸟").as_deref(), Some("Alcedo atthis"));
     }
 
     /// 内存 SQLite 构造丰富名录集，验证模糊搜索排序、学名大小写、通配符转义与上限 50

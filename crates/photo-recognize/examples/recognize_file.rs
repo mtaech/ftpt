@@ -57,12 +57,20 @@ fn main() {
         std::process::exit(1);
     });
     eprintln!(
-        "检测后端: org_det={}，bird_det={}",
+        "检测后端: org_det={}，bird_det={}；分类后端: bioclip({})，bird_cls={}",
         recognizer.detection_backend(),
         if recognizer.bird_detector_active() {
             "启用"
         } else {
             "未启用"
+        },
+        recognizer.classifier_execution_backend(),
+        match (
+            recognizer.bird_classifier_backend(),
+            recognizer.bird_classifier_execution_backend(),
+        ) {
+            (Some(name), Some(exec)) => format!("启用 ({name}/{exec})"),
+            _ => "未启用".to_string(),
         }
     );
 

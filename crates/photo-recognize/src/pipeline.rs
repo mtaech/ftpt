@@ -200,12 +200,28 @@ fn focus_to_bbox(fp: &FocusPoint) -> BBox {
     }
 }
 
-/// 带显式选项的统一识别入口：支持双检测器融合、切片策略、动态主体上限与小裁片保护。
+/// 鸟框直接走专职鸟类分类器（BirdTrace）的最低检测分数门槛：
+/// 高分干净鸟框直接 1-pass 走 BirdTrace（更快更准）；低分（0.25..0.50）或与非鸟前景重叠的
+/// 可疑鸟框先经 BioCLIP 2 确认属于鸟纲（Aves），再交 BirdTrace 精认，杜绝非鸟误检绕过交叉验证。
+const BIRD_SPECIALIST_DIRECT_MIN_SCORE: f32 = 0.50;
+
+/// 鸟框与非鸟前景框（花/虫/哺乳/蘑菇等）重叠达到该 IoU 时，视为存在类别歧义，
+/// 不直通 BirdTrace，先由 BioCLIP 2 裁定粗类。
+const BIRD_SPECIALIST_CONFLICT_IOU: f32 = 0.35;
+
+/// 直通 BirdTrace 后的置信度放行门槛（百分制 softmax 概率）：
+/// ≥ 70% 的高置信鸟类结论直接放行（1-pass 无 BioCLIP 开销）；
+/// < 70% 的低置信结论补做一次 BioCLIP 2 鸟纲（`Aves`）核验——若 BioCLIP 也确认为鸟纲则保留
+/// BirdTrace 精认结果，否则改用 BioCLIP 非鸟结论让下游交叉验证剔除误检框（防植物/昆虫误检成鸟）。
+const BIRD_SPECIALIST_VERIFY_BELOW_CONFIDENCE: f32 = 70.0;
+
+/// 带显式选项的统一识别入口：支持双检测器融合、切片策略、鸟类专职分类分流、动态主体上限与小裁片保护。
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn recognize_input_with_options(
     detection_session: &mut Session,
     mut bird_detection_session: Option<&mut Session>,
     classifier: &mut dyn Classifier,
+    mut bird_classifier: Option<&mut (dyn Classifier + 'static)>,
     catalog: &CatalogDb,
     input: RecognizeInput<'_>,
     mode: RecognizeMode,
@@ -245,16 +261,23 @@ pub(crate) fn recognize_input_with_options(
     };
 
     match mode {
-        // ---- 手动框选模式：跳过检测，单主体分类 ----
+        // ---- 手动框选模式：跳过检测，单主体分类（BioCLIP 确认为鸟纲时再由 BirdTrace 精认）----
         RecognizeMode::Region(bbox) => {
             report_progress(on_progress, 0.2, "图片加载完成");
             report_progress(on_progress, 0.5, "分类中");
-            let subject = classify_single_subject(classifier, catalog, &img, bbox, 0);
+            let subject = classify_single_subject_with_bird_refine(
+                classifier,
+                bird_classifier.as_deref_mut(),
+                catalog,
+                &img,
+                bbox,
+                0,
+            );
             report_progress(on_progress, 0.85, "结果整理中");
             Ok(build_recognition(vec![subject], recognized_at))
         }
 
-        // ---- 焦点优先路径：跳过检测，用相机对焦点 ROI 直接分类 ----
+        // ---- 焦点优先路径：跳过检测，用相机对焦点 ROI 直接分类（BioCLIP 确认为鸟纲时由 BirdTrace 精认）----
         RecognizeMode::Auto {
             focus_override: Some(fp),
         } => {
@@ -263,7 +286,14 @@ pub(crate) fn recognize_input_with_options(
             let bbox = focus_to_bbox(&fp);
             report_progress(on_progress, 0.5, "检测完成");
             report_progress(on_progress, 0.7, "分类中");
-            let subject = classify_single_subject(classifier, catalog, &img, bbox, 0);
+            let subject = classify_single_subject_with_bird_refine(
+                classifier,
+                bird_classifier.as_deref_mut(),
+                catalog,
+                &img,
+                bbox,
+                0,
+            );
             report_progress(on_progress, 0.85, "结果整理中");
             Ok(build_recognition(vec![subject], recognized_at))
         }
@@ -352,14 +382,14 @@ pub(crate) fn recognize_input_with_options(
                 return Ok(build_recognition(vec![subject], recognized_at));
             }
 
-            // 小裁片保护（跳过无意义硬猜，直接转 NeedsReview(Classification)）+ 批量分类
+            // 小裁片保护（跳过无意义硬猜，直接转 NeedsReview(Detection)）+ 批量分类（鸟框按策略分流 BirdTrace）
             report_progress(on_progress, 0.7, "分类中");
-            let bboxes: Vec<BBox> = detections.iter().map(|d| d.bbox).collect();
-            let classified = classify_subjects_batch_guarded(
+            let classified = classify_detections_batch_guarded(
                 classifier,
+                bird_classifier.as_deref_mut(),
                 catalog,
                 &img,
-                &bboxes,
+                &detections,
                 options.min_crop_short_side,
             );
 
@@ -393,12 +423,12 @@ pub(crate) fn recognize_input_with_options(
                     &options,
                 );
                 if !rescue_dets.is_empty() {
-                    let rescue_bboxes: Vec<BBox> = rescue_dets.iter().map(|d| d.bbox).collect();
-                    let rescue_classified = classify_subjects_batch_guarded(
+                    let rescue_classified = classify_detections_batch_guarded(
                         classifier,
+                        bird_classifier.as_deref_mut(),
                         catalog,
                         &img,
-                        &rescue_bboxes,
+                        &rescue_dets,
                         options.min_crop_short_side,
                     );
                     let rescue_classes: Vec<&str> =
@@ -605,6 +635,210 @@ fn dedup_and_cap_subjects_with_limit(
     kept
 }
 
+/// 判断物种结论是否属于鸟纲（`ranks[2] == "Aves"`）。
+fn is_bird_taxon(taxon: Option<&photo_domain::TaxonMatch>) -> bool {
+    taxon.is_some_and(|t| t.ranks.get(2).is_some_and(|c| c == "Aves"))
+}
+
+/// 判断第 `idx` 个检测框是否可直接 1-pass 分流到专职鸟类分类器（BirdTrace）：
+/// - 必须是 `"bird"` 且检测分数 ≥ [`BIRD_SPECIALIST_DIRECT_MIN_SCORE`]（0.40）
+/// - 不得与任何非鸟前景类（花/虫/哺乳/蘑菇/爬行/两栖/鱼等）显著重叠（IoU ≥ 0.35）
+///
+/// 不满足上述条件的低分或歧义 `"bird"` 框先由 BioCLIP 2 裁定粗类，确认为 `Aves` 后再交 BirdTrace 精认；
+/// 这样既让正常鸟框免去双模型耗时，又绝不让误检花/虫/松鼠绕过交叉验证。
+fn should_route_direct_to_bird_specialist(
+    detections: &[detect::DetectionResult],
+    idx: usize,
+) -> bool {
+    let Some(det) = detections.get(idx) else {
+        return false;
+    };
+    if det.class_name != "bird" || det.raw_score < BIRD_SPECIALIST_DIRECT_MIN_SCORE {
+        return false;
+    }
+    let has_conflicting_non_bird = detections.iter().enumerate().any(|(j, other)| {
+        j != idx
+            && !matches!(
+                other.class_name,
+                "bird" | "animal" | "plant" | "tree" | "grass" | "leaf"
+            )
+            && detect::iou(&det.bbox, &other.bbox) >= BIRD_SPECIALIST_CONFLICT_IOU
+    });
+    !has_conflicting_non_bird
+}
+
+/// 带可选 BirdTrace 分流的多主体批量分类（含小裁片保护）：
+/// - 未启用 `bird_classifier` 时与 [`classify_subjects_batch_guarded`] 完全等价；
+/// - 启用 `bird_classifier` 时：
+///   1. 高分干净 `"bird"` 框直通 BirdTrace（1-pass，更快更准；若推理异常自动回退 BioCLIP 2）
+///   2. 其余框（非鸟 + 低分/冲突 `"bird"` 框）批量送 BioCLIP 2
+///   3. 第 2 步中经 BioCLIP 2 确认为 `Aves` 的 `"bird"` 框再交 BirdTrace 精认（失败保留 BioCLIP 结论）
+fn classify_detections_batch_guarded(
+    classifier: &mut dyn Classifier,
+    bird_classifier: Option<&mut (dyn Classifier + 'static)>,
+    catalog: &CatalogDb,
+    img: &DynamicImage,
+    detections: &[detect::DetectionResult],
+    min_crop_short_side: u32,
+) -> Vec<SubjectRecognition> {
+    let Some(bc) = bird_classifier else {
+        let bboxes: Vec<BBox> = detections.iter().map(|d| d.bbox).collect();
+        return classify_subjects_batch_guarded(classifier, catalog, img, &bboxes, min_crop_short_side);
+    };
+
+    let (img_w, img_h) = (img.width(), img.height());
+    let guard_active = min_crop_short_side > 0
+        && img_w.min(img_h) >= min_crop_short_side.saturating_mul(4);
+    let mut out: Vec<Option<SubjectRecognition>> = (0..detections.len()).map(|_| None).collect();
+    let mut direct_bird_slots = Vec::new();
+    let mut direct_bird_bboxes = Vec::new();
+    let mut general_slots = Vec::new();
+    let mut general_bboxes = Vec::new();
+    let mut birdtrace_fallback_slots = std::collections::HashSet::new();
+    // 直通 BirdTrace 但置信度低于 `BIRD_SPECIALIST_VERIFY_BELOW_CONFIDENCE` 的暂存结果：
+    // 一并送入 BioCLIP 2 批量核验是否为 `Aves`，确认为鸟则保留 BirdTrace 精认，否则用 BioCLIP 非鸟结论交由交叉验证丢弃。
+    let mut pending_verify_birdtrace: std::collections::HashMap<usize, SubjectRecognition> =
+        std::collections::HashMap::new();
+
+    for (i, det) in detections.iter().enumerate() {
+        let bbox = det.bbox;
+        if guard_active && bioclip::is_crop_too_small(img_w, img_h, bbox, min_crop_short_side) {
+            let (cw, ch) = bioclip::crop_pixel_dimensions(img_w, img_h, bbox);
+            tracing::debug!(
+                "[识别] 主体 {i} 裁片过小 ({cw}×{ch}px < {min_crop_short_side}px)，跳过分类转待复核"
+            );
+            out[i] = Some(SubjectRecognition {
+                index: i as u32,
+                bbox,
+                taxon: None,
+                class_index: None,
+                confidence: None,
+                candidates: vec![],
+                failure: RecognitionFailureStage::Detection,
+                source: SubjectSource::Auto,
+                verified: false,
+            });
+        } else if should_route_direct_to_bird_specialist(detections, i) {
+            direct_bird_slots.push(i);
+            direct_bird_bboxes.push(bbox);
+        } else {
+            general_slots.push(i);
+            general_bboxes.push(bbox);
+        }
+    }
+
+    // 1. 高分干净鸟框直通 BirdTrace；低置信结论转入 BioCLIP 鸟纲核验，推理异常时无缝回退 BioCLIP 2
+    if !direct_bird_bboxes.is_empty() {
+        let bt_results = bc.classify_batch(catalog, img, &direct_bird_bboxes);
+        for ((slot, bbox), res) in direct_bird_slots
+            .into_iter()
+            .zip(direct_bird_bboxes.into_iter())
+            .zip(bt_results.into_iter())
+        {
+            match res {
+                Ok(c) if c.taxon.is_some() => {
+                    let conf = c.confidence.unwrap_or(0.0);
+                    let subj = classified_to_subject(slot as u32, bbox, Ok(c));
+                    if conf >= BIRD_SPECIALIST_VERIFY_BELOW_CONFIDENCE {
+                        out[slot] = Some(subj);
+                    } else {
+                        tracing::debug!(
+                            "[识别] BirdTrace 主体 {slot} 置信度偏低 ({conf:.1}% < {BIRD_SPECIALIST_VERIFY_BELOW_CONFIDENCE:.0}%)，补做 BioCLIP 鸟纲核验"
+                        );
+                        pending_verify_birdtrace.insert(slot, subj);
+                        general_slots.push(slot);
+                        general_bboxes.push(bbox);
+                    }
+                }
+                Ok(_) => {
+                    tracing::warn!("[识别] BirdTrace 主体 {slot} 未映射到物种，回退 BioCLIP 2");
+                    birdtrace_fallback_slots.insert(slot);
+                    general_slots.push(slot);
+                    general_bboxes.push(bbox);
+                }
+                Err(e) => {
+                    tracing::warn!("[识别] BirdTrace 主体 {slot} 推理异常，回退 BioCLIP 2: {e}");
+                    birdtrace_fallback_slots.insert(slot);
+                    general_slots.push(slot);
+                    general_bboxes.push(bbox);
+                }
+            }
+        }
+    }
+
+    // 2. 非鸟框 + 低分/冲突鸟框 + 低置信待核验框 + BirdTrace 回退框统一送 BioCLIP 2 批量推理
+    if !general_bboxes.is_empty() {
+        let bio_results = classifier.classify_batch(catalog, img, &general_bboxes);
+        let mut refine_slots = Vec::new();
+        let mut refine_bboxes = Vec::new();
+        for ((slot, bbox), res) in general_slots
+            .into_iter()
+            .zip(general_bboxes.into_iter())
+            .zip(bio_results.into_iter())
+        {
+            let bio_subj = classified_to_subject(slot as u32, bbox, res);
+            if let Some(bt_subj) = pending_verify_birdtrace.remove(&slot) {
+                // 低置信直通 BirdTrace 核验：BioCLIP 也确认为鸟纲则保留 BirdTrace 精认；
+                // 若 BioCLIP 判为非鸟（花/叶/虫等），改用 BioCLIP 结论让交叉验证剔除误检框。
+                if is_bird_taxon(bio_subj.taxon.as_ref()) {
+                    out[slot] = Some(bt_subj);
+                } else {
+                    tracing::debug!(
+                        "[识别] BirdTrace 主体 {slot} 未通过 BioCLIP 鸟纲核验（BioCLIP={:?}），交由交叉验证过滤",
+                        bio_subj.taxon.as_ref().map(|t| t.latin_name.as_str())
+                    );
+                    out[slot] = Some(bio_subj);
+                }
+                continue;
+            }
+            // 低分/冲突鸟框经 BioCLIP 确认为 Aves 后，再交 BirdTrace 精认
+            if !birdtrace_fallback_slots.contains(&slot)
+                && detections[slot].class_name == "bird"
+                && is_bird_taxon(bio_subj.taxon.as_ref())
+            {
+                refine_slots.push(slot);
+                refine_bboxes.push(bbox);
+            }
+            out[slot] = Some(bio_subj);
+        }
+
+        // 3. 对经 BioCLIP 验证为鸟纲的低分/冲突鸟框执行 BirdTrace 精认（失败保留 BioCLIP 结论）
+        if !refine_bboxes.is_empty() {
+            let refined = bc.classify_batch(catalog, img, &refine_bboxes);
+            for ((slot, bbox), res) in refine_slots
+                .into_iter()
+                .zip(refine_bboxes.into_iter())
+                .zip(refined.into_iter())
+            {
+                match res {
+                    Ok(c) if c.taxon.is_some() => {
+                        out[slot] = Some(classified_to_subject(slot as u32, bbox, Ok(c)));
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        tracing::warn!(
+                            "[识别] BirdTrace 精认主体 {slot} 失败，保留 BioCLIP 2 结论: {e}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    out.into_iter()
+        .enumerate()
+        .map(|(i, item)| {
+            item.unwrap_or_else(|| {
+                classified_to_subject(
+                    i as u32,
+                    detections[i].bbox,
+                    Err(RecognizeError::ClassificationOutputEmpty),
+                )
+            })
+        })
+        .collect()
+}
+
 /// 多主体批量分类（含小裁片保护）：
 /// - 正常尺寸图片（短边 ≥ `min_crop_short_side * 4`）中，原始框像素短边 `< min_crop_short_side` 的
 ///   极小裁片跳过 BioCLIP 推理，产出 `failure = Detection`（业务层「主体过小待复核」，不与
@@ -674,7 +908,7 @@ fn classify_subjects_batch_guarded(
         .collect()
 }
 
-/// 单主体分类（整图兜底 / 对焦点 / 手动框选路径）。
+/// 单主体分类（整图兜底路径，仅用全物种 BioCLIP 2，避免非鸟整图触发 BirdTrace 误报）。
 fn classify_single_subject(
     classifier: &mut dyn Classifier,
     catalog: &CatalogDb,
@@ -684,6 +918,31 @@ fn classify_single_subject(
 ) -> SubjectRecognition {
     let res = classifier.classify(catalog, img, bbox);
     classified_to_subject(index, bbox, res)
+}
+
+/// 手动框选 / 对焦点单主体分类：先用 BioCLIP 2 判别全物种；若确认为鸟纲（`Aves`）且
+/// BirdTrace 已启用，再用 BirdTrace 精认具体鸟种（失败则保留 BioCLIP 2 结论）。
+fn classify_single_subject_with_bird_refine(
+    classifier: &mut dyn Classifier,
+    bird_classifier: Option<&mut (dyn Classifier + 'static)>,
+    catalog: &CatalogDb,
+    img: &DynamicImage,
+    bbox: BBox,
+    index: u32,
+) -> SubjectRecognition {
+    let base = classify_single_subject(classifier, catalog, img, bbox, index);
+    if let Some(bc) = bird_classifier
+        && is_bird_taxon(base.taxon.as_ref())
+    {
+        match bc.classify(catalog, img, bbox) {
+            Ok(c) if c.taxon.is_some() => return classified_to_subject(index, bbox, Ok(c)),
+            Ok(_) => {}
+            Err(e) => {
+                tracing::warn!("[识别] BirdTrace 单框精认失败，保留 BioCLIP 2 结论: {e}");
+            }
+        }
+    }
+    base
 }
 
 fn classified_to_subject(
@@ -781,9 +1040,10 @@ pub(crate) fn stage_to_status(
 #[cfg(test)]
 mod tests {
     use super::{
-        RecognizeOptions, build_recognition, classify_subjects_batch_guarded,
+        RecognizeOptions, build_recognition, classify_detections_batch_guarded,
+        classify_single_subject_with_bird_refine, classify_subjects_batch_guarded,
         cross_validate_subjects, dedup_and_cap_subjects, focus_to_bbox, prune_subjects,
-        prune_subjects_with_limit, stage_to_status,
+        prune_subjects_with_limit, should_route_direct_to_bird_specialist, stage_to_status,
     };
     use crate::RecognizeError;
     use crate::catalog::CatalogDb;
@@ -1216,5 +1476,324 @@ mod tests {
         let kept = prune_subjects(vec![full.clone(), head], &["bird", "animal"]);
         assert_eq!(kept.len(), 1, "严格包含在整鸟框内的跨类局部碎片应合并去重");
         assert_eq!(kept[0].bbox, full.bbox);
+    }
+
+    fn temp_empty_catalog() -> (tempfile::TempDir, CatalogDb) {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db_path = dir.path().join("catalog.db");
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute(
+            "CREATE TABLE animal_info (id INTEGER PRIMARY KEY, latin_name TEXT, cn_name TEXT)",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+        let catalog = CatalogDb::open(&db_path).unwrap();
+        (dir, catalog)
+    }
+
+    struct StubClassifier {
+        tag: &'static str,
+        calls: Vec<BBox>,
+        /// 按调用顺序或固定返回的物种类别（"bird" | "plant" | "err"）
+        responder: Box<dyn Fn(BBox) -> Result<Classified, RecognizeError> + Send>,
+    }
+
+    impl StubClassifier {
+        fn fixed(tag: &'static str, kind: &'static str, cn: &'static str, conf: f32) -> Self {
+            Self {
+                tag,
+                calls: Vec::new(),
+                responder: Box::new(move |_| {
+                    if kind == "err" {
+                        return Err(RecognizeError::ClassificationOutputEmpty);
+                    }
+                    let ranks = if kind == "bird" {
+                        vec!["Animalia".into(), "Chordata".into(), "Aves".into()]
+                    } else {
+                        vec!["Plantae".into(), "Tracheophyta".into(), "Magnoliopsida".into()]
+                    };
+                    Ok(Classified {
+                        taxon: Some(TaxonMatch {
+                            taxon_id: None,
+                            cn_name: cn.into(),
+                            latin_name: format!("{tag} {kind}"),
+                            cn_level: CnLevel::Species,
+                            ranks,
+                        }),
+                        class_index: Some(1),
+                        confidence: Some(conf),
+                        candidates: vec![],
+                        failure: RecognitionFailureStage::None,
+                    })
+                }),
+            }
+        }
+    }
+
+    impl Classifier for StubClassifier {
+        fn classify(
+            &mut self,
+            _catalog: &CatalogDb,
+            _img: &image::DynamicImage,
+            bbox: BBox,
+        ) -> Result<Classified, RecognizeError> {
+            self.calls.push(bbox);
+            (self.responder)(bbox)
+        }
+
+        fn classify_batch(
+            &mut self,
+            catalog: &CatalogDb,
+            img: &image::DynamicImage,
+            bboxes: &[BBox],
+        ) -> Vec<Result<Classified, RecognizeError>> {
+            bboxes
+                .iter()
+                .map(|&b| self.classify(catalog, img, b))
+                .collect()
+        }
+
+        fn backend(&self) -> &'static str {
+            self.tag
+        }
+    }
+
+    #[test]
+    fn test_bird_specialist_routing_direct_gate_refine_and_false_bird_protection() {
+        let (_dir, catalog) = temp_empty_catalog();
+        let img = image::DynamicImage::ImageRgb8(image::RgbImage::new(1000, 1000));
+
+        let clean_bird = BBox::new(0.05, 0.05, 0.25, 0.25);
+        let low_score_bird = BBox::new(0.35, 0.05, 0.55, 0.25);
+        let conflict_false_bird = BBox::new(0.65, 0.05, 0.85, 0.25);
+        let real_flower = BBox::new(0.66, 0.06, 0.86, 0.26);
+
+        let dets = vec![
+            detect::DetectionResult {
+                bbox: clean_bird,
+                raw_score: 0.72,
+                class_name: "bird",
+            },
+            detect::DetectionResult {
+                bbox: low_score_bird,
+                raw_score: 0.31, // < 0.40：先 BioCLIP 门控，确认为鸟后再 BirdTrace 精认
+                class_name: "bird",
+            },
+            detect::DetectionResult {
+                bbox: conflict_false_bird,
+                raw_score: 0.65, // 与 flower 高度重叠：先 BioCLIP 裁定，不得直通 BirdTrace
+                class_name: "bird",
+            },
+            detect::DetectionResult {
+                bbox: real_flower,
+                raw_score: 0.60,
+                class_name: "flower",
+            },
+        ];
+
+        assert!(should_route_direct_to_bird_specialist(&dets, 0));
+        assert!(!should_route_direct_to_bird_specialist(&dets, 1));
+        assert!(!should_route_direct_to_bird_specialist(&dets, 2));
+        assert!(!should_route_direct_to_bird_specialist(&dets, 3));
+
+        // BioCLIP：low_score_bird 判为鸟（Aves），conflict_false_bird / real_flower 判为植物（Plantae）
+        let mut bioclip = StubClassifier {
+            tag: "bioclip",
+            calls: Vec::new(),
+            responder: Box::new(move |b| {
+                let is_low_bird = (b.x1 - low_score_bird.x1).abs() < 1e-4;
+                let (cn, ranks) = if is_low_bird {
+                    (
+                        "山麻雀",
+                        vec!["Animalia".into(), "Chordata".into(), "Aves".into()],
+                    )
+                } else {
+                    (
+                        "月季",
+                        vec!["Plantae".into(), "Tracheophyta".into(), "Magnoliopsida".into()],
+                    )
+                };
+                Ok(Classified {
+                    taxon: Some(TaxonMatch {
+                        taxon_id: None,
+                        cn_name: cn.into(),
+                        latin_name: if is_low_bird {
+                            "Passer rutilans".into()
+                        } else {
+                            "Rosa chinensis".into()
+                        },
+                        cn_level: CnLevel::Species,
+                        ranks,
+                    }),
+                    class_index: Some(1),
+                    confidence: Some(71.0),
+                    candidates: vec![],
+                    failure: RecognitionFailureStage::None,
+                })
+            }),
+        };
+        let mut birdtrace = StubClassifier::fixed("birdtrace", "bird", "麻雀", 98.5);
+
+        let classified = classify_detections_batch_guarded(
+            &mut bioclip,
+            Some(&mut birdtrace),
+            &catalog,
+            &img,
+            &dets,
+            32,
+        );
+
+        // clean_bird 直通 BirdTrace（不耗 BioCLIP）
+        assert!(!bioclip.calls.contains(&clean_bird));
+        assert!(birdtrace.calls.contains(&clean_bird));
+        assert_eq!(classified[0].taxon.as_ref().unwrap().cn_name, "麻雀");
+
+        // low_score_bird 先走 BioCLIP 确认是鸟，再由 BirdTrace 精认成「麻雀 98.5%」
+        assert!(bioclip.calls.contains(&low_score_bird));
+        assert!(birdtrace.calls.contains(&low_score_bird));
+        assert_eq!(classified[1].taxon.as_ref().unwrap().cn_name, "麻雀");
+        assert_eq!(classified[1].confidence, Some(98.5));
+
+        // conflict_false_bird 被 BioCLIP 识破为植物，绝不送 BirdTrace；再经交叉验证剔除，保留真花
+        assert!(bioclip.calls.contains(&conflict_false_bird));
+        assert!(!birdtrace.calls.contains(&conflict_false_bird));
+        assert!(!birdtrace.calls.contains(&real_flower));
+        let det_classes: Vec<&str> = dets.iter().map(|d| d.class_name).collect();
+        let pruned = prune_subjects(classified, &det_classes);
+        assert_eq!(pruned.len(), 3, "两只真鸟 + 一朵真花应保留，误检鸟框应被交叉验证剔除");
+        assert_eq!(pruned[2].taxon.as_ref().unwrap().cn_name, "月季");
+    }
+
+    #[test]
+    fn test_bird_specialist_runtime_error_falls_back_to_bioclip() {
+        let (_dir, catalog) = temp_empty_catalog();
+        let img = image::DynamicImage::ImageRgb8(image::RgbImage::new(1000, 1000));
+        let bbox = BBox::new(0.1, 0.1, 0.4, 0.4);
+        let dets = vec![detect::DetectionResult {
+            bbox,
+            raw_score: 0.85,
+            class_name: "bird",
+        }];
+        let mut bioclip = StubClassifier::fixed("bioclip", "bird", "白鹭", 72.0);
+        let mut broken_bt = StubClassifier::fixed("birdtrace", "err", "", 0.0);
+
+        let res = classify_detections_batch_guarded(
+            &mut bioclip,
+            Some(&mut broken_bt),
+            &catalog,
+            &img,
+            &dets,
+            32,
+        );
+        assert_eq!(res.len(), 1);
+        assert_eq!(res[0].failure, RecognitionFailureStage::None);
+        assert_eq!(res[0].taxon.as_ref().unwrap().cn_name, "白鹭");
+        assert_eq!(bioclip.calls, vec![bbox]);
+    }
+
+    #[test]
+    fn test_single_subject_with_bird_refine_only_refines_aves() {
+        let (_dir, catalog) = temp_empty_catalog();
+        let img = image::DynamicImage::ImageRgb8(image::RgbImage::new(600, 600));
+        let bbox = BBox::new(0.2, 0.2, 0.6, 0.6);
+
+        let mut bio_bird = StubClassifier::fixed("bioclip", "bird", "山麻雀", 71.0);
+        let mut bt = StubClassifier::fixed("birdtrace", "bird", "麻雀", 99.0);
+        let s_bird = classify_single_subject_with_bird_refine(
+            &mut bio_bird,
+            Some(&mut bt),
+            &catalog,
+            &img,
+            bbox,
+            0,
+        );
+        assert_eq!(s_bird.taxon.as_ref().unwrap().cn_name, "麻雀");
+        assert_eq!(bt.calls.len(), 1);
+
+        let mut bio_plant = StubClassifier::fixed("bioclip", "plant", "月季", 74.0);
+        let mut bt2 = StubClassifier::fixed("birdtrace", "bird", "麻雀", 99.0);
+        let s_plant = classify_single_subject_with_bird_refine(
+            &mut bio_plant,
+            Some(&mut bt2),
+            &catalog,
+            &img,
+            bbox,
+            0,
+        );
+        assert_eq!(s_plant.taxon.as_ref().unwrap().cn_name, "月季");
+        assert!(bt2.calls.is_empty(), "非鸟手动框选绝不能调用 BirdTrace");
+    }
+
+    #[test]
+    fn test_direct_birdtrace_low_confidence_is_verified_by_bioclip() {
+        let (_dir, catalog) = temp_empty_catalog();
+        let img = image::DynamicImage::ImageRgb8(image::RgbImage::new(1000, 1000));
+        let fake_leaf_bird = BBox::new(0.1, 0.1, 0.3, 0.3);
+        let real_distant_bird = BBox::new(0.5, 0.5, 0.7, 0.7);
+
+        let dets = vec![
+            detect::DetectionResult {
+                bbox: fake_leaf_bird,
+                raw_score: 0.62, // 高分误检鸟框（树叶）
+                class_name: "bird",
+            },
+            detect::DetectionResult {
+                bbox: real_distant_bird,
+                raw_score: 0.65, // 高分真鸟框，但 BirdTrace 仅给 45%
+                class_name: "bird",
+            },
+        ];
+
+        // BirdTrace 对两框都只给 45% (< 70%)
+        let mut bt = StubClassifier::fixed("birdtrace", "bird", "大斑啄木鸟", 45.0);
+        // BioCLIP 判 fake_leaf_bird 为银杏(Plantae)，判 real_distant_bird 为鸟(Aves)
+        let mut bio = StubClassifier {
+            tag: "bioclip",
+            calls: Vec::new(),
+            responder: Box::new(move |b| {
+                let is_real = (b.x1 - real_distant_bird.x1).abs() < 1e-4;
+                Ok(Classified {
+                    taxon: Some(TaxonMatch {
+                        taxon_id: None,
+                        cn_name: if is_real { "麻雀".into() } else { "银杏".into() },
+                        latin_name: if is_real {
+                            "Passer montanus".into()
+                        } else {
+                            "Ginkgo biloba".into()
+                        },
+                        cn_level: CnLevel::Species,
+                        ranks: if is_real {
+                            vec!["Animalia".into(), "Chordata".into(), "Aves".into()]
+                        } else {
+                            vec!["Plantae".into(), "Tracheophyta".into(), "Ginkgoopsida".into()]
+                        },
+                    }),
+                    class_index: Some(1),
+                    confidence: Some(72.0),
+                    candidates: vec![],
+                    failure: RecognitionFailureStage::None,
+                })
+            }),
+        };
+
+        let classified = classify_detections_batch_guarded(
+            &mut bio,
+            Some(&mut bt),
+            &catalog,
+            &img,
+            &dets,
+            32,
+        );
+        // 两框因 BirdTrace < 70% 都补跑了 BioCLIP 核验
+        assert_eq!(bio.calls.len(), 2);
+        // fake_leaf_bird 被替换为银杏，随后被交叉验证剔除
+        assert_eq!(classified[0].taxon.as_ref().unwrap().cn_name, "银杏");
+        // real_distant_bird 经 BioCLIP 确认为 Aves，保留 BirdTrace 精认结论
+        assert_eq!(classified[1].taxon.as_ref().unwrap().cn_name, "大斑啄木鸟");
+
+        let pruned = prune_subjects(classified, &["bird", "bird"]);
+        assert_eq!(pruned.len(), 1, "树叶误检鸟框必须被交叉验证剔除");
+        assert_eq!(pruned[0].bbox, real_distant_bird);
     }
 }

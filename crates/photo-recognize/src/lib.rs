@@ -23,6 +23,7 @@
 //! 的 `FolderDb` 模块完成，本 crate 只负责计算 `Recognition` 值对象。
 
 mod bioclip;
+mod birdtrace;
 mod catalog;
 mod classifier;
 mod detect;
@@ -41,6 +42,11 @@ pub use bioclip::{
     BioClipAssets, BioClipClassifier, CHINA_PROVINCES, DEFAULT_CONTEXT_PAD_RATIO,
     DEFAULT_MIN_CROP_SHORT_SIDE, RegionFilter, build_region_filter, crop_pixel_dimensions,
     expand_bbox_with_context, is_crop_too_small, MODEL_FILE as BIOCLIP_MODEL_FILE,
+};
+pub use birdtrace::{
+    BirdTraceClassifier, BirdTraceEntry, BirdTraceMap, BirdTraceRegionMode,
+    DEFAULT_SQUARE_PAD_SCALE, MAP_FILE as BIRDTRACE_MAP_FILE, MODEL_FILE as BIRDTRACE_MODEL_FILE,
+    NON_CHINA_LOGIT_PENALTY, build_birdtrace_region_mode, crop_square_context, rank_logits,
 };
 pub use catalog::CatalogDb;
 pub use classifier::{Classified, Classifier};
@@ -132,6 +138,9 @@ pub struct Recognizer {
     bird_detection_session: Option<Session>,
     /// 物种分类后端：分类 + 落到物种（BioCLIP，见 classifier.rs / bioclip.rs）
     classifier: Box<dyn Classifier>,
+    /// 可选专职鸟类分类后端（BirdTrace-FastViT-MA36-10K：`birdtrace.onnx` + `birdtrace_map.json`）；
+    /// 仅承接经检测器确认或 BioCLIP 验证为鸟纲的主体框，缺失时优雅降级全走 BioCLIP 2。
+    bird_classifier: Option<Box<dyn Classifier>>,
     catalog: CatalogDb,
     /// 检测模型（org_det）的 ONNX Runtime 执行提供程序（Windows 优先 DirectML，失败回退 CPU）
     detection_backend: Backend,
@@ -139,6 +148,8 @@ pub struct Recognizer {
     bird_detection_backend: Option<Backend>,
     /// 分类模型（bioclip2_model_int8）的 ONNX Runtime 执行提供程序（int8 量化模型固定走 CPU）
     classifier_execution_backend: Backend,
+    /// 专职鸟类分类模型（birdtrace.onnx，FP32）的 ONNX Runtime 执行提供程序（未加载时为 None）
+    bird_classifier_execution_backend: Option<Backend>,
 }
 
 impl Recognizer {
@@ -226,9 +237,55 @@ impl Recognizer {
         let classifier: Box<dyn Classifier> =
             Box::new(BioClipClassifier::with_region(session, assets, region));
 
+        // 可选专职鸟类分类后端（BirdTrace-FastViT-MA36-10K，FP32）：
+        // 仅当 models/birdtrace.onnx 与 data/taxon/birdtrace_map.json 均存在时加载；
+        // 缺失或加载失败时优雅降级全走 BioCLIP 2，绝不阻断全物种识别。
+        let birdtrace_model_path = models_dir.join(birdtrace::MODEL_FILE);
+        let birdtrace_map_path = taxon_dir.join(birdtrace::MAP_FILE);
+        let (bird_classifier, bird_classifier_execution_backend): (
+            Option<Box<dyn Classifier>>,
+            Option<Backend>,
+        ) = if birdtrace_model_path.exists() && birdtrace_map_path.exists() {
+            match load_model(&birdtrace_model_path).and_then(|(bt_sess, bt_backend)| {
+                BirdTraceClassifier::with_region(bt_sess, &taxon_dir, region)
+                    .map(|bt| (bt, bt_backend))
+            }) {
+                Ok((bt, bt_backend)) => {
+                    tracing::info!(
+                        "专职鸟类分类模型已启用 ({bt_backend}，{} 类): {}",
+                        bt.class_count(),
+                        birdtrace_model_path.display()
+                    );
+                    (Some(Box::new(bt)), Some(bt_backend))
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        "专职鸟类分类模型加载失败，将降级仅用 BioCLIP 2: {} — {e}",
+                        birdtrace_model_path.display()
+                    );
+                    (None, None)
+                }
+            }
+        } else if birdtrace_model_path.exists() {
+            tracing::warn!(
+                "检测到 {} 但缺少映射表 {}，专职鸟类分类未启用（将降级仅用 BioCLIP 2）",
+                birdtrace_model_path.display(),
+                birdtrace_map_path.display()
+            );
+            (None, None)
+        } else {
+            tracing::info!(
+                "未检测到可选专职鸟类分类模型 {}，全部物种使用 BioCLIP 2",
+                birdtrace_model_path.display()
+            );
+            (None, None)
+        };
+
         tracing::info!(
-            "识别器初始化完成，识别后端: {}，检测执行后端: {}，专职鸟检: {:?}，分类执行后端: {}（CPU intra_threads={}）",
+            "识别器初始化完成，识别后端: {}，专职鸟分: {:?}({:?})，检测执行后端: {}，专职鸟检: {:?}，分类执行后端: {}（CPU intra_threads={}）",
             classifier.backend(),
+            bird_classifier.as_ref().map(|c| c.backend()),
+            bird_classifier_execution_backend,
             detection_backend,
             bird_detection_backend,
             classifier_execution_backend,
@@ -239,10 +296,12 @@ impl Recognizer {
             detection_session,
             bird_detection_session,
             classifier,
+            bird_classifier,
             catalog,
             detection_backend,
             bird_detection_backend,
             classifier_execution_backend,
+            bird_classifier_execution_backend,
         })
     }
 
@@ -254,13 +313,23 @@ impl Recognizer {
     /// 当前识别是否启用了地区过滤（诊断/状态栏/冒烟用）。
     pub fn region_filter_active(&self) -> bool {
         self.classifier.region_filter_active()
+            || self
+                .bird_classifier
+                .as_ref()
+                .is_some_and(|c| c.region_filter_active())
     }
 
     /// 原地热切换地区过滤（<1ms），无需卸载重载 ONNX Session 或 npy。
     ///
-    /// 空串切回全国（关闭过滤）；返回切换后地区过滤是否生效。
+    /// 同步刷新 BioCLIP 与可选 BirdTrace 后端；空串切回全国（关闭过滤）；
+    /// 返回切换后地区过滤是否生效。
     pub fn set_region(&mut self, region: &str) -> bool {
-        self.classifier.set_region(region)
+        let bio = self.classifier.set_region(region);
+        let bird = self
+            .bird_classifier
+            .as_mut()
+            .is_some_and(|c| c.set_region(region));
+        bio || bird
     }
 
     /// 当前识别后端的资产版本（class_index 的语义依赖它），无版本信息时为 None。
@@ -292,6 +361,7 @@ impl Recognizer {
             &mut self.detection_session,
             self.bird_detection_session.as_mut(),
             &mut *self.classifier,
+            self.bird_classifier.as_deref_mut(),
             &self.catalog,
             input,
             mode,
@@ -355,6 +425,21 @@ impl Recognizer {
     /// 返回分类模型（`bioclip2_model_int8.onnx`）的推理执行后端。
     pub fn classifier_execution_backend(&self) -> Backend {
         self.classifier_execution_backend
+    }
+
+    /// 专职鸟类分类模型（`birdtrace.onnx`）是否已启用。
+    pub fn bird_classifier_active(&self) -> bool {
+        self.bird_classifier.is_some()
+    }
+
+    /// 返回专职鸟类分类后端标识（启用时为 `Some("birdtrace")`，未启用时为 `None`）。
+    pub fn bird_classifier_backend(&self) -> Option<&'static str> {
+        self.bird_classifier.as_ref().map(|c| c.backend())
+    }
+
+    /// 返回专职鸟类分类模型（`birdtrace.onnx`）的执行后端（未加载时为 `None`）。
+    pub fn bird_classifier_execution_backend(&self) -> Option<Backend> {
+        self.bird_classifier_execution_backend
     }
 }
 
@@ -721,6 +806,12 @@ mod tests {
             recognizer.bird_detector_active(),
             models_dir.join(BIRD_MODEL_FILE).exists(),
             "bird_det.onnx 存在时专职鸟类检测器应处于激活状态"
+        );
+        assert_eq!(
+            recognizer.bird_classifier_active(),
+            models_dir.join(BIRDTRACE_MODEL_FILE).exists()
+                && taxon_dir.join(BIRDTRACE_MAP_FILE).exists(),
+            "birdtrace.onnx 与 birdtrace_map.json 均存在时专职鸟类分类器应处于激活状态"
         );
         assert!(recognizer.asset_version().is_some(), "VERSION 应被读到");
         assert!(!recognizer.region_filter_active());
