@@ -1,15 +1,24 @@
 //! 预览锐度诊断：同一张 RAW 走各条图源，统一缩到显示尺寸后比锐度（拉普拉斯方差 / 平均梯度）。
 //! 用法: cargo run --release -p photo-engine --example raw_sharpness_check -- <file.RW2>
 //!
-//! 判读：显示尺寸下「派生 2560 母版」应与 AHD 全尺寸接近（说明 fit 预览不糊）；
+//! 判读：显示尺寸下「派生 2560 母版」应与全尺寸接近（说明 fit 预览不糊）；
 //! 「网格缩略图 440」是母版未就绪时的占位，明显更糊；
-//! 「1:1」两行差的倍数 = 当前 RAW 1:1 把母版放大的代价（photo-ui 未接 full 全分辨率路径）。
+//! 「1:1」两行对比全尺寸直出与 2560 母版放大的细节差距。
+use flashraw::{DecodeOptions, Demosaic, FlashRaw, OutputFormat};
 use photo_domain::{ImageFormat, SourceFile};
 use photo_engine::thumbnail::ThumbnailCache;
 use std::path::Path;
 
 fn to_luma(img: &image::RgbImage) -> image::GrayImage {
     image::DynamicImage::ImageRgb8(img.clone()).to_luma8()
+}
+
+fn rgba_to_rgb(rgba: &[u8], w: u32, h: u32) -> image::RgbImage {
+    let mut rgb = Vec::with_capacity((w * h * 3) as usize);
+    for px in rgba.chunks_exact(4) {
+        rgb.extend_from_slice(&px[..3]);
+    }
+    image::RgbImage::from_raw(w, h, rgb).unwrap()
 }
 
 fn lap_var(g: &image::GrayImage) -> f64 {
@@ -50,7 +59,11 @@ fn report(name: &str, rgb: &image::RgbImage) {
     );
     println!(
         "{name}: 源 {}x{} → 显示 812x{} | lapVar={:.1} 平均梯度={:.2}",
-        rgb.width(), rgb.height(), disp.height(), lap_var(&disp), grad(&disp)
+        rgb.width(),
+        rgb.height(),
+        disp.height(),
+        lap_var(&disp),
+        grad(&disp)
     );
 }
 
@@ -69,27 +82,49 @@ fn main() {
         file_size: std::fs::metadata(&path).ok().map(|m| m.len()),
     };
 
-    // AHD 全尺寸（1:1 应有的口径）
-    let img = rawlib::extract_image_with_options(&path, &rawlib::DecodeOptions::full()).unwrap();
-    let full = image::RgbImage::from_raw(img.width as u32, img.height as u32, img.data).unwrap();
-    report("AHD 全尺寸 full()      ", &full);
+    let raw = FlashRaw::open_path(&path).expect("FlashRaw 打开失败");
+
+    // 全尺寸（1:1 口径）
+    let frame = raw
+        .decode(DecodeOptions {
+            demosaic: Demosaic::Auto,
+            ..DecodeOptions::new(OutputFormat::Rgba8)
+        })
+        .unwrap();
+    let full = rgba_to_rgb(frame.as_u8().unwrap(), frame.width(), frame.height());
+    report("FlashRaw 全尺寸 Auto   ", &full);
 
     // 相机内嵌 JPEG
-    let thumb = rawlib::extract_thumbnail_with_info(&path).unwrap();
-    report("相机内嵌 JPEG          ", &bytes_to_rgb(&thumb.data));
+    if let Some(prev) = raw.preview() {
+        let bytes = raw.preview_bytes(prev).unwrap();
+        report("相机内嵌 JPEG          ", &bytes_to_rgb(bytes));
+    }
 
     let cache = ThumbnailCache::new(std::env::temp_dir().join("raw_sharpness_check_cache"));
-    report("母版 u32::MAX (4096)   ", &bytes_to_rgb(&cache.get_or_generate(&source, u32::MAX, None).unwrap()));
-    report("派生母版 2560（预览用） ", &bytes_to_rgb(&cache.get_or_generate(&source, 2560, None).unwrap()));
-    report("网格缩略图 440（占位）  ", &bytes_to_rgb(&cache.get_or_generate(&source, 440, None).unwrap()));
+    report(
+        "母版 u32::MAX (Half)   ",
+        &bytes_to_rgb(&cache.get_or_generate(&source, u32::MAX, None).unwrap()),
+    );
+    report(
+        "派生母版 2560（预览用） ",
+        &bytes_to_rgb(&cache.get_or_generate(&source, 2560, None).unwrap()),
+    );
+    report(
+        "网格缩略图 440（占位）  ",
+        &bytes_to_rgb(&cache.get_or_generate(&source, 440, None).unwrap()),
+    );
 
-    // 1:1：AHD 中心裁切 vs 2560 母版放大到自然尺寸后中心裁切
+    // 1:1：全尺寸中心裁切 vs 2560 母版放大到自然尺寸后中心裁切
     let crop = |src: &image::RgbImage| {
         let (w, h) = (src.width(), src.height());
         image::imageops::crop_imm(src, (w - 812) / 2, (h - 541) / 2, 812, 541).to_image()
     };
     let l = to_luma(&crop(&full));
-    println!("真 1:1 (AHD 全尺寸中心裁切): lapVar={:.1} 平均梯度={:.2}", lap_var(&l), grad(&l));
+    println!(
+        "真 1:1 (FlashRaw 全尺寸中心裁切): lapVar={:.1} 平均梯度={:.2}",
+        lap_var(&l),
+        grad(&l)
+    );
     let master2560 = bytes_to_rgb(&cache.get_or_generate(&source, 2560, None).unwrap());
     let up = image::imageops::resize(
         &master2560,
@@ -98,5 +133,9 @@ fn main() {
         image::imageops::FilterType::Triangle,
     );
     let l = to_luma(&crop(&up));
-    println!("当前 RAW 1:1 (2560 母版放大): lapVar={:.1} 平均梯度={:.2}", lap_var(&l), grad(&l));
+    println!(
+        "2560 母版放大至 1:1 中心裁切    : lapVar={:.1} 平均梯度={:.2}",
+        lap_var(&l),
+        grad(&l)
+    );
 }

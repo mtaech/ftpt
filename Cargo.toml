@@ -5,7 +5,6 @@ members = [
     "crates/photo-engine",
     "crates/photo-config",
     "crates/photo-recognize",
-    "crates/rawlib",
     "crates/photo-ui",
 ]
 
@@ -16,11 +15,11 @@ edition = "2024"
 [workspace.dependencies]
 chrono = { version = "0.4", features = ["serde"] }
 dirs = "6"
+flashraw = "0.7.0"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "tiff", "webp", "bmp", "gif"] }
 jpeg-decoder = "0.3"
 ort = { version = "=2.0.0-rc.12", features = ["directml"] }
 parking_lot = "0.12"
-rawlib = { path = "crates/rawlib" }
 rayon = "1"
 rfd = "0.14"
 rusqlite = { version = "0.40", features = ["bundled"] }
@@ -47,7 +46,19 @@ version = "3"
 [profile.dev.package.image]
 opt-level = 3
 
-[profile.dev.package.rawlib]
+[profile.dev.package.flashraw]
+opt-level = 3
+
+[profile.dev.package.flashraw-core]
+opt-level = 3
+
+[profile.dev.package.flashraw-codecs]
+opt-level = 3
+
+[profile.dev.package.flashraw-formats]
+opt-level = 3
+
+[profile.dev.package.moxcms]
 opt-level = 3
 
 [profile.dev.package.rusqlite]

@@ -17,8 +17,7 @@ pub enum ThumbnailError {
     #[error("RAW extraction error: {0}")]
     Raw(String),
     /// 源文件为空（0 字节）。单独一个变体，是为了让调用方给出「文件是空的」这种
-    /// 可行动的提示——同样的情况下 LibRaw 只会抛 `-100009 Input/output error`，
-    /// 看起来像程序/驱动故障，实际原因通常是复制或传输中断留下的空壳文件。
+    /// 可行动的提示——避免空壳文件进入 RAW / 常规图解码器产生难懂的底层 I/O 或格式错误。
     #[error("源文件为空（0 字节），可能是复制或传输中断")]
     EmptyFile,
     #[error("Cancelled")]
@@ -351,8 +350,8 @@ impl ThumbnailCache {
     /// 缓存键（`{:016x}.jpg`）：供 phash 近重复检测按同键直接读磁盘缓存（零解码）
     pub fn cache_key(&self, source: &SourceFile, size: u32, variant: &str) -> String {
         use std::hash::{Hash, Hasher};
-        // 缓存格式版本：解码逻辑修复（如行宽错位）时递增，旧缓存自动失效
-        const CACHE_VERSION: u8 = 5;
+        // 缓存格式版本：解码逻辑变更（如切换至 FlashRaw Tone::Standard 机内口径与精确裁剪）时递增，旧缓存自动失效
+        const CACHE_VERSION: u8 = 6;
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         CACHE_VERSION.hash(&mut hasher);
         // 变体：std（half_size 母版/常规图）与 full（全尺寸母版）分开，键互不冲突
@@ -401,17 +400,25 @@ impl ThumbnailCache {
 
 
 
+/// RAW 16-bit 解码档位（供调整母版与全尺寸导出共用）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RawDecodeProfile {
+    /// 预览 / 调整母版：2×2 HalfSize 合并（快 ~7×，分辨率减半）
+    Preview,
+    /// 全尺寸高质量：自动按传感器选择最佳去马赛克（Bayer→AHD，X-Trans→EdgeAware）
+    Quality,
+}
+
 /// 从 RAW 解码用于预览的图像，返回 JPEG 字节，长边缩放到 `max_size` 以内（`u32::MAX` 表示不缩放）。
 /// 在 worker 线程中调用。
 ///
-/// 策略：内嵌 JPEG 足够大（长边 ≥ 2048，如 Panasonic RW2 / 部分 DNG）时直接使用（快，
-/// 且颜色即相机机内口径）；小内嵌（多数相机 160-640px）不再使用——放大会糊，
-/// 直接完整解码（half_size + 自动亮度 + 相机白平衡，见 `display_preview_options`）。
+/// 策略：内嵌 JPEG 足够大（长边 ≥ 2048，如部分全尺寸内嵌预览）时直接使用（快，
+/// 且颜色即相机机内口径）；较小内嵌走 FlashRaw `HalfSize` + `Tone::Standard` + 相机白平衡完整解码。
 pub fn decode_raw_preview(path: &Path, max_size: u32) -> Result<Vec<u8>, ThumbnailError> {
     decode_raw_impl(path, max_size, None)
 }
 
-/// RAW 16-bit 母版解码（half_size + 16bit + 自动亮度 + sRGB + 相机白平衡，ADR 0007）。
+/// RAW 16-bit 母版解码（HalfSize + 16-bit sRGB + `Tone::Standard` + 相机白平衡，ADR 0007）。
 /// 返回 RGB16 缓冲，供参数化调整：**参数变更只重算像素变换，不重复解码**——
 /// 16-bit 母版是 slider 拖动实时性的前提。在 worker 线程中调用。
 /// 不落磁盘（内存缓冲，随焦点图淘汰，见性能预算 ≤40MB/张）。
@@ -419,52 +426,52 @@ pub fn decode_raw_preview16(
     path: &Path,
     cancel: Option<&AtomicBool>,
 ) -> Result<Rgb16Image, ThumbnailError> {
-    decode_raw16_with_options(path, &rawlib::DecodeOptions::preview16(), cancel)
+    decode_raw16(path, RawDecodeProfile::Preview, cancel)
 }
 
-/// 按指定选项解码 RAW 为 16-bit RGB 缓冲（小端 ushort RGB 交织 → Rgb16Image）。
-/// 供调整母版（half_size）与导出（全尺寸 quality）共用。
-pub fn decode_raw16_with_options(
+/// 按指定档位解码 RAW 为 16-bit RGB 缓冲（sRGB + `Tone::Standard` + 相机白平衡 + 自动旋正）。
+/// 供调整母版（`Preview`）与全尺寸导出（`Quality`）共用。
+pub fn decode_raw16(
     path: &Path,
-    opts: &rawlib::DecodeOptions,
+    profile: RawDecodeProfile,
     cancel: Option<&AtomicBool>,
 ) -> Result<Rgb16Image, ThumbnailError> {
     ensure_non_empty(path, None)?;
     if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
         return Err(ThumbnailError::Cancelled);
     }
-    let path_str = path.to_string_lossy();
-    let img = rawlib::extract_image_with_options(path_str.as_ref(), opts).map_err(|e| {
-        tracing::error!("16-bit 解码失败: {} — {e}", path.display());
+    let raw = flashraw::FlashRaw::open_path(path).map_err(|e| {
+        tracing::error!("16-bit RAW 打开失败: {} — {e}", path.display());
         ThumbnailError::Raw(e.to_string())
     })?;
+    let frame = raw.decode(flashraw_options_16(profile)).map_err(|e| {
+        tracing::error!("16-bit RAW 解码失败: {} — {e}", path.display());
+        ThumbnailError::Raw(e.to_string())
+    })?;
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return Err(ThumbnailError::Cancelled);
+    }
+    let width = frame.width();
+    let height = frame.height();
+    let data = match frame.data {
+        flashraw::RawPixelData::U16(v) => v,
+        other => {
+            return Err(ThumbnailError::Raw(format!(
+                "16-bit 解码输出格式异常: {}（期望 U16，实际 {} bytes）",
+                path.display(),
+                other.byte_len()
+            )));
+        }
+    };
     tracing::info!(
-        "16-bit 解码成功: {} ({}×{} {}-bit)",
+        "16-bit 解码成功: {} ({width}×{height}, {:?}, {:.1}ms)",
         path.display(),
-        img.width,
-        img.height,
-        img.bits
+        profile,
+        frame.stats.total_ms
     );
-    if img.bits != 16 {
-        return Err(ThumbnailError::Raw(format!(
-            "解码输出位深异常: {}（期望 16，实际 {}）",
-            path.display(),
-            img.bits
-        )));
-    }
-    // LibRaw 16-bit 输出为小端 ushort RGB 交织（本机字节序，x86/ARM LE）
-    let mut data = Vec::with_capacity(img.data.len() / 2);
-    for ch in img.data.chunks_exact(2) {
-        data.push(u16::from_le_bytes([ch[0], ch[1]]));
-    }
     let data_len = data.len();
-    Rgb16Image::from_raw(img.width as u32, img.height as u32, data).ok_or_else(|| {
-        tracing::error!(
-            "16-bit 缓冲尺寸不符: {}×{} got {}",
-            img.width,
-            img.height,
-            data_len
-        );
+    Rgb16Image::from_raw(width, height, data).ok_or_else(|| {
+        tracing::error!("16-bit 缓冲尺寸不符: {width}×{height} got {data_len}");
         ThumbnailError::Image(image::ImageError::IoError(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "16-bit buffer size mismatch",
@@ -507,18 +514,15 @@ pub fn decode_image_for_recognition(
             read_file_reusable(path, |raw| decode_bytes_for_recognition(raw, max_side))?
         }
         ImageFormat::Raw(_) => {
-            let path_str = path.to_string_lossy();
-            if let Ok(thumb) = rawlib::extract_thumbnail_with_info(path_str.as_ref()) {
-                let long_edge = embedded_long_edge(&thumb);
-                if thumb.format == rawlib::ImageFormat::Jpeg
-                    && long_edge >= EMBEDDED_RECOGNITION_MIN_EDGE
-                {
-                    return decode_bytes_for_recognition(&thumb.data, max_side);
+            if let Ok(raw) = flashraw::FlashRaw::open_path(path)
+                && let Some((preview, bytes)) = largest_jpeg_preview(&raw)
+            {
+                let long_edge = embedded_preview_long_edge(preview, bytes);
+                if long_edge >= EMBEDDED_RECOGNITION_MIN_EDGE {
+                    return decode_bytes_for_recognition(bytes, max_side);
                 }
                 tracing::debug!(
-                    "RAW 内嵌缩略图不满足识别要求（format={:?}, long_edge={}px），回退完整预览解码: {}",
-                    thumb.format,
-                    long_edge,
+                    "RAW 内嵌缩略图不满足识别要求（long_edge={long_edge}px），回退完整预览解码: {}",
                     path.display()
                 );
             }
@@ -715,100 +719,158 @@ fn decode_jpeg_dct_rgb8(bytes: &[u8], max_side: u32) -> Result<image::RgbImage, 
     })
 }
 
-/// 显示/分析用 8-bit RAW 预览选项：half_size + bilinear + sRGB + 相机白平衡，
-/// **自动亮度保持开启**——与 `full()`/`preview16()` 同曝光口径。
-///
-/// rawlib 的 `preview()` 预设为省一趟全图直方图扫描而关闭自动亮度（`no_auto_bright`），
-/// 结果 RAW 母版比机内 JPEG 明显偏暗（实测 P1082800.RW2：luma 48 vs 机内 JPEG 76，
-/// 约 -0.6EV），且与 1:1 全尺寸解码亮度对不上（fit↔1:1 会跳亮）。显示口径统一用本函数。
-fn display_preview_options() -> rawlib::DecodeOptions {
-    rawlib::DecodeOptions {
-        no_auto_bright: false,
-        ..rawlib::DecodeOptions::preview()
+/// 显示/分析用 8-bit RAW 预览选项：HalfSize（2×2 合并）+ `Tone::Auto`（即 `Standard`）+ 相机白平衡。
+/// 与全尺寸 / 16-bit 调整母版共用同一相机曝光偏移与 S-曲线，fit ↔ 1:1 亮度色彩完全一致。
+fn display_preview_options() -> flashraw::DecodeOptions {
+    flashraw::DecodeOptions {
+        demosaic: flashraw::Demosaic::HalfSize,
+        ..flashraw::DecodeOptions::new(flashraw::OutputFormat::Rgba8)
     }
 }
 
-/// 内嵌缩略图长边。LibRaw 的 `libraw_processed_image_t` 对 JPEG 类型**不填宽度/高度**
-/// （恒为 0），只有位图缩略图才有尺寸——所以必须自己解 JPEG 头，
-/// 否则「大内嵌直接当母版」的快路径永远不触发，每张 RAW 预览都要付完整解码代价。
-fn embedded_long_edge(thumb: &rawlib::ThumbnailData) -> u32 {
-    if let Some((w, h)) = jpeg_dimensions(&thumb.data) {
-        return w.max(h);
+/// 1:1 全尺寸 8-bit RAW 解码选项：`Demosaic::Auto`（Bayer→AHD，X-Trans→EdgeAware）+ `Tone::Standard` + 相机白平衡。
+fn full_quality_options_8() -> flashraw::DecodeOptions {
+    flashraw::DecodeOptions {
+        demosaic: flashraw::Demosaic::Auto,
+        ..flashraw::DecodeOptions::new(flashraw::OutputFormat::Rgba8)
     }
-    u32::from(thumb.width).max(u32::from(thumb.height))
+}
+
+/// 16-bit RAW 解码选项（供调整母版与全尺寸导出共用）。
+fn flashraw_options_16(profile: RawDecodeProfile) -> flashraw::DecodeOptions {
+    let demosaic = match profile {
+        RawDecodeProfile::Preview => flashraw::Demosaic::HalfSize,
+        RawDecodeProfile::Quality => flashraw::Demosaic::Auto,
+    };
+    flashraw::DecodeOptions {
+        demosaic,
+        ..flashraw::DecodeOptions::new(flashraw::OutputFormat::Rgb16)
+    }
+}
+
+/// 从已打开的 RAW 文件中筛选尺寸最大的 JPEG 内嵌预览（零拷贝返回字节切片）。
+fn largest_jpeg_preview<'a>(
+    raw: &'a flashraw::FlashRaw<'a>,
+) -> Option<(&'a flashraw::PreviewInfo, &'a [u8])> {
+    let best = raw
+        .previews()
+        .iter()
+        .filter(|p| p.encoding == flashraw::PreviewEncoding::Jpeg && p.length > 0)
+        .max_by_key(|p| (u64::from(p.width) * u64::from(p.height), p.length))?;
+    let bytes = raw.preview_bytes(best).ok()?;
+    if bytes.is_empty() {
+        return None;
+    }
+    Some((best, bytes))
+}
+
+/// 内嵌 JPEG 预览长边：优先取容器声明的宽高，若为 0 则从 JPEG 头部解析真实尺寸，
+/// 避免个别容器未在 IFD 填写内嵌尺寸时漏掉「大内嵌直接当母版」的快路径。
+fn embedded_preview_long_edge(preview: &flashraw::PreviewInfo, bytes: &[u8]) -> u32 {
+    let declared = preview.width.max(preview.height);
+    if declared > 0 {
+        return declared;
+    }
+    jpeg_dimensions(bytes)
+        .map(|(w, h)| w.max(h))
+        .unwrap_or(0)
 }
 
 /// RAW 解码共用实现。`cancel` 为合作式取消令牌：完整解码（慢操作）前检查一次。
 fn decode_raw_impl(path: &Path, size: u32, cancel: Option<&AtomicBool>) -> Result<Vec<u8>, ThumbnailError> {
     ensure_non_empty(path, None)?;
-    let path_str = path.to_string_lossy();
-    // 快路径：内嵌 JPEG 长边 ≥ 2048（大内嵌，如 RW2/DNG 全尺寸预览）直接用，省完整解码。
-    // 小内嵌不再返回：160×120 放大到预览/全分辨率会糊，统一走完整解码。
-    if let Ok(thumb) = rawlib::extract_thumbnail_with_info(path_str.as_ref()) {
-        let long_edge = embedded_long_edge(&thumb);
-        if thumb.format == rawlib::ImageFormat::Jpeg && long_edge >= EMBEDDED_MASTER_MIN_EDGE {
-            return resize_jpeg(&thumb.data, size);
+    let raw = flashraw::FlashRaw::open_path(path).map_err(|e| {
+        tracing::error!("RAW 打开失败: {} — {e}", path.display());
+        ThumbnailError::Raw(e.to_string())
+    })?;
+    // 快路径：内嵌 JPEG 长边 ≥ 2048（大内嵌，如部分全尺寸预览）直接用，省完整解码。
+    // 较小内嵌（如 1920/640/160px）统一走 FlashRaw HalfSize 完整解码。
+    if let Some((preview, bytes)) = largest_jpeg_preview(&raw) {
+        let long_edge = embedded_preview_long_edge(preview, bytes);
+        if long_edge >= EMBEDDED_MASTER_MIN_EDGE {
+            return resize_jpeg(bytes, size);
         }
         tracing::debug!(
             "内嵌缩略图过小（长边 {long_edge}px），走完整解码: {}",
             path.display()
         );
     } else {
-        tracing::debug!("无内嵌缩略图，走完整解码: {}", path.display());
+        tracing::debug!("无 JPEG 内嵌缩略图，走完整解码: {}", path.display());
     }
-    // 完整 RAW 解码（half_size 预览选项：输出分辨率减半，约 4x 加速）前检查取消
+    // 完整 RAW 解码（HalfSize 预览选项：2×2 合并 + Standard 色调）前检查取消
     if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
         return Err(ThumbnailError::Cancelled);
     }
-    let img = rawlib::extract_image_with_options(
-        path_str.as_ref(),
-        &display_preview_options(),
-    )
-    .map_err(|e| {
+    let frame = raw.decode(display_preview_options()).map_err(|e| {
         tracing::error!("完整解码失败: {} — {e}", path.display());
         ThumbnailError::Raw(e.to_string())
     })?;
-    tracing::info!("完整解码成功: {} ({}×{})", path.display(), img.width, img.height);
-    encode_bitmap_to_jpeg(&img, size)
-}
-
-/// 从 RAW 提取内嵌缩略图（相机写入的 JPEG，160-640px，约 50ms）。
-/// 用作缩略图即时占位（放大略糊），清晰版由母版解码升级后替换。
-/// 在 worker 线程中调用。
-pub fn decode_raw_embedded_thumb(path: &Path, size: u32) -> Result<Vec<u8>, ThumbnailError> {
-    ensure_non_empty(path, None)?;
-    let path_str = path.to_string_lossy();
-    let thumb = rawlib::extract_thumbnail_with_info(path_str.as_ref())
-        .map_err(|e| ThumbnailError::Raw(e.to_string()))?;
-    if thumb.format != rawlib::ImageFormat::Jpeg {
-        return Err(ThumbnailError::Raw("内嵌缩略图非 JPEG".into()));
-    }
-    // 内嵌小图通常小于目标尺寸：resize_jpeg 小图原样返回（不放大，保持原尺寸占位）
-    resize_jpeg(&thumb.data, size)
-}
-
-/// RAW 全尺寸解码（1:1 像素级查看）：AHD 去马赛克 + 8bit + 自动亮度，不缩放。
-/// 相对 half_size 预览慢 4-8x（24MP 约 3-5s），配合磁盘缓存与取消令牌。
-/// 在 worker 线程中调用。
-fn decode_raw_full(path: &Path, cancel: Option<&AtomicBool>) -> Result<Vec<u8>, ThumbnailError> {
-    ensure_non_empty(path, None)?;
-    // 完整 RAW 解码（慢操作）前检查取消
     if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
         return Err(ThumbnailError::Cancelled);
     }
-    let path_str = path.to_string_lossy();
-    let img = rawlib::extract_image_with_options(path_str.as_ref(), &rawlib::DecodeOptions::full())
-        .map_err(|e| {
-            tracing::error!("全尺寸解码失败: {} — {e}", path.display());
-            ThumbnailError::Raw(e.to_string())
-        })?;
+    let rgba = frame.as_u8().ok_or_else(|| {
+        ThumbnailError::Raw(format!("RAW 解码输出非 RGBA8: {}", path.display()))
+    })?;
     tracing::info!(
-        "全尺寸解码成功: {} ({}×{})",
+        "完整解码成功: {} ({}×{}, {:.1}ms)",
         path.display(),
-        img.width,
-        img.height
+        frame.width(),
+        frame.height(),
+        frame.stats.total_ms
     );
-    encode_bitmap_to_jpeg(&img, u32::MAX)
+    encode_rgba8_to_jpeg(rgba, frame.width(), frame.height(), size)
+}
+
+/// 直接提取 RAW 相机内嵌 JPEG 的原始字节（零解码、零缩放、零重编码，约 1–3ms）。
+/// 优先取容器内面积最大的 JPEG 预览，供「复制 RAW 图片到剪贴板」等需要机内直出图字节的场景使用。
+pub fn extract_raw_embedded_jpeg(path: &Path) -> Result<Vec<u8>, ThumbnailError> {
+    ensure_non_empty(path, None)?;
+    let raw = flashraw::FlashRaw::open_path(path).map_err(|e| ThumbnailError::Raw(e.to_string()))?;
+    let (_, bytes) = largest_jpeg_preview(&raw)
+        .ok_or_else(|| ThumbnailError::Raw("RAW 无 JPEG 内嵌预览".into()))?;
+    Ok(bytes.to_vec())
+}
+
+/// 从 RAW 提取内嵌缩略图（相机写入的 JPEG，约 1–3ms 零解包提取）。
+/// 用作网格缩略图快路径，失败由调用方回退完整解码。在 worker 线程中调用。
+pub fn decode_raw_embedded_thumb(path: &Path, size: u32) -> Result<Vec<u8>, ThumbnailError> {
+    ensure_non_empty(path, None)?;
+    let raw = flashraw::FlashRaw::open_path(path).map_err(|e| ThumbnailError::Raw(e.to_string()))?;
+    let (_, bytes) = largest_jpeg_preview(&raw)
+        .ok_or_else(|| ThumbnailError::Raw("RAW 无 JPEG 内嵌缩略图".into()))?;
+    // 内嵌小图通常小于目标尺寸：resize_jpeg 小图原样返回（不放大，保持原尺寸占位）
+    resize_jpeg(bytes, size)
+}
+
+/// RAW 全尺寸解码（1:1 像素级查看）：`Demosaic::Auto`（AHD/EdgeAware）+ 8-bit sRGB + `Tone::Standard`，不缩放。
+/// 配合磁盘缓存与取消令牌，在 worker 线程中调用。
+fn decode_raw_full(path: &Path, cancel: Option<&AtomicBool>) -> Result<Vec<u8>, ThumbnailError> {
+    ensure_non_empty(path, None)?;
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return Err(ThumbnailError::Cancelled);
+    }
+    let raw = flashraw::FlashRaw::open_path(path).map_err(|e| {
+        tracing::error!("全尺寸 RAW 打开失败: {} — {e}", path.display());
+        ThumbnailError::Raw(e.to_string())
+    })?;
+    let frame = raw.decode(full_quality_options_8()).map_err(|e| {
+        tracing::error!("全尺寸解码失败: {} — {e}", path.display());
+        ThumbnailError::Raw(e.to_string())
+    })?;
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return Err(ThumbnailError::Cancelled);
+    }
+    let rgba = frame.as_u8().ok_or_else(|| {
+        ThumbnailError::Raw(format!("全尺寸解码输出非 RGBA8: {}", path.display()))
+    })?;
+    tracing::info!(
+        "全尺寸解码成功: {} ({}×{}, {:.1}ms)",
+        path.display(),
+        frame.width(),
+        frame.height(),
+        frame.stats.total_ms
+    );
+    encode_rgba8_to_jpeg(rgba, frame.width(), frame.height(), u32::MAX)
 }
 
 /// 按目标尺寸选缩放滤波器：缩略图用 Triangle（快），预览/大图用 CatmullRom（兼顾速度与细节）。
@@ -1240,22 +1302,37 @@ fn decode_jpeg_scaled_reader<R: std::io::BufRead + std::io::Seek>(
     encode_rgb8_jpeg(&resized, jpeg_quality_for(size))
 }
 
-/// 将 rawlib 解码出的 RGB bitmap 编码为 JPEG，缩放到目标尺寸（`u32::MAX` = 不缩放，母版原尺寸）。
-fn encode_bitmap_to_jpeg(img: &rawlib::ThumbnailData, size: u32) -> Result<Vec<u8>, ThumbnailError> {
-    let rgb = image::RgbImage::from_raw(img.width as u32, img.height as u32, img.data.clone())
-        .ok_or_else(|| {
-            tracing::error!(
-                "bitmap buffer size mismatch: expected {} bytes, got {}",
-                img.width as usize * img.height as usize * 3,
-                img.data.len()
-            );
-            ThumbnailError::Image(image::ImageError::IoError(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "bitmap buffer size mismatch",
-            )))
-        })?;
+/// 将 FlashRaw 解码出的 RGBA8 帧剥离 alpha 通道后编码为 JPEG，缩放到目标尺寸（`u32::MAX` = 不缩放）。
+fn encode_rgba8_to_jpeg(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    size: u32,
+) -> Result<Vec<u8>, ThumbnailError> {
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|n| n.checked_mul(4))
+        .unwrap_or(0);
+    if rgba.len() != expected {
+        tracing::error!(
+            "RGBA8 buffer size mismatch: expected {expected} bytes ({width}×{height}), got {}",
+            rgba.len()
+        );
+        return Err(ThumbnailError::Image(image::ImageError::IoError(
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "RGBA8 buffer size mismatch"),
+        )));
+    }
+    let mut rgb_bytes = Vec::with_capacity((width as usize) * (height as usize) * 3);
+    for px in rgba.chunks_exact(4) {
+        rgb_bytes.extend_from_slice(&px[..3]);
+    }
+    let rgb = image::RgbImage::from_raw(width, height, rgb_bytes).ok_or_else(|| {
+        ThumbnailError::Image(image::ImageError::IoError(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "RGB8 buffer construction failed",
+        )))
+    })?;
     let quality = jpeg_quality_for(size);
-    // u32::MAX 不缩放，其余走整数盒滤预降采样 + 精准缩放
     let out = if size == u32::MAX {
         rgb
     } else {
@@ -1283,34 +1360,50 @@ mod tests {
         Ok(())
     }
 
-    /// LibRaw 对 JPEG 内嵌图不填 width/height（恒 0）：长边必须从 JPEG 头解析，
-    /// 否则「内嵌 ≥2048 直接当母版」的快路径永远不触发（回归：显示母版偏暗 + 白解码）。
+    /// 容器未填写内嵌预览宽高（为 0）时，长边必须从 JPEG 头解析，
+    /// 否则「内嵌 ≥2048 直接当母版」的快路径会漏判。
     #[test]
-    fn test_embedded_long_edge_reads_jpeg_header_when_libraw_dims_are_zero() {
+    fn test_embedded_preview_long_edge_reads_jpeg_header_when_dims_are_zero() {
         let mut buf = Cursor::new(Vec::new());
         image::DynamicImage::ImageRgb8(image::RgbImage::new(64, 40))
             .write_to(&mut buf, image::ImageFormat::Jpeg)
             .unwrap();
-        let thumb = rawlib::ThumbnailData {
-            format: rawlib::ImageFormat::Jpeg,
-            width: 0,
-            height: 0,
-            colors: 0,
-            bits: 0,
-            data: buf.into_inner(),
-        };
-        assert_eq!(embedded_long_edge(&thumb), 64);
+        let bytes = buf.into_inner();
+        let preview = flashraw::PreviewInfo::new(
+            0,
+            bytes.len() as u64,
+            0,
+            0,
+            flashraw::PreviewEncoding::Jpeg,
+            flashraw::Orientation::Normal,
+            flashraw::PreviewKind::Preview,
+        );
+        assert_eq!(embedded_preview_long_edge(&preview, &bytes), 64);
     }
 
-    /// 显示母版必须保留自动亮度：rawlib preview 预设默认关闭它，会让 RAW 预览
-    /// 比机内 JPEG 暗约 0.6EV（实测 luma 48 vs 76），且与 1:1 全尺寸解码亮度不一致。
+    /// 显示母版与全尺寸/16-bit 统一走 `Tone::Auto`（即 `Standard`）+ 相机白平衡，
+    /// 确保预览、1:1 与调整页曝光/色彩口径一致。
     #[test]
-    fn test_display_preview_options_keep_auto_bright() {
-        let opts = display_preview_options();
-        assert!(!opts.no_auto_bright, "RAW 显示母版不得关闭自动亮度");
-        assert!(opts.half_size, "显示母版走 half_size（约 4x 加速）");
-        assert!(opts.use_camera_wb, "必须使用相机白平衡");
-        assert_eq!(opts.output_bps, 8);
+    fn test_flashraw_decode_options_consistent_tone_and_wb() {
+        let prev = display_preview_options();
+        assert_eq!(prev.output, flashraw::OutputFormat::Rgba8);
+        assert_eq!(prev.demosaic, flashraw::Demosaic::HalfSize);
+        assert_eq!(prev.tone, flashraw::Tone::Auto);
+        assert_eq!(prev.white_balance, flashraw::WhiteBalanceMode::AsShot);
+
+        let full = full_quality_options_8();
+        assert_eq!(full.output, flashraw::OutputFormat::Rgba8);
+        assert_eq!(full.demosaic, flashraw::Demosaic::Auto);
+        assert_eq!(full.tone, flashraw::Tone::Auto);
+        assert_eq!(full.white_balance, flashraw::WhiteBalanceMode::AsShot);
+
+        let p16 = flashraw_options_16(RawDecodeProfile::Preview);
+        assert_eq!(p16.output, flashraw::OutputFormat::Rgb16);
+        assert_eq!(p16.demosaic, flashraw::Demosaic::HalfSize);
+
+        let q16 = flashraw_options_16(RawDecodeProfile::Quality);
+        assert_eq!(q16.output, flashraw::OutputFormat::Rgb16);
+        assert_eq!(q16.demosaic, flashraw::Demosaic::Auto);
     }
 
     #[test]
@@ -1391,9 +1484,7 @@ mod tests {
         assert!(result.is_err(), "should error on nonexistent file");
     }
 
-    /// 空文件早判（回归：真实库里那个 0 字节 RW2 让 LibRaw 报 -100009 Input/output error，
-    /// 日志里每轮扫描刷一次 ERROR，真实原因只是文件内容为空——复制/传输中断的典型残留）。
-    /// 判定必须发生在交给 LibRaw 之前，错误信息要能直接告诉用户「文件是空的」。
+    /// 空文件早判：0 字节 RAW 文件不进入 FlashRaw 解码器，直接返回可行动的 `EmptyFile`。
     #[test]
     fn test_empty_raw_file_reports_empty() {
         let dir = TempDir::new().unwrap();

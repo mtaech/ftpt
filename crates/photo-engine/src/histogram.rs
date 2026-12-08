@@ -90,14 +90,14 @@ pub fn compute_histogram(img: &image::RgbImage) -> HistogramData {
 
 /// 按预览尺寸（长边 ≤ size）加载任意格式图片为 RGB8：
 /// - JPEG：jpeg-decoder DCT 降采样（不解全尺寸）
-/// - RAW：rawlib half_size 预览（长边 ≤ size），再解其 JPEG 输出
+/// - RAW：FlashRaw HalfSize 预览（长边 ≤ size），再解其 JPEG 输出
 /// - 其他栅格（PNG/TIFF/WebP/BMP/GIF）：image 全解码后 Lanczos 缩到预览尺寸
 fn load_preview_rgb(path: &Path, size: u32) -> Result<image::RgbImage, HistogramError> {
     // JPEG 优先：DCT 降采样只解需要的 block，最快
     if let Ok(img) = thumbnail::decode_jpeg_rgb8_scaled(path, size) {
         return Ok(img);
     }
-    // RAW：走 rawlib half_size 预览（≈4x 加速，长边 ≤ size），与缩略图/预览同源
+    // RAW：走 FlashRaw HalfSize 预览（长边 ≤ size），与缩略图/预览同源
     let ext = path
         .extension()
         .and_then(|e| e.to_str())

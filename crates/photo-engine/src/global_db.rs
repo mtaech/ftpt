@@ -358,6 +358,118 @@ impl GlobalDb {
         )?)
     }
 
+    /// 某鸟种的 12 个月目击频次（下标 `0..12` 对应 1 月至 12 月，按独立照片去重）。
+    ///
+    /// 直接解析既有 `species_index.date_taken` 列（零 schema 迁移）；兼容
+    /// `YYYY-MM-DD`、`YYYY:MM:DD HH:MM:SS`（EXIF）、`YYYY-MM-DDTHH:MM:SS`、`YYYY/MM/DD`、
+    /// `YYYY-MM` 等格式，空值、残缺或非法日期安全忽略。
+    pub fn species_monthly_counts(&self, species: &str) -> Result<[usize; 12], GlobalDbError> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare_cached(
+            "SELECT folder, rel_path, MAX(date_taken)
+             FROM species_index
+             WHERE species_name = ?1
+             GROUP BY folder, rel_path",
+        )?;
+        let mut counts = [0usize; 12];
+        let rows = stmt.query_map(rusqlite::params![species], |row| {
+            row.get::<_, Option<String>>(2)
+        })?;
+        for row in rows {
+            if let Some(raw) = row?
+                && let Some(month_idx) = parse_date_month(&raw)
+            {
+                counts[month_idx] += 1;
+            }
+        }
+        Ok(counts)
+    }
+
+    /// 某鸟种全部独立照片的完整路径与规范化拍摄日期（`YYYY-MM-DD` / `YYYY-MM`，非法或缺失为 `None`）。
+    ///
+    /// 键与 `Path::new(folder).join(rel_path)` 对齐，便于统计页标本照片墙直接查表显示日期。
+    pub fn photos_of_species_with_date(
+        &self,
+        species: &str,
+    ) -> Result<Vec<(String, Option<String>)>, GlobalDbError> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare_cached(
+            "SELECT folder, rel_path, MAX(date_taken)
+             FROM species_index
+             WHERE species_name = ?1
+             GROUP BY folder, rel_path
+             ORDER BY folder ASC, rel_path ASC",
+        )?;
+        let rows = stmt.query_map(rusqlite::params![species], |row| {
+            let folder: String = row.get(0)?;
+            let rel_path: String = row.get(1)?;
+            let date: Option<String> = row.get(2)?;
+            Ok((folder, rel_path, date))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (folder, rel_path, raw_date) = row?;
+            let full_path = Path::new(&folder)
+                .join(&rel_path)
+                .to_string_lossy()
+                .into_owned();
+            let normalized = raw_date.as_deref().and_then(normalize_date_ymd);
+            out.push((full_path, normalized));
+        }
+        Ok(out)
+    }
+}
+
+/// 判断是否为常见日期分隔符（ISO `-`、EXIF `:` 或 `/`）。
+fn is_date_sep(b: u8) -> bool {
+    matches!(b, b'-' | b':' | b'/')
+}
+
+/// 从 `date_taken` 文本提取 0-based 月份下标（`0..12`）；格式异常或月份越界返回 `None`。
+fn parse_date_month(raw: &str) -> Option<usize> {
+    let s = raw.trim();
+    let bytes = s.as_bytes();
+    if bytes.len() < 7 || !is_date_sep(bytes[4]) {
+        return None;
+    }
+    let year: u32 = s.get(0..4)?.parse().ok()?;
+    let month: u32 = s.get(5..7)?.parse().ok()?;
+    if !(1000..=9999).contains(&year) || !(1..=12).contains(&month) {
+        return None;
+    }
+    if let Some(&next) = bytes.get(7)
+        && !is_date_sep(next)
+        && !matches!(next, b' ' | b'T' | b't' | b'Z')
+    {
+        return None;
+    }
+    Some((month - 1) as usize)
+}
+
+/// 将 `date_taken` 规范化为 `YYYY-MM-DD`（若仅含年月则回退 `YYYY-MM`）；非法返回 `None`。
+fn normalize_date_ymd(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    let bytes = s.as_bytes();
+    let month_idx = parse_date_month(s)?;
+    let year: u32 = s.get(0..4)?.parse().ok()?;
+    let month = month_idx as u32 + 1;
+
+    if bytes.len() >= 10 && is_date_sep(bytes[7]) {
+        if let Some(day_str) = s.get(8..10)
+            && let Ok(day) = day_str.parse::<u32>()
+            && (1..=31).contains(&day)
+            && bytes
+                .get(10)
+                .is_none_or(|&b| matches!(b, b' ' | b'T' | b't' | b'Z' | b'+' | b'-'))
+        {
+            return Some(format!("{year:04}-{month:02}-{day:02}"));
+        }
+        return None;
+    }
+    if bytes.len() == 7 {
+        return Some(format!("{year:04}-{month:02}"));
+    }
+    None
 }
 
 #[cfg(test)]
@@ -883,6 +995,92 @@ mod tests {
         assert!(subject_indices("1.jpg").is_empty());
         assert!(db.photos_of_species("苍鹭").unwrap().is_empty());
         assert_eq!(subject_indices("2.jpg"), vec![(0, "麻雀".to_string())]);
+    }
+
+    #[test]
+    fn test_global_db_species_monthly_counts_formats_and_edge_cases() {
+        let tmp = TempDir::new().unwrap();
+        let db = GlobalDb::open(tmp.path()).unwrap();
+
+        let mut dup_subj = row(
+            "E:/A",
+            "jan_multi.jpg",
+            "普通翠鸟",
+            Some(92.0),
+            "confirmed",
+            Some("2026-01-09"),
+        );
+        dup_subj.subject_index = 1;
+
+        db.replace_folder(
+            "E:/A",
+            &[
+                row("E:/A", "jan_multi.jpg", "普通翠鸟", Some(95.0), "confirmed", Some("2026-01-09")),
+                dup_subj,
+                row("E:/A", "jan_slash.jpg", "普通翠鸟", Some(90.0), "confirmed", Some("2026/01/15")),
+                row("E:/A", "mar_ym.jpg", "普通翠鸟", Some(88.0), "confirmed", Some("2026-03")),
+                row("E:/A", "apr_exif.jpg", "普通翠鸟", Some(91.0), "confirmed", Some("2025:04:01 08:00:00")),
+                row("E:/A", "dec_iso.jpg", "普通翠鸟", Some(89.0), "confirmed", Some("2026-12-31T23:59:59")),
+                // 异常 / 残缺 / 空日期：安全忽略，不报错
+                row("E:/A", "none.jpg", "普通翠鸟", Some(80.0), "confirmed", None),
+                row("E:/A", "empty.jpg", "普通翠鸟", Some(80.0), "confirmed", Some("")),
+                row("E:/A", "spaces.jpg", "普通翠鸟", Some(80.0), "confirmed", Some("   ")),
+                row("E:/A", "bad_month_hi.jpg", "普通翠鸟", Some(80.0), "confirmed", Some("2026-13-01")),
+                row("E:/A", "bad_month_lo.jpg", "普通翠鸟", Some(80.0), "confirmed", Some("2026-00-01")),
+                row("E:/A", "partial_year.jpg", "普通翠鸟", Some(80.0), "confirmed", Some("2026")),
+                row("E:/A", "garbage.jpg", "普通翠鸟", Some(80.0), "confirmed", Some("not-a-date")),
+                // 其他物种不混入
+                row("E:/A", "other.jpg", "白鹭", Some(90.0), "confirmed", Some("2026-05-05")),
+            ],
+        )
+        .unwrap();
+
+        let counts = db.species_monthly_counts("普通翠鸟").unwrap();
+        assert_eq!(counts, [2, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 1]);
+        assert_eq!(db.species_monthly_counts("不存在物种").unwrap(), [0; 12]);
+    }
+
+    #[test]
+    fn test_global_db_photos_of_species_with_date() {
+        let tmp = TempDir::new().unwrap();
+        let db = GlobalDb::open(tmp.path()).unwrap();
+
+        let mut dup_subj = row(
+            "/photos/trip1",
+            "a.jpg",
+            "黑脸琵鹭",
+            Some(91.0),
+            "confirmed",
+            Some("2025:11:04 06:30:00"),
+        );
+        dup_subj.subject_index = 1;
+
+        db.replace_folder(
+            "/photos/trip1",
+            &[
+                row("/photos/trip1", "a.jpg", "黑脸琵鹭", Some(96.0), "confirmed", Some("2025:11:04 06:30:00")),
+                dup_subj,
+                row("/photos/trip1", "b.jpg", "黑脸琵鹭", Some(88.0), "confirmed", Some("2026-11-18T09:12:00")),
+                row("/photos/trip1", "c.jpg", "黑脸琵鹭", Some(85.0), "confirmed", Some("invalid")),
+                row("/photos/trip1", "d.jpg", "黑脸琵鹭", Some(85.0), "confirmed", None),
+                row("/photos/trip1", "e.jpg", "黑脸琵鹭", Some(85.0), "confirmed", Some("2026-07")),
+            ],
+        )
+        .unwrap();
+
+        let items = db.photos_of_species_with_date("黑脸琵鹭").unwrap();
+        let p = |rel: &str| Path::new("/photos/trip1").join(rel).to_string_lossy().into_owned();
+        assert_eq!(
+            items,
+            vec![
+                (p("a.jpg"), Some("2025-11-04".to_string())),
+                (p("b.jpg"), Some("2026-11-18".to_string())),
+                (p("c.jpg"), None),
+                (p("d.jpg"), None),
+                (p("e.jpg"), Some("2026-07".to_string())),
+            ]
+        );
+        assert!(db.photos_of_species_with_date("不存在物种").unwrap().is_empty());
     }
 
 }

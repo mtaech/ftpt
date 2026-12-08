@@ -57,9 +57,9 @@ pub enum ExifError {
 // EXIF 后端抽象（2026-08 重构：kamadak-exif 移除，exiftool 为主后端）
 //
 // 统一接口：前端（`photo-ui`）启动时经 [`init_provider`] 注入后端（默认 exiftool，
-// 找不到二进制时回退 rawlib）；调用方永远走 [`extract_exif`] 模块函数，
-// 不感知具体后端。对焦点等厂商私有字段由各后端自行解析（exiftool 输出
-// SubjectArea/AFPointPosition/AFAreaX*，rawlib 输出 FocusPixel/AFInfo blob）。
+// 找不到二进制时回退 FlashRaw）；调用方永远走 [`extract_exif`] 模块函数，
+// 不感知具体后端。对焦点等厂商私有字段由 exiftool 主后端解析（SubjectArea /
+// AFPointPosition / AFAreaX*）；无 exiftool 时由 FlashRaw 兜底基础 RAW 元数据。
 // ============================================================================
 
 /// EXIF 提取后端抽象
@@ -90,7 +90,7 @@ pub fn init_provider(p: Arc<dyn ExifProvider>) -> Result<(), Arc<dyn ExifProvide
     PROVIDER.set(p)
 }
 
-/// 全局 provider：默认尝试 exiftool，失败回退 rawlib（RAW 可用，常规图无后端）
+/// 全局 provider：默认尝试 exiftool，失败回退 FlashRaw（RAW 可用基础元数据，常规图无后端）
 ///
 /// 测试环境（cfg(test)）不 spawn 真实 exiftool 进程——避免残留子进程
 /// 拖住后续 cargo 命令（Windows 文件锁/句柄问题）；exiftool 的 JSON 映射
@@ -100,15 +100,15 @@ fn provider() -> &'static dyn ExifProvider {
         .get_or_init(|| -> Arc<dyn ExifProvider> {
             #[cfg(test)]
             {
-                return Arc::new(RawLibProvider);
+                return Arc::new(FlashRawProvider);
             }
             #[cfg(not(test))]
             {
                 match ExifToolProvider::spawn() {
                     Ok(p) => Arc::new(p),
                     Err(e) => {
-                        tracing::warn!("exiftool 不可用（{e}），回退 rawlib 后端");
-                        Arc::new(RawLibProvider)
+                        tracing::warn!("exiftool 不可用（{e}），回退 FlashRaw 后端");
+                        Arc::new(FlashRawProvider)
                     }
                 }
             }
@@ -807,7 +807,7 @@ impl ExifProvider for ExifToolProvider {
     }
 }
 
-/// 快门秒数 → 显示字符串（对齐 rawlib 格式：整倒数 → "1/N"，否则秒）
+/// 快门秒数 → 显示字符串（整倒数 → "1/N"，否则秒）
 fn format_shutter(secs: f64) -> String {
     if secs <= 0.0 {
         return String::new();
@@ -1026,13 +1026,13 @@ fn normalize_focus(
 }
 
 // ============================================================================
-// rawlib 后端（回退）：LibRaw 直接读 EXIF 结构体（Fuji FocusPixel / Nikon
-// AFInfo blob 本地解析）。仅 RAW 有数据，常规图无后端（exiftool 不可用时）。
+// FlashRaw 后端（回退）：零像素解码读取 RAW 容器头基础 EXIF（exiftool 不可用时）。
+// 仅 RAW 有数据，常规图无后端；厂商私有对焦点依赖 exiftool 主后端。
 // ============================================================================
 
-pub struct RawLibProvider;
+pub struct FlashRawProvider;
 
-impl ExifProvider for RawLibProvider {
+impl ExifProvider for FlashRawProvider {
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }
@@ -1041,137 +1041,92 @@ impl ExifProvider for RawLibProvider {
         match format {
             ImageFormat::Raw(_) => extract_exif_raw(path),
             _ => Err(ExifError::Provider(format!(
-                "rawlib 后端不支持常规图 {}（exiftool 不可用）",
+                "FlashRaw 后端不支持常规图 {}（exiftool 不可用）",
                 path.display()
             ))),
         }
     }
 }
 
-/// 从 RAW 文件读取 EXIF（rawlib 回退后端：LibRaw 直接读 EXIF 结构体，
-/// 支持 RW2 等非标准 TIFF 魔数；Fuji FocusPixel / Nikon AFInfo blob 本地解析）
+/// 从 RAW 文件读取基础 EXIF（FlashRaw 回退后端：mmap 仅解析容器头，不解像素）。
 fn extract_exif_raw(path: &Path) -> Result<ExifMetadata, ExifError> {
-    let path_str = path.to_string_lossy();
-    let raw_exif = rawlib::exif::extract_exif(path_str.as_ref())
-        .map_err(|e| ExifError::Raw(e.to_string()))?;
-    Ok(raw_exif_to_meta(raw_exif, path))
+    let raw = flashraw::FlashRaw::open_path(path).map_err(|e| ExifError::Raw(e.to_string()))?;
+    Ok(flashraw_meta_to_exif(raw.metadata(), path))
 }
 
-/// 从 rawlib::ExifData 转为 ExifMetadata，共用逻辑
+/// 将 FlashRaw 规范化的 ISO-8601 时间（`YYYY-MM-DDTHH:MM:SS[...]`）对齐为 EXIF 标准格式
+/// `YYYY:MM:DD HH:MM:SS`，确保与 ExifTool 输出及下游按日期拆分逻辑一致。
+fn normalize_capture_time(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if s.len() < 19 || s.starts_with("0000") {
+        return None;
+    }
+    let head = &s[..19];
+    let bytes = head.as_bytes();
+    if (bytes[4] == b'-' || bytes[4] == b':')
+        && (bytes[7] == b'-' || bytes[7] == b':')
+        && (bytes[10] == b'T' || bytes[10] == b't' || bytes[10] == b' ')
+        && bytes[13] == b':'
+        && bytes[16] == b':'
+    {
+        return Some(format!(
+            "{}:{}:{} {}",
+            &head[0..4],
+            &head[5..7],
+            &head[8..10],
+            &head[11..19]
+        ));
+    }
+    Some(s.to_string())
+}
+
+/// 从 `flashraw::RawMetadata` 转为 `ExifMetadata`（纯映射，便于单测验证）。
 ///
-/// GPS 与常规图路径同构：rawlib::exif 已支持 GPS DMS 解析，raw_exif.gps_latitude/
-/// gps_longitude 为 (度, 分, 秒) 元组（rawlib 侧已按 Ref 施加南纬/西经符号到度分量），
-/// 与 `extract_exif_regular` 的输出格式一致——RAW 不需要 fallback None 的特例，
-/// 十进制转换统一在 `CaptureMeta::enrich_with_exif`（photo_domain::dms_to_decimal）完成。
-fn raw_exif_to_meta(raw_exif: rawlib::ExifData, path: &Path) -> ExifMetadata {
+/// GPS 与 `exif_json_to_meta` 同构：FlashRaw 直接给十进制度，存作 `(deg, 0.0, 0.0)`
+/// 供 `CaptureMeta::enrich_with_exif`（`photo_domain::dms_to_decimal`）统一还原。
+fn flashraw_meta_to_exif(m: &flashraw::RawMetadata, path: &Path) -> ExifMetadata {
+    let non_empty = |s: &str| {
+        let t = s.trim();
+        (!t.is_empty()).then(|| t.to_string())
+    };
     let mut meta = ExifMetadata::default();
-    meta.camera.make = raw_exif.make;
-    meta.camera.model = raw_exif.model;
-    meta.camera.lens = raw_exif.lens_model;
-    meta.date_time_original = raw_exif.date_time_original;
-    meta.shooting.exposure_time = raw_exif.exposure_time;
-    meta.shooting.f_number = raw_exif.f_number;
-    meta.shooting.iso = raw_exif.iso;
-    meta.shooting.focal_length = raw_exif.focal_length;
-    let (iw, ih) = (raw_exif.image_width, raw_exif.image_height);
-    meta.image_width = iw;
-    meta.image_height = ih;
-    meta.orientation = raw_exif.orientation;
-    if let Some(lat) = raw_exif.gps_latitude {
-        meta.gps.latitude = Some(lat);
-    }
-    if let Some(lon) = raw_exif.gps_longitude {
-        meta.gps.longitude = Some(lon);
-    }
-    meta.gps.altitude = raw_exif.gps_altitude;
-    // 对焦点：Fuji FocusPixel 优先（点像素坐标）；Nikon AFInfo2 提供矩形区域
-    // （AFImage 坐标系中心 + 尺寸）。rawlib 不暴露 orientation，坐标相对
-    // 未旋转传感器图，与 RAW 路径现有尺寸/方向一致。
-    if let Some((fx, fy)) = raw_exif.focus_pixel {
-        if let (Some(w), Some(h)) = (iw, ih) {
-            if w > 0 && h > 0 {
-                meta.focus_point = Some(normalize_focus(
-                    FocusShape::Point,
-                    f64::from(fx),
-                    f64::from(fy),
-                    0.0,
-                    0.0,
-                    None,
-                    f64::from(w),
-                    f64::from(h),
-                ));
-            }
+    meta.camera.make = non_empty(&m.make).or_else(|| non_empty(&m.canonical_make));
+    meta.camera.model = non_empty(&m.model).or_else(|| non_empty(&m.canonical_model));
+    meta.camera.lens = m.lens.model.as_deref().and_then(non_empty);
+    meta.date_time_original = m.capture_time.as_deref().and_then(normalize_capture_time);
+    meta.shooting.exposure_time = m
+        .exposure
+        .exposure_time
+        .map(format_shutter)
+        .filter(|s| !s.is_empty());
+    meta.shooting.f_number = m
+        .exposure
+        .f_number
+        .filter(|&v| v > 0.0)
+        .map(|v| format!("{v}"));
+    meta.shooting.iso = m.exposure.iso;
+    meta.shooting.focal_length = m
+        .exposure
+        .focal_length
+        .filter(|&v| v > 0.0)
+        .map(|v| format!("{v:.1} mm"));
+    meta.shooting.exposure_compensation = m.exposure.exposure_bias.map(|v| format!("{v}"));
+    meta.image_width = (m.width > 0).then_some(m.width);
+    meta.image_height = (m.height > 0).then_some(m.height);
+    meta.orientation = Some(m.orientation.exif() as u16);
+    if let Some(gps) = &m.gps {
+        if let Some(lat) = gps.latitude {
+            meta.gps.latitude = Some((lat, 0.0, 0.0));
         }
-    } else if let Some(af) = raw_exif.af_info.as_ref() {
-        if let Some(fp) = parse_af_info(af) {
-            meta.focus_point = Some(fp);
+        if let Some(lon) = gps.longitude {
+            meta.gps.longitude = Some((lon, 0.0, 0.0));
         }
-    } else if let Some((px, py)) = raw_exif.panasonic_focus {
-        // Panasonic AFPointPosition：X/Y 已归一化 0–1（相机侧），直接点焦点
-        meta.focus_point = Some(FocusPoint::point(px as f32, py as f32));
+        meta.gps.altitude = gps.altitude;
     }
     if let Ok(fs) = std::fs::metadata(path) {
         meta.file_size = Some(fs.len());
     }
     meta
-}
-
-
-/// 解析 Nikon AFInfo2（tag 0x00b7）blob 为归一化对焦点矩形。
-///
-/// 格式依据 ExifTool Nikon.pm（AFInfo2V0300/V0400 布局）。libraw 存储时已跳过
-/// 前 4 字节版本号，blob 从 AFDetectionMethod 开始；坐标前提是
-/// AFCoordinatesAvailable（blob[3]）== 1，否则只有对焦点编号（需机型布局表，不支持）。
-/// 坐标语义：AFAreaX/YPosition 为区域中心、AFAreaWidth/Height 为尺寸，均位于
-/// AFImageWidth/Height 坐标系（Z 系列 = 全图分辨率），归一化即相对全图。
-///
-/// 布局（blob 偏移 = ExifTool 偏移 - 4）：
-/// - V0300（Expeed 6：Z5/Z6/Z7 等）：AFImageWidth 0x26、Height 0x28、
-///   XPosition 0x2a、YPosition 0x2c、Width 0x2e、Height 0x30
-/// - V0400+（Expeed 7：Z8/Z9/Zf 等）：AFImageWidth 0x3a、Height 0x3c、
-///   XPosition 0x3e、YPosition 0x40、Width 0x42、Height 0x44
-/// 字节序由 af.order 决定（0x4949 小端 / 0x4d4d 大端）。
-fn parse_af_info(af: &rawlib::AfInfoData) -> Option<FocusPoint> {
-    // 仅处理 AFInfo2 且坐标可用（blob[3] == 1）；AFInfo 老版（0x0088）无坐标
-    if af.tag != 0x00b7 {
-        return None;
-    }
-    if af.data.len() < 4 || af.data[3] != 1 {
-        return None;
-    }
-    // 版本决定坐标偏移（V0300/V0400 两套布局）
-    let off = match af.version {
-        300 => (0x26usize, 0x28, 0x2a, 0x2c, 0x2e, 0x30), // V0300
-        v if v >= 400 && v < 500 => (0x3a, 0x3c, 0x3e, 0x40, 0x42, 0x44), // V0400/V0401/V0402
-        _ => return None,
-    };
-    let (iw, ih, xp, yp, w, h) = off;
-    if af.data.len() < h + 2 {
-        return None;
-    }
-    let u16_at = |i: usize| -> u16 {
-        if af.order == 0x4d4d {
-            u16::from_be_bytes([af.data[i], af.data[i + 1]])
-        } else {
-            u16::from_le_bytes([af.data[i], af.data[i + 1]])
-        }
-    };
-    let img_w = u16_at(iw);
-    let img_h = u16_at(ih);
-    if img_w == 0 || img_h == 0 {
-        return None;
-    }
-    let cx = f64::from(u16_at(xp));
-    let cy = f64::from(u16_at(yp));
-    let cw = f64::from(u16_at(w));
-    let ch = f64::from(u16_at(h));
-    // 中心 + 尺寸 → 归一化左上角矩形；坐标越界由 FocusPoint::rectangle 夹紧
-    Some(FocusPoint::rectangle(
-        ((cx - cw / 2.0) / f64::from(img_w)) as f32,
-        ((cy - ch / 2.0) / f64::from(img_h)) as f32,
-        (cw / f64::from(img_w)) as f32,
-        (ch / f64::from(img_h)) as f32,
-    ))
 }
 
 #[cfg(test)]
@@ -1190,12 +1145,12 @@ mod tests {
     }
 
     #[test]
-    fn test_rawlib_provider_rejects_regular_images() {
-        // 无 exiftool 环境（测试/CI）：rawlib 后端不支持常规图。
-        // 直接构造 RawLibProvider 验证，避免触发全局 provider 启动真实 exiftool。
+    fn test_flashraw_provider_rejects_regular_images() {
+        // 无 exiftool 环境（测试/CI）：FlashRaw 后端不支持常规图。
+        // 直接构造 FlashRawProvider 验证，避免触发全局 provider 启动真实 exiftool。
         let dir = TempDir::new().unwrap();
         let path = create_test_jpeg_with_exif(&dir, "test.jpg");
-        let provider = RawLibProvider;
+        let provider = FlashRawProvider;
         match provider.extract(&path, &ImageFormat::Jpeg) {
             Err(ExifError::Provider(_)) => {}
             other => panic!("expected Provider error, got {other:?}"),
@@ -1369,90 +1324,44 @@ mod tests {
         assert_eq!(c, FocusPoint::circle(0.75, 0.25, 0.2));
     }
 
-    // ── Nikon AFInfo2 解析（ExifTool 布局；用真实 Z7 样本 blob）─────────
-
-    /// Z7（8256×5504）AFInfo2 V0300 blob：AFAreaMode=Wide(S)、坐标可用、
-    /// AFImage=8256×5504、X=5423、Y=4127、W=807、H=857（小端）
-    fn z7_af_info_v300() -> rawlib::AfInfoData {
-        let mut data = vec![0u8; 56];
-        // blob[0]=AFDetectionMethod=2, blob[1]=AFAreaMode=0xc3, blob[3]=AFCoordinatesAvailable=1
-        data[0] = 0x02;
-        data[1] = 0xc3;
-        data[3] = 0x01;
-        // AFImageWidth=8256 (0x2040) @ 0x26, AFImageHeight=5504 (0x1580) @ 0x28
-        data[0x26..0x28].copy_from_slice(&0x2040u16.to_le_bytes());
-        data[0x28..0x2a].copy_from_slice(&0x1580u16.to_le_bytes());
-        // X=5423 (0x152f) @ 0x2a, Y=4127 (0x101f) @ 0x2c, W=807 (0x0327) @ 0x2e, H=857 (0x0359) @ 0x30
-        data[0x2a..0x2c].copy_from_slice(&0x152fu16.to_le_bytes());
-        data[0x2c..0x2e].copy_from_slice(&0x101fu16.to_le_bytes());
-        data[0x2e..0x30].copy_from_slice(&0x0327u16.to_le_bytes());
-        data[0x30..0x32].copy_from_slice(&0x0359u16.to_le_bytes());
-        rawlib::AfInfoData {
-            tag: 0x00b7,
-            order: 0x4949,
-            version: 300,
-            data,
-        }
-    }
+    // ── FlashRaw 回退元数据映射 ─────────────────────────────────────────
 
     #[test]
-    fn test_parse_af_info_v300_z7() {
-        let fp = parse_af_info(&z7_af_info_v300()).expect("应有对焦点");
-        assert_eq!(fp.shape, FocusShape::Rectangle);
-        // 中心 (5423/8256, 4127/5504) = (0.6569, 0.7498)；宽 807/8256=0.0977 高 857/5504=0.1557
-        // 左上角 = 中心 - 半尺寸
-        let expect_x = 5423.0 / 8256.0 - 807.0 / 8256.0 / 2.0;
-        let expect_y = 4127.0 / 5504.0 - 857.0 / 5504.0 / 2.0;
-        assert!((fp.x - expect_x as f32).abs() < 1e-4, "x={} expect={}", fp.x, expect_x);
-        assert!((fp.y - expect_y as f32).abs() < 1e-4, "y={} expect={}", fp.y, expect_y);
-        assert!((fp.width - (807.0 / 8256.0) as f32).abs() < 1e-4);
-        assert!((fp.height - (857.0 / 5504.0) as f32).abs() < 1e-4);
-    }
+    fn test_flashraw_meta_to_exif_maps_fields_and_normalizes_time() {
+        let mut raw = flashraw::RawMetadata::new("Panasonic", "DC-S1RM2");
+        raw.lens.model = Some("LUMIX S 100-500/F5-7.1".into());
+        raw.exposure.iso = Some(6400);
+        raw.exposure.exposure_time = Some(0.001);
+        raw.exposure.f_number = Some(7.1);
+        raw.exposure.focal_length = Some(500.0);
+        raw.exposure.exposure_bias = Some(0.33);
+        raw.capture_time = Some("2026-12-06T09:15:30+08:00".into());
+        raw.width = 8144;
+        raw.height = 5424;
+        raw.orientation = flashraw::Orientation::Rotate90;
+        let mut gps = flashraw::GpsInfo::default();
+        gps.latitude = Some(32.06);
+        gps.longitude = Some(118.79);
+        gps.altitude = Some(12.5);
+        raw.gps = Some(gps);
 
-    #[test]
-    fn test_parse_af_info_v400_layout() {
-        // V0400（Z8/Z9）：坐标偏移后移 16 字节（0x26 → 0x3a）
-        let mut af = z7_af_info_v300();
-        af.version = 400;
-        af.data = vec![0u8; 0x48 + 2];
-        af.data[3] = 0x01;
-        af.data[0x3a..0x3c].copy_from_slice(&0x2040u16.to_le_bytes());
-        af.data[0x3c..0x3e].copy_from_slice(&0x1580u16.to_le_bytes());
-        af.data[0x3e..0x40].copy_from_slice(&0x152fu16.to_le_bytes());
-        af.data[0x40..0x42].copy_from_slice(&0x101fu16.to_le_bytes());
-        af.data[0x42..0x44].copy_from_slice(&0x0327u16.to_le_bytes());
-        af.data[0x44..0x46].copy_from_slice(&0x0359u16.to_le_bytes());
-        let fp = parse_af_info(&af).expect("应有对焦点");
-        assert_eq!(fp.shape, FocusShape::Rectangle);
-        assert!((fp.x - (5423.0 / 8256.0 - 807.0 / 8256.0 / 2.0) as f32).abs() < 1e-4);
-    }
-
-    #[test]
-    fn test_parse_af_info_guards() {
-        // 老版 AFInfo（0x0088）无坐标 → None
-        let mut af = z7_af_info_v300();
-        af.tag = 0x0088;
-        assert!(parse_af_info(&af).is_none());
-        // 坐标不可用（AFCoordinatesAvailable = 0）→ None
-        let mut af = z7_af_info_v300();
-        af.data[3] = 0;
-        assert!(parse_af_info(&af).is_none());
-        // 不支持版本 → None
-        let mut af = z7_af_info_v300();
-        af.version = 100;
-        assert!(parse_af_info(&af).is_none());
-        // blob 过短 → None
-        let mut af = z7_af_info_v300();
-        af.data.truncate(4);
-        assert!(parse_af_info(&af).is_none());
-        // 大端字节序正确读取
-        let mut af = z7_af_info_v300();
-        af.order = 0x4d4d;
-        for i in [0x26usize, 0x28, 0x2a, 0x2c, 0x2e, 0x30] {
-            af.data[i..i + 2].swap(0, 1);
-        }
-        let fp = parse_af_info(&af).expect("大端应可解析");
-        assert_eq!(fp.shape, FocusShape::Rectangle);
+        let meta = flashraw_meta_to_exif(&raw, std::path::Path::new("/nonexistent.rw2"));
+        assert_eq!(meta.camera.make.as_deref(), Some("Panasonic"));
+        assert_eq!(meta.camera.model.as_deref(), Some("DC-S1RM2"));
+        assert_eq!(meta.camera.lens.as_deref(), Some("LUMIX S 100-500/F5-7.1"));
+        assert_eq!(meta.date_time_original.as_deref(), Some("2026:12:06 09:15:30"));
+        assert_eq!(meta.shooting.exposure_time.as_deref(), Some("1/1000"));
+        assert_eq!(meta.shooting.f_number.as_deref(), Some("7.1"));
+        assert_eq!(meta.shooting.iso, Some(6400));
+        assert_eq!(meta.shooting.focal_length.as_deref(), Some("500.0 mm"));
+        assert_eq!(meta.shooting.exposure_compensation.as_deref(), Some("0.33"));
+        assert_eq!(meta.image_width, Some(8144));
+        assert_eq!(meta.image_height, Some(5424));
+        assert_eq!(meta.orientation, Some(6));
+        assert_eq!(meta.gps.latitude, Some((32.06, 0.0, 0.0)));
+        assert_eq!(meta.gps.longitude, Some((118.79, 0.0, 0.0)));
+        assert_eq!(meta.gps.altitude, Some(12.5));
+        assert!(normalize_capture_time("0000:00:00 00:00:00").is_none());
     }
 
     /// 构造带 ExifIFD `DateTimeOriginal` 的最小合法 TIFF 块（大端/小端均可测）。

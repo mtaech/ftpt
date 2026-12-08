@@ -1202,7 +1202,7 @@ impl FolderDb {
     ///
     /// - **exif_cache**：删除文件已不存在的行。新增/指纹变化的文件**不在此提取 EXIF**，
     ///   统一由 app 层 `spawn_enrich_tasks` 并发提取回填（避免与 enrich 对同一新文件
-    ///   重复 LibRaw open/unpack；RAW 100-300ms/次，串行跑会拖出数十秒的尾部）。
+    ///   重复解析 RAW；串行跑会拖出长尾延迟）。
     /// - **xmp_meta** / **recognition**：仅删除文件已不存在的行，**不重新识别/不重新读取**。
     /// 相对路径（正斜杠）→ 磁盘完整路径（孤儿清理的存在性判定用）。
     fn full_path_of_rel(&self, rel: &str) -> PathBuf {
