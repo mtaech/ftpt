@@ -29,14 +29,27 @@ Photo Tool (ftpt) — 第三方组件与资产声明
    唯一实质影响：别人不能把你这份代码连同该权重搬进闭源产品。若想彻底避开，
    可换一个许可宽松的检测模型；若想简单，也可把整个仓库改成 AGPL-3.0。
 
+3. models/birdtrace.onnx — BirdTrace-FastViT-MA36-10K（可选专职鸟类分类模型，默认不随主包分发）
+   来源：https://huggingface.co/warden123/BirdTrace-FastViT-MA36-10K
+        （GitHub 镜像：https://github.com/wardens/BirdTrace-FastViT-MA36-10K）
+   许可：**CC BY-NC 4.0（署名-非商业性使用 4.0 国际）** —— 仅限非商业科研、教育、生物多样性保护与
+   个人非商业观鸟用途；任何商业用途须另行向权利人取得授权。
+   架构署名：FastViT（Pavan Kumar Anasosalu Vasu, James Gabriel, Jeff Zhu, Oncel Tuzel,
+   Anurag Ranjan, ICCV 2023，https://github.com/apple/ml-fastvit，Apple 开源许可）。
+   本程序将其设计为可选外挂模型：默认打包跳过该文件（保持主发布包体积与 AGPL-3.0 许可边界清晰），
+   非商业用户可自行下载 model.onnx 并重命名为 models/birdtrace.onnx 放入即自动启用。
+
 二、物种标签与文本向量
 ----------------------
 
-3. data/taxon/ — 中国名录子集包（label 文本向量 + 中文名 + 学名）
+4. data/taxon/ — 中国名录子集包（label 文本向量 + 中文名 + 学名 + 可选 BirdTrace 映射表）
    - 文本 embedding 与标签列表：由 TreeOfLife-200M 的文本标签空间导出
      来源：https://huggingface.co/datasets/imageomics/TreeOfLife-200M
      许可：CC0-1.0（数据集卡片）。注意数据集自身声明：其图片与文本混有多种 CC 许可，
      逐条许可见数据集内的 license 字段；本程序只使用**标签文本**的 embedding，不含图片。
+   - birdtrace_map.json：由 Cornell Lab of Ornithology 官方 eBird/Clements Checklist 公开分类表
+     （https://www.birds.cornell.edu/clementschecklist/）与 COL-China 年度名录对齐生成的离线映射表
+     （拉丁学名、七级分类路径与中文名），供可选 BirdTrace 模型落入本地物种名录与省级过滤使用。
    - 学名与中文名：Catalogue of Life China 年度名录（物种2000 中国节点）
      来源：https://www.catalogueoflife.org/ （COL-China 年度清单，如 2025 年度清单）
      许可：CC BY —— **要求署名**（本文件即署名声明）。
@@ -52,7 +65,7 @@ Photo Tool (ftpt) — 第三方组件与资产声明
 6. DirectML.dll — Microsoft，随 Windows / DirectX 分发条款
 7. exiftool/ — ExifTool（Perl 运行时 + exiftool.pl）
    来源：https://exiftool.org/  许可：Perl Artistic License / GPL
-8. LibRaw（libraw.so / 静态库）— LGPL-2.1 / CDDL-1.0
+8. FlashRaw（纯 Rust RAW 解码引擎，静态编译）— MIT / Apache-2.0
 9. 其余 Rust 依赖的许可与版权见 Cargo.lock 与各 crate 的 LICENSE 文件。
 
 四、分发说明

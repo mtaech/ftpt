@@ -2,14 +2,13 @@
 
 ## 项目概述
 
-Photo Tool 是一个**照片管理与筛选（culling）**应用，用于浏览、标记、识别和转换照片。Cargo workspace 含 6 个成员：
+Photo Tool 是一个**照片管理与筛选（culling）**应用，用于浏览、标记、识别和转换照片。Cargo workspace 含 5 个成员：
 
 - `photo-domain` — 纯类型叶子 crate（Capture, ExifMetadata, XmpMetadata, Recognition 类型, 枚举），依赖仅 serde + chrono
-- `photo-engine` — 文件操作引擎（scanner, ops, exif, thumbnail, convert, folder_db, batch_ops, global_db 跨文件夹鸟种索引, histogram 直方图/剪切, phash 近重复检测 dHash/聚类, template 命名模板, undo 批量撤销日志, removable 可移动设备检测），**全同步**
-- `photo-recognize` — 物种识别管线（org_det 通用检测 → **BioCLIP 全物种零样本分类** → 名录补充，ONNX Runtime），**全同步**
+- `photo-engine` — 文件操作引擎（scanner, ops, exif, thumbnail, convert, folder_db, batch_ops, global_db 跨文件夹鸟种索引, histogram 直方图/剪切, phash 近重复检测 dHash/聚类, template 命名模板, undo 批量撤销日志, removable 可移动设备检测；RAW 解码基于纯 Rust `flashraw 0.7`），**全同步**
+- `photo-recognize` — 物种识别管线（org_det + bird_det 双检测器融合 → **BioCLIP 2 全物种零样本分类 + 可选 BirdTrace 专职鸟类精认** → 名录补充，ONNX Runtime），**全同步**
 - `photo-config` — 配置读写（TOML + SQLite 持久化）
-- `photo-ui` — **GPUI 桌面前端**（gpui-kit 0.12.0：Dock 三栏 + 网格/预览/幻灯片/统计 + 设置，Material You 主题），2026-09 起是唯一前端（原 Tauri v2 + Vue 3 版 `crates/photo-tauri` 已删除）
-- `rawlib` — LibRaw 的 Rust 封装（第三方 crate，本地 path 依赖）
+- `photo-ui` — **GPUI 桌面前端**（gpui-kit 0.12.0：统一 40px 顶栏 + Dock 三栏 + 网格/预览/幻灯片/鸟种名录 + 居中模态弹窗，双区色彩架构：Obsidian Slate / Archival Herbarium 壳体 + 严格零彩度画布背景 + 默认林苔 `#4e7a5b` 自然强调色，全界面 0.5px 发丝线），2026-09 起是唯一前端（原 Tauri v2 + Vue 3 版 `crates/photo-tauri` 已删除）
 
 核心工作流：**目录扫描（单层/递归可配）→ 浏览/标记/筛选 → 物种识别（单张/批量，BioCLIP 全物种）→ 文件操作（删除/移动/复制/重命名，可撤销）→ 格式转换/导出预设**；另含 **全局物种统计、幻灯片**。历史迁移（Tauri v2 → GPUI 重写）见 git 历史与 `docs/gui-design-manual.md`（GPUI 版设计手册）。
 
@@ -41,19 +40,20 @@ Photo Tool 是一个**照片管理与筛选（culling）**应用，用于浏览�
 ```
 
 - `photo-ui` 依赖其余四者（**同进程直接调库，无 IPC、无绑定层**）；`photo-recognize` 依赖 `photo-domain`（RAW 输入解码调用 `photo_engine::thumbnail::decode_raw_preview`）
-- **前端**（`crates/photo-ui/src/`）：GPUI 单进程应用——`app.rs` 组装 Dock 三栏（左：文件树/批量操作；中：网格/预览/幻灯片/统计；右：信息/调整/校核/保存，默认激活「信息」）、注册键位；`actions.rs` 定义 action；`views/` 出视图；`state/`（`AppState` / `engine_ops` 引擎桥）；`model/`（筛选/排序/堆叠/连拍/预览数学等纯逻辑）；`image/`（`ImageManager` 进程内解码）
+- **前端**（`crates/photo-ui/src/`）：GPUI 单进程应用——`app.rs` 组装统一顶栏与 Dock 三栏（左：文件树/批量操作；中：网格/预览/幻灯片/鸟种名录；右：信息/调整/校核/保存，默认激活「信息」）、注册键位（含 `Ctrl+F` 检索与 `C` 双图对比）；`actions.rs` 定义 action；`views/` 出视图（原 `activity_bar.rs` 与 `source_bar.rs` 已退场）；`state/`（`AppState` / `engine_ops` 引擎桥）；`model/`（筛选/排序/堆叠/连拍/预览数学/鸟种名录等纯逻辑）；`image/`（`ImageManager` 进程内解码）
 - **无跨语言绑定**：Rust 类型不再导出 TS；domain/config/recognize 上的 `specta` **可选 feature** 是 Tauri 版遗留，默认构建不启用
 
 ### 核心数据流
 
 1. **scanner** → `Vec<Capture>`：walkdir 单层（`max_depth(1)`）扫描，**每个图片文件一个 Capture**（扫描模型不配对）；网格**显示层**按配置堆叠模式分组（`crates/photo-ui/src/model/stacks.rs`：ByTime 同组照片堆叠按拍摄时间 ≤2s 聚类、ByFileName 同 stem 合并、None 关闭；主格式默认 JPEG 优先，堆叠组底部成员缩略图带点击直达激活格式、语义徽标区分同画面多格式/连拍，方向键在堆叠组间导航、Q/E 组内切换）；扫描期不做任何筛选，识别状态等元数据在扫描后才从 folder_db 读取，全部筛选由 `crates/photo-ui/src/model/filter.rs` 在 CaptureMeta 层面执行。**可移动设备（SD / CF / CFexpress / 读卡器）上默认跳过 RAW**（`ScanOptions::skip_raw`）：判据 `photo-engine::removable::drive_of_path` 在 app 层算好传进来，收集阶段就剔除，后面的 EXIF / 缩略图 / folder_db / 识别全不碰；开关 `AppConfig.skip_raw_on_removable`（默认开，设置 → 文件扫描）
-2. **Capture** → **exif**：提取 EXIF（统一走 `ExifProvider` 抽象：**exiftool 主后端**（`-stay_open` 长驻进程 + JSON，覆盖 JPEG/RAW 及厂商私有对焦点），**rawlib 回退后端**（RAW 专用，Fuji FocusPixel / Nikon AFInfo blob 本地解析）；kamadak-exif 已移除）；`CaptureMeta::enrich_with_exif` 回填摘要（类型 `ExifMetadata` 定义在 domain，提取机械在 engine）
+2. **Capture** → **exif**：提取 EXIF（统一走 `ExifProvider` 抽象：**exiftool 主后端**（`-stay_open` 长驻进程 + JSON，覆盖 JPEG/RAW 及厂商私有对焦点），**FlashRaw 回退后端**（RAW 专用，零像素解码读容器头基础 EXIF）；原 `rawlib`/LibRaw 与 kamadak-exif 均已移除）；`CaptureMeta::enrich_with_exif` 回填摘要（类型 `ExifMetadata` 定义在 domain，提取机械在 engine）
 3. **Capture** → **ops**：删除（回收站/永久）/移动（跨设备 copy+delete 回退）/复制/批量重命名
-4. **SourceFile** → **thumbnail**：磁盘缓存 JPEG 字节（缓存键 = `DefaultHasher(path+size)` 的 `{:016x}.jpg`，目录 = 照片目录 `.pt/thumbs`，每文件夹独立）；RAW 完整解码（half_size 预览选项）母版按 `u32::MAX` 键存一份，网格缩略图/预览/全分辨率均从母版 DCT 派生（不落盘）；内嵌 JPEG 长边 ≥2048（RW2/DNG 大内嵌）时直接用作母版省解码；常规图优先 EXIF 内嵌缩略图
+4. **SourceFile** → **thumbnail**：磁盘缓存 JPEG 字节（缓存键 = `DefaultHasher(CACHE_VERSION=6 + variant + path + size + file_size)` 的 `{:016x}.jpg`，目录 = 照片目录 `.pt/thumbs`，每文件夹独立）；RAW 解码统一走纯 Rust **`flashraw 0.7`**（`Tone::Standard` 机内曝光/色彩口径 + 相机白平衡 + 精确裁切与旋正）：网格缩略图优先提取内嵌 JPEG，母版走 `Demosaic::HalfSize` 按 `u32::MAX` 键落盘（内嵌 JPEG 长边 ≥2048 时直用省解码），1:1 全尺寸与导出走 `Demosaic::Auto`（Bayer→AHD，X-Trans→EdgeAware）；常规图走 DCT / zune-jpeg 快路径
 5. **Capture** → **convert**：RAW 内嵌预览→JPEG、常规图缩放（Lanczos3）；`export_adjusted` 全尺寸烘焙（调整参数渲染）
-6. **Capture** → **recognize**：`photo-recognize` 管线（**双模型融合检测**：`org_det.onnx` 通用生物检测 YOLOv8s-OIV7 601 类闭集 153 生物白名单 + `bird_det.onnx` 专职鸟/哺乳高召回 YOLO11s COCO，共享 640×640 等比 LetterBox 张量，见 `docs/adr/0010` → 按需 2×2/3×3 切片检测，含 0 框/纯背景/交叉验证清空自动切片救场、OpenImages `IsGroupOf` 群体框抑制与贴缝半框去重 → **BioCLIP 全物种零样本批量分类** Top-5 → 交叉验证 + 伴生植被清理 + 名录补充）→ `Recognition` 三态（Confirmed/NeedsReview/Unrecognized）→ `folder_db` upsert 到文件夹级 `.pt/data.db`。**多主体**：主体列表存 `recognition.subjects` JSON 列，顶层字段恒 = 主主体（见 `docs/adr/0011`）。只有 BioCLIP 一个分类后端：
+6. **Capture** → **recognize**：`photo-recognize` 管线（**双模型融合检测**：`org_det.onnx` 通用生物检测 YOLOv8s-OIV7 601 类闭集 153 生物白名单 + `bird_det.onnx` 专职鸟/哺乳高召回 YOLO11s COCO，共享 640×640 等比 LetterBox 张量，见 `docs/adr/0010` → 按需 2×2/3×3 切片检测，含 0 框/纯背景/交叉验证清空自动切片救场、OpenImages `IsGroupOf` 群体框抑制与贴缝半框去重 → **BioCLIP 2 全物种零样本批量分类 + 可选 BirdTrace-FastViT-MA36-10K 专职鸟类分流精认** Top-5 → 交叉验证 + 伴生植被清理 + 名录补充）→ `Recognition` 三态（Confirmed/NeedsReview/Unrecognized）→ `folder_db` upsert 到文件夹级 `.pt/data.db`。**多主体**：主体列表存 `recognition.subjects` JSON 列，顶层字段恒 = 主主体（见 `docs/adr/0011`）：
    - `org_det.onnx`（必需，YOLOv8s-OIV7 `[1,605,8400]`，向下兼容旧版 YOLOE `[1,N,38]`）+ `bird_det.onnx`（可选随包分发，缺失优雅降级）：等比 LetterBox 114 灰边输入；多框选取 = 剔除近满幅、包住主体的生境背景与包住 ≥2 独立个体的 `IsGroupOf` 群体框 + 未贴缝完整框优先去重 + 贴缝半框/严格包含去重；切片触发后上限放宽至 32；全部检测与切片救场仍无框时才**退回整图识别**
-   - `bioclip2_model_int8.onnx` 图像塔 → 与 `data/taxon/` 的文本 embedding 做余弦检索 → **标签本身就是学名**，名录只补中文名与 `taxon_id`
+   - `bioclip2_model_int8.onnx` 图像塔（全物种主后端，CPU int8）→ 与 `data/taxon/` 的文本 embedding 做余弦检索 → **标签本身就是学名**，名录只补中文名与 `taxon_id`
+   - `birdtrace.onnx` + `data/taxon/birdtrace_map.json`（可选专职鸟类外挂，BirdTrace-FastViT-MA36-10K 384×384 FP32 10,480 种，CC BY-NC 4.0，缺失优雅降级全走 BioCLIP 2）：高分无冲突 `"bird"` 框直通 1-pass（以鸟为中心带背景正方形裁剪 + 全国软先验 / 省级硬掩码），低分/冲突鸟框与手动框选/对焦点先经 BioCLIP 2 验证 `Aves` 后再精认，杜绝非鸟误检绕过交叉验证；Windows 下 FP32 可走 DirectML GPU
    - 产出 `TaxonMatch`（taxon_id 可选 + 种属科三级中文名回落）；「分类 + 落到物种」收在 `Classifier` trait 里，管线不关心后端实现
 ### 模块依赖关系
 
@@ -68,17 +68,17 @@ Photo Tool 是一个**照片管理与筛选（culling）**应用，用于浏览�
 |`crates/photo-engine/src/`|文件机械：scanner, ops, exif, thumbnail, convert, folder_db, batch_ops, adjustments, phash, removable（全部同步）|
 |`crates/photo-engine/src/removable.rs`|可移动设备检测（Linux：`/proc/mounts` 找**最内层**覆盖挂载点 + `/sys/class/block/<dev>/removable` 或 sysfs 的 `usbN`；Windows：`GetDriveTypeW`；其他平台视为固定盘）。`drive_of_path` 是「要不要跳过 RAW」的唯一判据；`set_removable_override` 给无头冒烟/排查强制覆盖。刻意要求挂载点位于 `/run/media`、`/media`、`/mnt` 下——系统盘本身就是 SD 卡时 `/` 也可移动，不加闸门会把所有目录都判成卡上|
 |`crates/photo-engine/src/folder_db.rs`|文件夹级 SQLite（`.pt/data.db`）：exif_cache / xmp_meta / recognition / adjustments / keywords / **duplicates**（近重复结果，派生可重算）六表，rusqlite_migration 版本化|
-|`crates/photo-recognize/src/`|识别管线：lib.rs(Recognizer 门面+BioCLIP 装配), classifier(后端 trait + Classified), bioclip(BioCLIP 图像塔+余弦检索), detect(org_det 输出解码), catalog(名录查询+按学名查), pipeline|
-|`crates/photo-config/src/lib.rs`|配置读写（TOML + SQLite 持久化）；AppConfig 含 favorite_dirs/recent_directories/theme(默认 Light)/leftPanelWidth(200–480, 默认 200)/rightPanelWidth(240–480, 默认 268)/thumbnailSize/detectionSource/stackMode(默认 None 不堆叠)/exportPresets/exportDir(导出目标目录记忆) 等|
-|`crates/photo-ui/src/app.rs`|GPUI 应用装配：窗口、键位表（47 个 `KeyBinding`）、action 分发、Dock 工作区创建|
-|`crates/photo-ui/src/views/dock_panels.rs`|gpui-kit Dock 工作区：左右停靠区 + 中央主视图（右栏 4 Tab：信息/调整/校核/保存，默认激活「信息」，`active_right_panel` 联动复位校核焦点）；`DockPanel` 的 `panel_name`/`closable`/`zoomable`/`zoom_control` 语义在这里|
-|`crates/photo-ui/src/views/`|grid / preview / slideshow / stats / filmstrip / histogram / left_panel / source_bar / filter_bar / header / status_bar / scroll_area（带滚动条的滚动区）/ right_panel/（`components.rs` 共享 0.5px 原语与 `rp_shell`，以及 `info.rs` / `adjustments.rs` / `subject_review.rs` / `copy.rs` 四面板）/ dialogs/|
-|`crates/photo-ui/src/state/`|`AppState`（单实体）/ `engine_ops.rs`（调同步引擎的唯一桥）|
-|`crates/photo-ui/src/model/`|adjust / duplicates / ebird / export / filter / sort / stacks / burst / preview_math / best_frame（纯逻辑 + 内联单测）|
-|`crates/photo-ui/src/theme/`|Material You 动态取色：`material.rs`（HCT/CAM16）+ `scheme.rs`（seed → 亮/暗语义色）；另有**观片背景**（`theme::viewing_canvas_style` / `viewing_background_color`，默认跟随明暗主题 + 四档固定中性灰阶）与**熄灯模式**（`theme::lights_out` + `LIGHTS_OUT_OPACITY`）|
+|`crates/photo-recognize/src/`|识别管线：lib.rs(Recognizer 门面+BioCLIP/可选 BirdTrace 装配), classifier(后端 trait + Classified), bioclip(BioCLIP 2 图像塔+余弦检索), birdtrace(可选 BirdTrace-FastViT-MA36-10K 专职鸟类后端), detect(org_det+bird_det 双检测器融合), catalog(名录查询+按学名查), pipeline(双分类器分流+交叉验证)|
+|`crates/photo-config/src/lib.rs`|配置读写（TOML + SQLite 持久化）；AppConfig 含 favorite_dirs/recent_directories/theme(默认 Dark)/accentColor(默认 `#4e7a5b` 林苔)/viewingBackground(默认 FollowTheme)/leftPanelWidth(200–480, 默认 200)/rightPanelWidth(240–480, 默认 268)/thumbnailSize/detectionSource/stackMode(默认 None 不堆叠)/exportPresets/exportDir(导出目标目录记忆) 等|
+|`crates/photo-ui/src/app.rs`|GPUI 应用装配：窗口、键位表（94 条 `KeyBinding`，含 `Ctrl+F` 检索与 `C` 双图对比，拆分 PhotoBrowser / SubjectReview / ImportGrid 独立上下文）、action 分发、三栏 Dock 工作区创建|
+|`crates/photo-ui/src/views/dock_panels.rs`|gpui-kit Dock 工作区：左右停靠区 + 中央主视图（原 `activity_bar.rs` 与 `source_bar.rs` 已退场并整合入 `header.rs` / `filter_bar.rs`；右栏 4 Tab：信息/调整/校核/保存，默认激活「信息」，`active_right_panel` 联动复位校核焦点）；`DockPanel` 的 `panel_name`/`closable`/`zoomable`/`zoom_control` 语义在这里|
+|`crates/photo-ui/src/views/`|header（40px 统一顶栏 + 显示 Popover + 光圈熄灯）/ filter_bar（两行分离：36px 筛选栏 + 34px 独立左对齐动作栏）/ grid（Zone A 校准画布 + `fit_thumbnail` + 堆叠台阶与成员切换带）/ preview（纯净画布 + 语义检测框 + 光学 AF 准星 + 1:1 导航小图 + `C` 双图对比）/ slideshow / stats（鸟种名录 Species Atlas：内联 KPI + 按科折叠 + 斜体学名 + 12 月观测节律 + 标本墙）/ filmstrip / histogram（64px 直方图 + 溢出胶囊背板）/ left_panel（200px 单行设备卡）/ status_bar（24px 三段零中点）/ title_bar / context_menu / scroll_area / right_panel/（`components.rs` 共享 0.5px 原语、`rp_shell` 与富多选横幅，以及 `info.rs` [含可编辑关键词与高对比 `btn-toggle-bbox`] / `adjustments.rs` / `subject_review.rs` [自动聚焦待复核主体] / `copy.rs` 四面板）/ dialogs/（8 个居中 0.5px 模态弹窗，含 `import_dialog.rs` 与 `settings.rs`）|
+|`crates/photo-ui/src/state/`|`AppState`（单实体）/ `engine_ops`（调同步引擎的唯一桥，含 `batch::set_keywords` 与 `recognize::select_stats_species`）|
+|`crates/photo-ui/src/model/`|adjust / atlas（鸟种分类解析、按科分组、12 月观测节律）/ duplicates / ebird / export / filter（含 `search_query`）/ sort / stacks / burst / preview_math（含 1:1 导航小图几何）/ best_frame / filmstrip / subject_review 等纯逻辑 + 内联单测|
+|`crates/photo-ui/src/theme/`|双区色彩架构：`material.rs`（HCT/CAM16）+ `scheme.rs`（4 套命名预设：林苔 `#4e7a5b` 默认 / 翠羽 `#2e7d8b` / 暖岩 `#b87d3b` / 极简墨白 `#111111` + 自定义 hex）+ `mod.rs`（Zone B Obsidian Slate Dark / Archival Herbarium Light 壳体、Zone A 严格零彩度 5 档校准画布 `viewing_canvas_style` / `viewing_canvas_style_for`、`semantic_colors` 语义色表、`BORDER_WIDTH = 0.5px` 与关灯模式三态 `LightsOutMode` + 纯黑幕布 `lights_out_overlay` / `lights_out_chrome` / `lights_out_floating`）|
 |`docs/todo.md`|**待办总账**（P0–P3，每条带可核实证据与估工）+ 建议顺序与维护约定；与 `docs/open-questions.md`（需拍板项）配套|
 |`docs/exiftool-update.md`|ExifTool 本地运行时更新指引（EXIF 后端依赖，进 git）|
-|`local-lib/`|预编译 Linux `libraw.so`/`libraw_r.so` + `exiftool/`（ExifTool 跨平台运行时：`windows/` perl.exe+exiftool.pl、`linux/` 源码包、VERSION.txt；更新指引 `docs/exiftool-update.md`，均不纳入版本控制）|
+|`local-lib/`|`exiftool/`（ExifTool 跨平台运行时：`windows/` perl.exe+exiftool.pl、`linux/` 源码包、VERSION.txt；更新指引 `docs/exiftool-update.md`，不纳入版本控制；原 `libraw.so` 已随 FlashRaw 迁移移除）|
 
 ---
 
@@ -108,7 +108,7 @@ Photo Tool 是一个**照片管理与筛选（culling）**应用，用于浏览�
 
 ### 错误处理
 
-- 每模块一个 `thiserror::Error` 枚举（`ConfigError`/`ScanError`/`OpError`/`ThumbnailError`/`ExifError`/`XmpError`/`ConvertError`/`FolderDbError`/`RecognizeError`），均以 `Io(#[from] std::io::Error)` 起步；外部错误多数 `#[from]`，rawlib/exiftool 错误转成 `String` 变体
+- 每模块一个 `thiserror::Error` 枚举（`ConfigError`/`ScanError`/`OpError`/`ThumbnailError`/`ExifError`/`XmpError`/`ConvertError`/`FolderDbError`/`RecognizeError`），均以 `Io(#[from] std::io::Error)` 起步；外部错误多数 `#[from]`，flashraw/exiftool 错误转成 `String` 变体
 - 批量操作返回 `Vec<(PathBuf, Result<(), Error>)>`，逐文件报告
 - UI 层不跨边界返回 `Result`；引擎错误在 `state/engine_ops.rs` 落日志并转成状态栏/弹窗提示（GPUI 无 IPC 边界）
 
@@ -154,7 +154,7 @@ Photo Tool 是一个**照片管理与筛选（culling）**应用，用于浏览�
   前台一旦要 CPU/磁盘就优先拿到；缺 nice/ionice 时脚本降级为直接 exec，不会让构建失败。
   验证手法：`cargo check -v` 的输出里应出现 `scripts/nice-rustc.sh <rustc> …`；
   想全速构建时 `cargo build -j 16`。**别把 `jobs` 调回默认**——用户明确要求「编译时别卡我」。
-- **dev 构建必须给密集计算的 crate 开 `opt-level = 3`**：根 `Cargo.toml` 的 `[profile.dev.package.*]` 需覆盖 `image`/`rawlib`/`rusqlite`/`photo-engine`/`jpeg-decoder`/`zune-jpeg`/`zune-core`，**以及 `matrixmultiply`/`photo-recognize`**。两处实测：① 生成 39MP JPEG 的 2560 预览母版 **debug 7.45s vs release 0.55s**（漏开就是「点开一张图卡 7 秒」）；② 单张识别 **debug 2123ms vs release 294ms**——元凶是 `matrixmultiply`（BioCLIP 余弦检索的 sgemm 内核，名录子集 93,452 类 × 768 维），漏开就是「识别一张等 2 秒」，加上两个 crate 后降到 504ms。**排查手法**：`perf` 在本环境不可用，用 `gdb -batch -p <pid> -ex 'thread apply all bt'` 连续 attach 采样、按 crate 聚合帧数即可定位（别只靠一两次 A/B 就下「瓶颈在别的运行时」的结论）
+- **dev 构建必须给密集计算的 crate 开 `opt-level = 3`**：根 `Cargo.toml` 的 `[profile.dev.package.*]` 需覆盖 `image`/`flashraw`/`flashraw-core`/`flashraw-codecs`/`flashraw-formats`/`moxcms`/`rusqlite`/`photo-engine`/`jpeg-decoder`/`zune-jpeg`/`zune-core`，**以及 `matrixmultiply`/`photo-recognize`**。两处实测：① 生成 39MP JPEG 的 2560 预览母版 **debug 7.45s vs release 0.55s**（漏开就是「点开一张图卡 7 秒」）；② 单张识别 **debug 2123ms vs release 294ms**——元凶是 `matrixmultiply`（BioCLIP 余弦检索的 sgemm 内核，名录子集 93,452 类 × 768 维），漏开就是「识别一张等 2 秒」，加上两个 crate 后降到 504ms。**排查手法**：`perf` 在本环境不可用，用 `gdb -batch -p <pid> -ex 'thread apply all bt'` 连续 attach 采样、按 crate 聚合帧数即可定位（别只靠一两次 A/B 就下「瓶颈在别的运行时」的结论）
 - ~~`quick-xml` 在根 `Cargo.toml` 的 `[workspace.dependencies]` 中声明但各 crate src 无引用~~（2026-09-22 核实：根 `Cargo.toml` 里**没有**这条声明；`Cargo.lock` 的 `quick-xml 0.41` 只是 `wayland-scanner`/`xcb` 的传递依赖）
 - **exiftool `-stay_open` 长驻进程不能加 `-q`**：`-q` 同时抑制 `{ready}` 标记，导致 execute 读不到结果边界挂起
 - **Windows 官方 exiftool(-k).exe 内嵌 `-k`（每命令后等 ENTER）**：程序化调用必须用 `perl.exe exiftool.pl`（photo-engine 已自动处理）；开发时残留 perl.exe 进程会让后续 cargo 命令假死，`taskkill //F //IM perl.exe` 清理（cfg(test) 已跳过真实 spawn；正常退出由 `photo-ui` 的 `main` 调 `shutdown_provider`，仅手动 example 需注意）
@@ -220,18 +220,18 @@ Photo Tool 是一个**照片管理与筛选（culling）**应用，用于浏览�
 
 ## GPUI 前端参考
 
-> 技术栈：Rust + GPUI（经 gpui-kit 0.12.0：Dock / 组件库 / Material You 主题）。**单进程、无 WebView、无 IPC、无 TS 绑定**。
+> 技术栈：Rust + GPUI（经 gpui-kit 0.12.0：Dock / 组件库 / 双区色彩系统）。**单进程、无 WebView、无 IPC、无 TS 绑定**。
 > 逐节设计规范见 `docs/gui-design-manual.md`（GPUI 版手册）。
 
 ### 架构概述
 
-- **状态中心**：`AppState` 是唯一的 GPUI 实体，各视图 `cx.observe(&app)` 后重绘；`state/engine_ops.rs` 是调同步引擎的唯一桥，没有 command/事件/IPC 那一层
-- **工作区**：`views/dock_panels.rs` 用 gpui-kit Dock 组装左右停靠区与中央主视图；面板靠 `panel_name` 持久化，`set_locked(true)` 锁重排不锁拖宽；边缘宽度写回 `AppConfig.leftPanelWidth/rightPanelWidth`
-- **主视图**：`ViewMode` 驱动 grid / preview / slideshow / stats；`views/` 下另有 filmstrip、filter_bar、source_bar、histogram、left_panel、right_panel/（components / info / adjustments / subject_review / copy）、header、status_bar、dialogs/
-- **纯逻辑**：`model/`（adjust / duplicates / filter / sort / stacks / burst / preview_math / best_frame）不依赖 GPUI，内联单测——筛选/排序/堆叠/连拍/预览数学/调整换算都在这里
-- **图片**：`image/`（`ImageManager` 进程内解码 + 缓存：缩略图 → 2560 显示母版 → 1:1 全分辨率）；**复制到剪贴板**（Ctrl+C / 预览工具条「复制」）在 `state/engine_ops.rs`：常规格式走 `state/clipboard_file.rs` 把**源文件原字节**按它自己的 MIME + `text/uri-list`（文件路径）挂上剪贴板（不解码、不重编码；Wayland = `wl-clipboard-rs` 多 MIME，X11 = 自写 selection 服务器），RAW / 平台不支持时回退「解码全尺寸 RGBA → arboard PNG」——**两条路径都在后台线程**（GPUI 自带的剪贴板在 Linux 只写文本，图片项会被静默丢弃）
-- **交互**：`actions.rs` 定义 action，`app.rs` 注册 56 条 `KeyBinding`（54 条 `PhotoBrowser` 范围） 并分发（评分/旗标/色标/识别/视图切换/幻灯片/缩放/剪贴板复制/主体框居中/熄灯模式等）
-- **主题**：`theme/`（Material You HCT 动态取色，seed 来自配置；`theme_config` → GPUI `ThemeConfig`）
+- **状态中心**：`AppState` 是唯一的 GPUI 实体，各视图 `cx.observe(&app)` 后重绘；`state/engine_ops/` 是调同步引擎的唯一桥，没有 command/事件/IPC 那一层
+- **工作区**：`views/dock_panels.rs` 用 gpui-kit Dock 组装左右停靠区与中央主视图（原 `activity_bar.rs` 与 `source_bar.rs` 已移除，整合进 `40px` `header.rs` 与 `filter_bar.rs` 独立动作栏）；面板靠 `panel_name` 持久化，`set_locked(true)` 锁重排不锁拖宽；边缘宽度写回 `AppConfig.leftPanelWidth/rightPanelWidth`
+- **主视图**：`ViewMode` 驱动 grid / preview（含 1:1 导航小图与 `C` 双图对比）/ slideshow / stats（鸟种名录 Species Atlas）；`views/` 下另有 filmstrip、filter_bar、histogram、left_panel、right_panel/（components / info / adjustments / subject_review / copy）、header（含 `显示` Popover 与光圈熄灯）、status_bar、context_menu、dialogs/
+- **纯逻辑**：`model/`（adjust / atlas / duplicates / ebird / export / filter / sort / stacks / burst / preview_math / best_frame / filmstrip / subject_review 等）不依赖 GPUI，内联单测——筛选/排序/堆叠/连拍/预览数学/调整换算/鸟种分类与 12 月观测节律都在这里
+- **图片**：`image/`（`ImageManager` 进程内解码 + 缓存：缩略图 → 2560 显示母版 → 1:1 全分辨率）；**复制到剪贴板**（Ctrl+C / 预览工具条「复制」）在 `state/engine_ops/`：常规格式走 `state/clipboard_file.rs` 把**源文件原字节**按它自己的 MIME + `text/uri-list`（文件路径）挂上剪贴板（不解码、不重编码；Wayland = `wl-clipboard-rs` 多 MIME，X11 = 自写 selection 服务器），RAW / 平台不支持时回退「解码全尺寸 RGBA → arboard PNG」——**两条路径都在后台线程**（GPUI 自带的剪贴板在 Linux 只写文本，图片项会被静默丢弃）
+- **交互**：`actions.rs` 定义 action，`app.rs` 注册 94 条 `KeyBinding`（PhotoBrowser 58 / SubjectReview 17 / Import 17 / 全局 2）并分发（评分/旗标/色标/识别/校核/视图切换/幻灯片/缩放/`Ctrl+F` 检索/`C` 双图对比/剪贴板复制/主体框居中/熄灯模式等）
+- **主题**：`theme/`（双区色彩架构：Zone B 锚定 Obsidian Slate Dark / Archival Herbarium Light 壳体，Zone A 严格 `chroma = 0` 五档校准画布，4 套命名强调色预设林苔/翠羽/暖岩/极简墨白 + HCT 自定义，`semantic_colors(cx)` 统一输出语义色，`BORDER_WIDTH = 0.5px` 统一发丝线）
 
 ### 日志（tracing 统一管道）
 

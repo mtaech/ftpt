@@ -11,6 +11,7 @@
 #       --appimage              --format appimage 的快捷参数
 #       --comp <算法>           AppImage SquashFS 压缩算法：zstd（默认，level 3，适配大 .onnx/.npy）| gzip | xz
 #       --appdir-only           仅生成并自检 dist/ftpt.AppDir，不调用 appimagetool
+#       --include-birdtrace     把可选的 models/birdtrace.onnx（CC BY-NC 4.0 非商业）一并打进包（默认跳过）
 #       --verify-only           只做「资产/工具/版本校验 + 打印清单」，不构建、不拷贝、不打包
 #   -h, --help                  显示帮助
 #
@@ -34,7 +35,7 @@
 #   - 二进制名 ftpt（无 .exe）；支持 tar.gz 与 AppImage 两种 Linux 发行格式
 #   - 无 DirectML.dll：Linux 上 onnxruntime 静态链接进 exe
 #   - exiftool 只带 linux/ 子目录（纯 Perl 脚本，系统 perl 执行）
-#   - AppImage 模式下自动通过 ldd 收集非基础动态依赖（如 libraw、libgomp、liblcms2、libjpeg 等）到
+#   - AppImage 模式下自动通过 ldd 收集非基础动态依赖（如 libgomp、libxkbcommon 等）到
 #     AppDir/usr/lib/，严格遵循 AppImage excludelist 排除宿主核心 C/C++ 与图形栈，并用 patchelf 设 RPATH
 #
 # 注意：与 package.ps1 一样，本脚本是仓库「无构建脚本」约定的唯一有意例外
@@ -53,6 +54,7 @@ usage() {
       --appimage              等同于 --format appimage
       --comp <算法>           AppImage 压缩算法：zstd（默认）| gzip | xz
       --appdir-only           仅生成并自检 dist/ftpt.AppDir，不封装 .AppImage
+      --include-birdtrace     把可选 models/birdtrace.onnx（CC BY-NC 4.0）一并打进包（默认跳过）
       --verify-only           只校验资产/工具与版本、打印清单，不构建不打包
   -h, --help                  显示帮助
 
@@ -68,6 +70,7 @@ version=""
 format="tar"
 comp="zstd"
 appdir_only=0
+include_birdtrace=0
 verify_only=0
 
 while [ $# -gt 0 ]; do
@@ -78,6 +81,7 @@ while [ $# -gt 0 ]; do
         --appimage)         format="appimage"; shift ;;
         --comp)             comp="${2:?缺少 --comp 参数值}"; shift 2 ;;
         --appdir-only)      appdir_only=1; shift ;;
+        --include-birdtrace) include_birdtrace=1; shift ;;
         --verify-only)      verify_only=1; shift ;;
         -h|--help)          usage; exit 0 ;;
         *)                  echo "未知参数：$1" >&2; usage; exit 2 ;;
@@ -331,6 +335,20 @@ else
     echo "==> 专职鸟类检测模型：无 models/bird_det.onnx（可选，缺失 = 仅用 org_det.onnx 通用检测）"
 fi
 
+if [ -f "$models_dir/birdtrace.onnx" ]; then
+    if [ "$include_birdtrace" -eq 1 ]; then
+        echo "==> 专职鸟类分类模型：models/birdtrace.onnx 已启用随包（⚠️ CC BY-NC 4.0，仅限非商业分发）"
+    else
+        echo "==> 专职鸟类分类模型：检测到 models/birdtrace.onnx（默认跳过以保持主发布包体积与许可边界，传 --include-birdtrace 可打入）"
+    fi
+else
+    echo "==> 专职鸟类分类模型：无 models/birdtrace.onnx（可选外挂，缺失 = 全部物种走 BioCLIP 2）"
+fi
+
+if [ -f "$taxon_dir/birdtrace_map.json" ]; then
+    echo "==> 鸟种分类映射表：data/taxon/birdtrace_map.json 已就绪（随包分发，用户放入 models/birdtrace.onnx 即生效）"
+fi
+
 if [ -f "$taxon_dir/bird_regions.json" ]; then
     echo "==> 地区过滤资产：data/taxon/bird_regions.json 已就绪（随包分发）"
 else
@@ -352,11 +370,9 @@ check_dynamic_deps() {
         echo "$notable" | sed 's/^/      - /'
         if [ "$need_appimage" -eq 1 ]; then
             echo "      （AppImage 模式将按 excludelist 自动把上述非宿主核心/图形栈运行库收集进 usr/lib/）"
-        elif echo "$notable" | grep -q '^libraw'; then
-            echo "      （tar.gz 便携模式不随包带系统 .so，目标机需安装发行版 LibRaw；跨发行版分发建议使用 --appimage）"
         fi
     else
-        echo "    无 libraw / onnxruntime 系统依赖（LibRaw 走 bundled 静态，onnxruntime 已静态链接）"
+        echo "    无外部动态库依赖（RAW 解码由纯 Rust FlashRaw 静态编译，onnxruntime 已静态链接）"
     fi
     if command -v readelf >/dev/null 2>&1; then
         max_glibc=$(readelf -V "$bin" 2>/dev/null | grep -oE 'GLIBC_[0-9.]+' | sort -uV | tail -n 1 || true)
@@ -395,7 +411,11 @@ if [ "$verify_only" -eq 1 ]; then
     echo "==> 校验通过，将要打进去的内容："
     echo "    $exe_name（cargo build --$configuration -p photo-ui 产物）"
     for onnx in "$models_dir"/*.onnx; do
-        [ -e "$onnx" ] && echo "    models/$(basename "$onnx")"
+        [ -e "$onnx" ] || continue
+        if [ "$(basename "$onnx")" = "birdtrace.onnx" ] && [ "$include_birdtrace" -eq 0 ]; then
+            continue
+        fi
+        echo "    models/$(basename "$onnx")"
     done
     echo "    data/bird_catalog.db"
     find "$taxon_dir" -maxdepth 1 -type f -printf '    data/taxon/%f\n' | sort
@@ -440,6 +460,9 @@ build_tar() {
     install -m 755 "$exe" "$stage_dir/$exe_name"
     for onnx in "$models_dir"/*.onnx; do
         [ -e "$onnx" ] || continue
+        if [ "$(basename "$onnx")" = "birdtrace.onnx" ] && [ "$include_birdtrace" -eq 0 ]; then
+            continue
+        fi
         cp -p "$onnx" "$stage_dir/models/"
     done
     cp -p "$catalog_db" "$stage_dir/data/bird_catalog.db"
@@ -572,6 +595,9 @@ build_appimage() {
     install -m 755 "$exe" "$appdir/usr/bin/ftpt"
     for onnx in "$models_dir"/*.onnx; do
         [ -e "$onnx" ] || continue
+        if [ "$(basename "$onnx")" = "birdtrace.onnx" ] && [ "$include_birdtrace" -eq 0 ]; then
+            continue
+        fi
         cp -p "$onnx" "$appdir/usr/share/ftpt/models/"
     done
     cp -p "$catalog_db" "$appdir/usr/share/ftpt/data/bird_catalog.db"
@@ -582,7 +608,7 @@ build_appimage() {
         cp -a "$root/local-lib/exiftool/linux" "$appdir/usr/share/ftpt/exiftool/linux"
         chmod +x "$appdir/usr/share/ftpt/exiftool/linux/exiftool" 2>/dev/null || true
     else
-        echo "==> 提示：local-lib/exiftool/linux 不存在，AppImage 不内置 ExifTool（运行时回退系统 exiftool / rawlib）"
+        echo "==> 提示：local-lib/exiftool/linux 不存在，AppImage 不内置 ExifTool（运行时回退系统 exiftool / FlashRaw）"
     fi
 
     # 4.2 许可与署名文本（根目录与 share/ftpt 各留一份，方便审计与查阅）

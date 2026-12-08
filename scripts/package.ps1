@@ -27,6 +27,7 @@
 param(
     [string]$Configuration = "release",
     [string]$Version = "",
+    [switch]$IncludeBirdTrace,
     [switch]$VerifyOnly
 )
 
@@ -106,6 +107,18 @@ if (Test-Path (Join-Path $modelsDir "bird_det.onnx")) {
 } else {
     Write-Host "==> 专职鸟类检测模型：无 models/bird_det.onnx（可选，缺失 = 仅用 org_det.onnx 通用检测）"
 }
+if (Test-Path (Join-Path $modelsDir "birdtrace.onnx")) {
+    if ($IncludeBirdTrace) {
+        Write-Host "==> 专职鸟类分类模型：models/birdtrace.onnx 已启用随包（⚠️ CC BY-NC 4.0，仅限非商业分发）"
+    } else {
+        Write-Host "==> 专职鸟类分类模型：检测到 models/birdtrace.onnx（默认跳过以保持主包体积与许可边界，传 -IncludeBirdTrace 可打入）"
+    }
+} else {
+    Write-Host "==> 专职鸟类分类模型：无 models/birdtrace.onnx（可选外挂，缺失 = 全部物种走 BioCLIP 2）"
+}
+if (Test-Path (Join-Path $taxonDir "birdtrace_map.json")) {
+    Write-Host "==> 鸟种分类映射表：data/taxon/birdtrace_map.json 已就绪（随包分发，用户放入 models/birdtrace.onnx 即生效）"
+}
 # bird_regions.json 是**可选**的地区过滤资产（省级鸟种分布，build_bird_regions.py 生成）：
 # 缺失时识别退化为「不过滤」，识别不受影响；存在则随 data/taxon/ 整体打进包。
 if (Test-Path (Join-Path $taxonDir "bird_regions.json")) {
@@ -120,7 +133,7 @@ if ($VerifyOnly) {
     Write-Host ""
     Write-Host "==> 校验通过，将要打进去的内容："
     Write-Host "    $exeName（cargo build -p photo-ui 产物）"
-    Get-ChildItem $modelsDir -Filter "*.onnx" | ForEach-Object { Write-Host "    models/$($_.Name)" }
+    Get-ChildItem $modelsDir -Filter "*.onnx" | Where-Object { $IncludeBirdTrace -or $_.Name -ne "birdtrace.onnx" } | ForEach-Object { Write-Host "    models/$($_.Name)" }
     Write-Host "    data/bird_catalog.db"
     Get-ChildItem $taxonDir | ForEach-Object { Write-Host "    data/taxon/$($_.Name)" }
     Write-Host "    NOTICE / LICENSE / LICENSE-AGPL-3.0.txt"
@@ -140,7 +153,7 @@ New-Item -ItemType Directory -Force -Path "$stageDir/models", "$stageDir/data" |
 Copy-Item $exe "$stageDir/$exeName"
 # target 目录根下的运行时 DLL（当前只有 DirectML.dll；onnxruntime 已静态链接）
 Get-ChildItem $targetDir -Filter "*.dll" | Copy-Item -Destination $stageDir
-Copy-Item "$modelsDir/*.onnx" "$stageDir/models/"
+Get-ChildItem $modelsDir -Filter "*.onnx" | Where-Object { $IncludeBirdTrace -or $_.Name -ne "birdtrace.onnx" } | Copy-Item -Destination "$stageDir/models/"
 Copy-Item $catalogDb "$stageDir/data/bird_catalog.db"
 # 名录子集包：识别器的文本向量与中文名（走 data_root() 的 data/taxon/）
 Copy-Item $taxonDir "$stageDir/data/taxon" -Recurse -Force

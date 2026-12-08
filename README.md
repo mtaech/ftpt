@@ -10,7 +10,7 @@
 - **网格浏览** — 缩略图虚拟网格，堆叠分组（同画面多格式/连拍），RAW 内嵌预览快速加载
 - **标记筛选** — 评分（1-5★）、颜色标签、旗标（Pick/Reject），多维筛选 + 排序
 - **预览模式** — 全尺寸查看，滚轮缩放，拖拽平移，1:1 全分辨率
-- **物种识别** — org_det 通用检测 → BioCLIP 全物种零样本分类 → 名录映射（单张/批量）
+- **物种识别** — org_det + bird_det 双检测器融合 → BioCLIP 2 全物种零样本分类 + 可选 BirdTrace-FastViT-MA36-10K 专职鸟类精认 → 名录映射（单张/批量/群鸟多主体校核）
 - **文件操作** — 删除（回收站/永久）、移动、复制、批量重命名（可撤销）
 - **格式转换** — RAW 内嵌预览→JPEG、缩放导出、调整参数烘焙
 - **信息面板** — EXIF 元数据（相机/镜头/拍摄参数）、全局物种统计
@@ -25,7 +25,7 @@
 ### 前置条件
 
 - Rust **nightly** 频道（edition 2024 需要）
-- Linux：需安装 `libraw`（`libraw-dev` 或同目录 `local-lib/`）；运行 GPUI 需要 X11/Wayland（无头环境用 `xvfb-run`）
+- Linux：运行 GPUI 需要 X11/Wayland（无头环境用 `xvfb-run`）；RAW 解码由纯 Rust `flashraw` 静态编译，无需安装 `libraw`
 - Windows/Linux：需 ExifTool 运行时（`local-lib/exiftool/`，见 `docs/exiftool-update.md`）
 
 ### 命令
@@ -58,7 +58,7 @@ scripts/package.sh --verify-only --appimage
 # 打包便携 tar.gz（默认）→ dist/ftpt-<version>-linux-x64.tar.gz
 scripts/package.sh
 
-# 打包跨发行版 AppImage（zstd 压缩 + 自包含 libraw/libgomp 等运行库 + 图标与 AppStream）
+# 打包跨发行版 AppImage（zstd 压缩 + 自包含必要运行库 + 图标与 AppStream）
 # → dist/ftpt-<version>-x86_64.AppImage
 scripts/package.sh --appimage
 
@@ -76,8 +76,8 @@ scripts/package.sh --format all
 |---|---|
 | 前端 | [GPUI](https://gpui.rs/)（经 [gpui-kit](https://gpui-kit.com) 0.12.0；`crates/photo-ui`，Dock 三栏 + Material You 主题） |
 | 后端 | Rust（`photo-engine` / `photo-recognize` / `photo-config` / `photo-domain`） |
-| RAW 解码 | [rawlib](https://crates.io/crates/rawlib)（封装 LibRaw） |
-| EXIF | exiftool 主后端 + rawlib 回退后端 |
+| RAW 解码 | [flashraw](https://crates.io/crates/flashraw)（纯 Rust + SIMD/多核，零 C++ 依赖） |
+| EXIF | exiftool 主后端 + FlashRaw 回退后端 |
 | 图片管线 | 进程内解码：缩略图 / 2560 母版 / 1:1 全分辨率（`ImageManager`，无 IPC） |
 | 缩略图 | 磁盘缓存 + Lanczos3 缩放 |
 | 配置 | TOML + 便携模式优先 |
