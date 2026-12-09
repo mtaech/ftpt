@@ -408,6 +408,7 @@ mutateOptimistic(paths, apply, remote):
 1.  地图浮层打开          → 关地图
 2.  弹窗打开              → 关弹窗（导入弹窗自行走四层 Esc 链；重复检测进行中同步置取消令牌）
 3.  识别进行中            → 取消批量识别并清理框选叠加
+3a. 裁切模式（CropOverlay） → 取消进行中拖拽/旋转/拉直（还原起拖草稿） → 关闭自定义比例输入框 → 关闭拉直尺 → 退出裁切模式并放弃未确认草稿
 3b. 框选状态              → 取消进行中拖拽（CancelDrag）或清除已画框（ClearBox）
 3c. 主体校核退出链        → 关名录搜索 → 取消主体删除确认 → 退同种聚合墙 → 退 SubjectReview 焦点
 3d. 关灯模式开启          → 退出关灯（恢复 LightsOutMode::Off，保留当前视图）
@@ -424,7 +425,7 @@ mutateOptimistic(paths, apply, remote):
 2. 修饰键**精确匹配**：绑定未声明的修饰键不检查；`Ctrl+B` 与 `Ctrl+Shift+B` 用 `shift:false/true` 区分三态。
 3. 键名规范化：方向键 → `left/right/up/down`，`Escape` → `escape`，`F5` → `f5`，字母统一小写。
 4. 命中即**吞掉事件**（阻止默认行为：滚动/全选/刷新）；无匹配不拦截。
-5. 独立键位上下文隔离：`PhotoBrowser`（常规浏览选片）、`SubjectReview`（右栏校核激活，数字键 `1`–`5` 直接改判候选物种不触发评星）、`SubjectReviewSearch`（名录搜索）、`ImportDialog` / `ImportGrid`（三栏导入工作区）、`PhotoModal`（模态弹窗）。
+5. 独立键位上下文隔离：`PhotoBrowser`（常规浏览选片）、`CropOverlay` / `CropOverlayInput`（裁切与拉直全舞台上下文：`R`/`Enter` 确认、`Esc` 逐级取消、`O`/`Shift+O` 构图参考线与方向、`X` 翻横竖、`A` 锁比例、`H` 参考线显隐、`Ctrl+Alt+R` 重置、`Ctrl+Z` 优先还原未确认草稿）、`SubjectReview`（右栏校核激活，数字键 `1`–`5` 直接改判候选物种不触发评星）、`SubjectReviewSearch`（名录搜索）、`ImportDialog` / `ImportGrid`（三栏导入工作区）、`PhotoModal`（模态弹窗）。
 
 ### 5.6 键位总表
 
@@ -462,14 +463,16 @@ mutateOptimistic(paths, apply, remote):
 | 键 | 动作 |
 |---|---|
 | `B` / `Ctrl+B` / `Ctrl+Shift+B` | 识别当前所选 / 识别全部未识别 / 重新识别全部 |
-| `R` | 打开右栏「校核」Tab 并切入 `SubjectReview` 独立上下文（自动聚焦首个待复核主体） |
+| `R` | 进入 / 确认退出 Lightroom 级裁切与拉直模式（`CropOverlay`，首次按 `R` 自动切入单图预览） |
+| `O` / `Shift+O` / `H` / `A` / `X` / `Ctrl+Alt+R` | 仅 `CropOverlay`：8 套构图参考线循环 / 方向翻转 / 显隐策略 / 比例锁定 / 横竖方向翻转 / 重置裁切 |
+| `Shift+R` | 打开右栏「校核」Tab 并切入 `SubjectReview` 独立上下文（自动聚焦首个待复核主体） |
 | `1`–`5` / `Enter` / `/` / `N` / `P` / 双击 `Delete` | 仅 `SubjectReview` 上下文：采纳 Top-5 候选 / 确认当前主体 / 名录搜索 / 下或上一待复核照片 / 删除当前主体 |
 | `V` | 检测框叠加（`theme::semantic_colors` 语义着色） |
 | `F` | 相机 AF 对焦点光学准星叠加（预览态） |
 | `O` | 高光/阴影剪切警告叠加（预览态） |
 | `\`（按住） | 实时对比调整前原图（预览态） |
 | `[` / `]`（`Shift` 粗调） | 曝光微调 `±0.3 EV`（`Shift` 为 `±0.9 EV`） |
-| `Ctrl+Shift+C` / `Ctrl+Shift+V` | 复制 / 粘贴调整参数 |
+| `Ctrl+Shift+C` / `Ctrl+Shift+V` | 复制 / 粘贴色调调整参数（仅 7 项色调，保留目标图裁切；右栏另设独立「复制裁切 / 粘贴裁切」） |
 
 **选择 / 面板 / 文件**
 
@@ -651,10 +654,10 @@ mutateOptimistic(paths, apply, remote):
 5. 无缩略图 → 卡片式加载占位（图标脉冲 + 200ms 淡出）
 ```
 
-### 7.3 调整参数烘焙（ADR 0007，无 crop）
+### 7.3 调整与裁切烘焙（ADR 0007 + 2026-12-08 LR 裁切重建）
 
-调整 tab **七条滑杆**：曝光 **±3.0 EV（步进 0.3）** / 对比度 / 饱和度 / 阴影 / 高光 / 色温 / 色调
-（后六个各 ±100）。曝光范围与步进 2026-09-24 由 ±2.0 / 0.05 调整（用户拍板「太保守」）；
+调整 tab 顶部为 **「裁切与拉直」** 区块（进入/完成 `R`、比例预设芯片 + 自定义 `W:H`、比例锁 `A`、横竖反转 `X`、`-45°..+45°` 角度滑杆 + 拉直尺工具 + 90° 旋转/水平垂直翻转、构图参考线循环、像素尺寸读数与独立「复制裁切 / 粘贴裁切」），下方接 **七条色调滑杆**：曝光 **±3.0 EV（步进 0.3）** / 对比度 / 饱和度 / 阴影 / 高光 / 色温 / 色调
+（后六个各 ±100）。色调预设、`Ctrl+Shift+C/V`、「沿用前张」与「套用到选中 N 张」只传递 7 项色调，与裁切完全正交。
 键盘微调「[」「]」= ±0.3 EV、Shift = ±0.9 EV，双击标签归零。
 
 - 拖动只改内存（`AppState::set_adjust_field` → 量化 + 钳制），**350ms 去抖**后写回

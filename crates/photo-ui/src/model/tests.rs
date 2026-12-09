@@ -43,6 +43,8 @@ fn make_meta(base_name: &str, primary_path: &str, primary_format: &str) -> Captu
         failure_stage: None,
         candidates: Vec::new(),
         has_adjustments: false,
+        has_crop: false,
+        crop_hash: 0,
     }
 }
 

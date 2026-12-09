@@ -141,6 +141,8 @@ mod tests {
             failure_stage: None,
             candidates: Vec::new(),
             has_adjustments: false,
+            has_crop: false,
+            crop_hash: 0,
         }
     }
 

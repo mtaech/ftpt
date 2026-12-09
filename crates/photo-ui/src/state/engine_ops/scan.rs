@@ -353,6 +353,7 @@ pub fn start_scan(state_entity: Entity<AppState>, dir: PathBuf, recursive: bool,
         // 启动后台缩略图生成管线（§7.1）：先补图，再提 EXIF
         let _ = async_cx.update(|cx| {
             start_thumb_pipeline(entity_clone.clone(), generation, cx);
+            super::preview::hydrate_cropped_thumbs(entity_clone.clone(), generation, cx);
         });
 
         // 启动后台 EXIF 增量提取任务
@@ -660,6 +661,12 @@ async fn do_background_scan(
                 .unwrap_or_default();
             if let Some(params) = rows.get(&rel) {
                 meta.has_adjustments = !params.is_neutral();
+                meta.has_crop = !params.crop.is_identity();
+                meta.crop_hash = if meta.has_crop {
+                    params.crop.cache_hash()
+                } else {
+                    0
+                };
             }
         }
     }

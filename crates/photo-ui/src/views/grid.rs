@@ -438,6 +438,13 @@ fn resolve_thumb_with_dims(
     state: &AppState,
     meta: &CaptureMeta,
 ) -> Option<(PathBuf, Option<(u32, u32)>)> {
+    if meta.has_crop
+        && meta.crop_hash != 0
+        && let Some((hash, path, dims)) = state.cropped_thumbs.get(&meta.primary_path)
+        && *hash == meta.crop_hash
+    {
+        return Some((path.clone(), Some(*dims)));
+    }
     let cache = state.image_manager.thumbnail_cache()?;
     let ready = state.image_manager.ready_index()?;
     let source = source_file_of(meta)?;
@@ -533,6 +540,7 @@ fn render_grid_cell(
         .filter(|n| !n.trim().is_empty());
     let is_best = meta.is_some_and(|m| state.best_frame_paths.contains(&m.primary_path));
     let has_adjustments = meta.is_some_and(|m| m.has_adjustments);
+    let has_crop = meta.is_some_and(|m| m.has_crop);
     let is_empty_source = meta.is_some_and(|m| m.is_empty_source());
     let subject_count = meta.map_or(0, |m| m.subjects.len());
     let needs_review = meta.is_some_and(|m| {
@@ -787,6 +795,7 @@ fn render_grid_cell(
                     stack_badge.is_some()
                         || show_single_format_badge
                         || has_adjustments
+                        || has_crop
                         || is_empty_source,
                     |this| {
                         this.child(
@@ -847,6 +856,25 @@ fn render_grid_cell(
                                             .font_medium()
                                             .text_color(canvas.accent)
                                             .child("已调"),
+                                    )
+                                })
+                                .when(has_crop, |row| {
+                                    row.child(
+                                        div()
+                                            .px_1()
+                                            .py(px(1.))
+                                            .rounded(px(3.))
+                                            .bg(badge_bg)
+                                            .border(BORDER_WIDTH)
+                                            .border_color(canvas.accent.opacity(0.65))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(
+                                                Icon::new(IconName::Crop)
+                                                    .size(px(12.))
+                                                    .text_color(canvas.accent),
+                                            ),
                                     )
                                 })
                                 .when(is_empty_source, |row| {

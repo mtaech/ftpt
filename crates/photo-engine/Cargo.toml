@@ -10,6 +10,7 @@ chrono.workspace = true
 image.workspace = true
 
 parking_lot.workspace = true
+rayon.workspace = true
 flashraw.workspace = true
 rusqlite.workspace = true
 rusqlite_migration.workspace = true

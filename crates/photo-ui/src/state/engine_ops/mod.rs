@@ -34,8 +34,10 @@ pub use import::{
 };
 pub(crate) use import::start_import_scan_worker;
 pub use preview::{
-    apply_adjustments_batch, load_adjustments, load_preview_base_image, load_preview_full,
-    load_preview_image, persist_adjustments, render_adjust_full, render_adjust_preview,
+    apply_adjustments_batch, apply_crop_batch, apply_tone_batch, hydrate_cropped_thumbs,
+    load_adjustments, load_preview_base_image, load_preview_full, load_preview_image,
+    load_preview_image_with_params, persist_adjustments, refresh_cropped_thumb,
+    render_adjust_full, render_adjust_preview, render_crop_canvas,
 };
 pub use recognize::{
     open_stats_photo, release_recognizer, select_stats_species, start_recognition,

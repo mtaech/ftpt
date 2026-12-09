@@ -12,7 +12,7 @@ use photo_domain::{Flag, RecognitionStatus};
 use crate::actions::{Escape, Next, Prev, TogglePlay};
 use crate::image::source_file_of;
 use crate::state::AppState;
-use crate::state::engine_ops::load_preview_image;
+use crate::state::engine_ops::{load_adjustments, load_preview_image_with_params};
 use crate::theme::{
     BORDER_WIDTH, lights_out_floating, semantic_colors, viewing_canvas_style_for,
 };
@@ -63,12 +63,18 @@ pub fn render_slideshow(
             .is_some_and(|(p, _)| p == &m.primary_path);
         if !has_master && state.preview_request.as_deref() != Some(m.primary_path.as_str()) {
             if let Some(src) = source_file_of(m).filter(|s| !s.format.is_other()) {
+                let params = if state.adjust_path.as_deref() == Some(m.primary_path.as_str()) {
+                    state.adjust
+                } else {
+                    load_adjustments(state, &m.primary_path)
+                };
                 state.preview_request = Some(m.primary_path.clone());
-                load_preview_image(
+                load_preview_image_with_params(
                     cx.entity().clone(),
                     state.image_manager.clone(),
                     m.primary_path.clone(),
                     src,
+                    params,
                     false,
                     cx,
                 );

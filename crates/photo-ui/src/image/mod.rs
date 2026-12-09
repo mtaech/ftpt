@@ -14,10 +14,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use gpui_kit::{Image, ImageFormat};
-use photo_domain::{AdjustParams, BBox, CaptureMeta, ImageFormat as DomainFormat, SourceFile};
+use gpui_kit::{Image, ImageFormat, RenderImage};
+use photo_domain::{AdjustParams, BBox, CaptureMeta, CropParams, ImageFormat as DomainFormat, SourceFile};
 use photo_engine::adjustments::{Rgb16Image, ToneParams, apply_tone16, apply_tone8};
 use photo_engine::convert::{decode_raw16_master, rgb16_to_rgb8};
+use photo_engine::crop::{ResampleQuality, apply_crop8, apply_crop16, render_rotated_canvas_bgra};
 use photo_engine::histogram::{HistogramData, clipping_mask_rgba, compute_histogram};
 use photo_engine::thumbnail::ThumbnailCache;
 use photo_engine::thumbnail_scheduler::ThumbReadyIndex;
@@ -659,17 +660,45 @@ impl ImageManager {
         }
 
         let tone = ToneParams::from(params);
+        let crop = params.crop.sanitized();
+        let skip_tone = params.is_tone_neutral();
+        let has_crop = !crop.is_identity();
         // RAW：优先用 16-bit 母版（8-bit 母版拉大曝光会条带）。16-bit 母版首次就绪是秒级
         // half_size 解码，**不卡首帧**——先用 8-bit 出一帧，同时告诉调用方后台补一次升级，
         // 升级完成后重出同一帧（那时才走 16-bit）。
         let is_raw = matches!(source.format, DomainFormat::Raw(_));
         let (toned, used_raw16) = if is_raw {
             match self.cached_rgb16(source) {
-                Some(base16) => (rgb16_to_rgb8(&apply_tone16(&base16, &tone)), true),
-                None => (apply_tone8(&base, &tone), false),
+                Some(base16) => {
+                    let cropped16 = has_crop.then(|| apply_crop16(&base16, &crop, ResampleQuality::Bilinear));
+                    let toned16 = match (cropped16, skip_tone) {
+                        (Some(c), true) => c,
+                        (Some(c), false) => apply_tone16(&c, &tone),
+                        (None, false) => apply_tone16(&base16, &tone),
+                        (None, true) => unreachable!(),
+                    };
+                    (rgb16_to_rgb8(&toned16), true)
+                }
+                None => {
+                    let cropped8 = has_crop.then(|| apply_crop8(&base, &crop, ResampleQuality::Bilinear));
+                    let toned8 = match (cropped8, skip_tone) {
+                        (Some(c), true) => c,
+                        (Some(c), false) => apply_tone8(&c, &tone),
+                        (None, false) => apply_tone8(&base, &tone),
+                        (None, true) => unreachable!(),
+                    };
+                    (toned8, false)
+                }
             }
         } else {
-            (apply_tone8(&base, &tone), false)
+            let cropped8 = has_crop.then(|| apply_crop8(&base, &crop, ResampleQuality::Bilinear));
+            let toned8 = match (cropped8, skip_tone) {
+                (Some(c), true) => c,
+                (Some(c), false) => apply_tone8(&c, &tone),
+                (None, false) => apply_tone8(&base, &tone),
+                (None, true) => unreachable!(),
+            };
+            (toned8, false)
         };
         let histogram = compute_histogram(&toned);
         let clip_mask = if want_clip_mask {
@@ -921,6 +950,126 @@ impl ImageManager {
             map.insert(cache_key, img.clone());
         }
         Ok(img)
+    }
+
+    /// 裁切编辑态专用：渲染「离散朝向 + 自由角度旋转 + 当前色调」后的完整外接 BGRA `RenderImage`，
+    /// 零 JPEG 编解码开销，原图外像素透明，供裁切交互阶段实时预览。
+    pub fn build_crop_canvas_render_image(
+        &self,
+        source: &SourceFile,
+        params: &AdjustParams,
+        max_edge: u32,
+    ) -> Result<Arc<RenderImage>, String> {
+        let crop = params.crop.sanitized();
+        let (w, h, bgra) = if !params.is_tone_neutral() {
+            let tone = ToneParams::from(params);
+            let toned = if matches!(source.format, DomainFormat::Raw(_))
+                && let Some(base16) = self.cached_rgb16(source)
+            {
+                rgb16_to_rgb8(&apply_tone16(&base16, &tone))
+            } else {
+                let base = self.master_rgb8(source)?;
+                apply_tone8(&base, &tone)
+            };
+            render_rotated_canvas_bgra(
+                &toned,
+                crop.quarter_turns,
+                crop.flip_h,
+                crop.flip_v,
+                crop.angle,
+                max_edge,
+            )
+        } else {
+            let base = self.master_rgb8(source)?;
+            render_rotated_canvas_bgra(
+                &base,
+                crop.quarter_turns,
+                crop.flip_h,
+                crop.flip_v,
+                crop.angle,
+                max_edge,
+            )
+        };
+        let rgba = image::RgbaImage::from_raw(w, h, bgra)
+            .ok_or_else(|| "构造裁切画布缓冲失败".to_string())?;
+        let frame = image::Frame::new(rgba);
+        Ok(Arc::new(RenderImage::new([frame])))
+    }
+
+    /// 生成并缓存带裁切效果的网格/胶片条缩略图（440px 内，JPEG 82 原子落盘）。
+    ///
+    /// 缓存键带 `crop_{hash:016x}` 变体，与原 `"std"` 缩略图完全隔离：
+    /// 撤销/重置裁切时秒切回原图缓存，零重算。
+    pub fn ensure_cropped_thumb(
+        &self,
+        source: &SourceFile,
+        crop: &CropParams,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<(PathBuf, (u32, u32)), String> {
+        let s = crop.sanitized();
+        if s.is_identity() {
+            let path = self.ensure_thumb(source, THUMB_SIZE_GRID, cancel)?;
+            let dims = photo_engine::thumbnail::read_jpeg_dimensions(&path)
+                .unwrap_or((THUMB_SIZE_GRID, THUMB_SIZE_GRID));
+            return Ok((path, dims));
+        }
+        if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+            return Err("已取消".to_string());
+        }
+        let cache = self
+            .thumbnail_cache
+            .as_ref()
+            .ok_or_else(|| "缩略图缓存未初始化".to_string())?;
+        let variant = format!("crop_{:016x}", s.cache_hash());
+        let out_path = cache.expected_path(source, THUMB_SIZE_GRID, &variant);
+        if out_path.is_file()
+            && let Some(dims) = photo_engine::thumbnail::read_jpeg_dimensions(&out_path)
+        {
+            return Ok((out_path, dims));
+        }
+
+        let master = self.master_rgb8_for_crop(source, cache_key_of(source))?;
+        if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+            return Err("已取消".to_string());
+        }
+        let mut cropped = apply_crop8(&master, &s, ResampleQuality::Bilinear);
+        let long_edge = cropped.width().max(cropped.height());
+        if long_edge > THUMB_SIZE_GRID {
+            let scale = THUMB_SIZE_GRID as f32 / long_edge as f32;
+            let nw = ((cropped.width() as f32 * scale).round() as u32).max(1);
+            let nh = ((cropped.height() as f32 * scale).round() as u32).max(1);
+            cropped = image::imageops::resize(
+                &cropped,
+                nw,
+                nh,
+                image::imageops::FilterType::Triangle,
+            );
+        }
+        let (cw, ch) = cropped.dimensions();
+        let mut buf = std::io::Cursor::new(Vec::new());
+        let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, 82);
+        encoder
+            .encode(
+                cropped.as_raw(),
+                cw,
+                ch,
+                image::ExtendedColorType::Rgb8,
+            )
+            .map_err(|e| format!("裁切缩略图编码失败: {e}"))?;
+
+        if let Some(parent) = out_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        static CROP_THUMB_TMP_SEQ: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(1);
+        let seq = CROP_THUMB_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = out_path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
+        std::fs::write(&tmp, buf.into_inner()).map_err(|e| format!("写入裁切缩略图失败: {e}"))?;
+        if let Err(e) = std::fs::rename(&tmp, &out_path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("落盘裁切缩略图失败: {e}"));
+        }
+        Ok((out_path, (cw, ch)))
     }
 }
 

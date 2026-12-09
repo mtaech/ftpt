@@ -4,8 +4,9 @@ use thiserror::Error;
 
 use image::GenericImageView;
 use photo_domain::{AdjustParams, ImageFormat, SourceFile};
-use crate::adjustments::{apply_tone16, apply_tone8, Rgb16Image};
-use crate::thumbnail::{decode_raw16, RawDecodeProfile};
+use crate::adjustments::{Rgb16Image, apply_tone16, apply_tone8};
+use crate::crop::{ResampleQuality, apply_crop16, apply_crop8};
+use crate::thumbnail::{RawDecodeProfile, decode_raw16};
 
 #[derive(Error, Debug)]
 pub enum ConvertError {
@@ -65,40 +66,67 @@ pub fn export_with_preset(
     Ok(output_path.to_path_buf())
 }
 
-/// 解码 + 色调调整 → 8-bit RGB（导出用）：RAW 全尺寸 quality 解码，长边缩放。
-/// 与 `render_adjusted`（预览 half_size 语义）分离，导出始终走全尺寸解码。
-fn bake_rgb8(
+/// 解码 + 先几何裁切（Bicubic） + 可选长边缩放 + 色调调整 → 8-bit RGB（导出与剪贴板烘焙共用）。
+/// 与 `render_adjusted`（预览 half_size + Bilinear 语义）分离，导出与剪贴板烘焙始终走全尺寸高质量解码。
+pub fn bake_rgb8(
     source: &SourceFile,
     params: &AdjustParams,
     long_edge: Option<u32>,
 ) -> Result<image::RgbImage, ConvertError> {
     let tone: crate::adjustments::ToneParams = params.into();
+    let skip_tone = params.is_tone_neutral();
+    let crop = params.crop.sanitized();
     match &source.format {
         ImageFormat::Raw(_) => {
             let img16 = decode_raw16(&source.path, RawDecodeProfile::Quality, None)
                 .map_err(|e| ConvertError::Raw(e.to_string()))?;
+            let img16 = if crop.is_identity() {
+                img16
+            } else {
+                apply_crop16(&img16, &crop, ResampleQuality::Bicubic)
+            };
             let (w, h) = img16.dimensions();
             let scale = scale_for_long_edge(w, h, long_edge);
-            let toned = if scale < 1.0 {
+            let work16 = if scale < 1.0 {
                 let nw = ((w as f32 * scale).round().max(1.0)) as u32;
                 let nh = ((h as f32 * scale).round().max(1.0)) as u32;
-                let small = image::imageops::resize(
+                image::imageops::resize(
                     &img16,
                     nw,
                     nh,
                     image::imageops::FilterType::Triangle,
-                );
-                apply_tone16(&small, &tone)
+                )
             } else {
-                apply_tone16(&img16, &tone)
+                img16
+            };
+            let toned = if skip_tone {
+                work16
+            } else {
+                apply_tone16(&work16, &tone)
             };
             Ok(rgb16_to_rgb8(&toned))
         }
         _ => {
             let img = image::open(&source.path)?;
-            let (w, h) = img.dimensions();
+            let cropped = if crop.is_identity() {
+                None
+            } else {
+                Some(apply_crop8(&img.to_rgb8(), &crop, ResampleQuality::Bicubic))
+            };
+            let (w, h) = cropped
+                .as_ref()
+                .map(|c| c.dimensions())
+                .unwrap_or_else(|| img.dimensions());
             let scale = scale_for_long_edge(w, h, long_edge);
-            let rgb8 = if scale < 1.0 {
+            let rgb8 = if let Some(c) = cropped {
+                if scale < 1.0 {
+                    let nw = ((w as f32 * scale).round().max(1.0)) as u32;
+                    let nh = ((h as f32 * scale).round().max(1.0)) as u32;
+                    image::imageops::resize(&c, nw, nh, image::imageops::FilterType::Triangle)
+                } else {
+                    c
+                }
+            } else if scale < 1.0 {
                 let nw = ((w as f32 * scale).round().max(1.0)) as u32;
                 let nh = ((h as f32 * scale).round().max(1.0)) as u32;
                 img.resize_exact(nw, nh, image::imageops::FilterType::Triangle)
@@ -106,7 +134,11 @@ fn bake_rgb8(
             } else {
                 img.to_rgb8()
             };
-            Ok(apply_tone8(&rgb8, &tone))
+            if skip_tone {
+                Ok(rgb8)
+            } else {
+                Ok(apply_tone8(&rgb8, &tone))
+            }
         }
     }
 }
@@ -187,32 +219,59 @@ pub fn render_adjusted(
     max_size: u32,
 ) -> Result<Vec<u8>, ConvertError> {
     let tone: crate::adjustments::ToneParams = params.into();
+    let skip_tone = params.is_tone_neutral();
+    let crop = params.crop.sanitized();
     let rgb8 = match &source.format {
         ImageFormat::Raw(_) => {
             let img16 = decode_raw16(&source.path, RawDecodeProfile::Preview, None)
                 .map_err(|e| ConvertError::Raw(e.to_string()))?;
+            let img16 = if crop.is_identity() {
+                img16
+            } else {
+                apply_crop16(&img16, &crop, ResampleQuality::Bilinear)
+            };
             let (w, h) = img16.dimensions();
             let scale = (max_size as f32 / w.max(h) as f32).min(1.0);
-            let toned = if scale < 1.0 {
+            let work16 = if scale < 1.0 {
                 let nw = ((w as f32 * scale).round().max(1.0)) as u32;
                 let nh = ((h as f32 * scale).round().max(1.0)) as u32;
-                let small = image::imageops::resize(
+                image::imageops::resize(
                     &img16,
                     nw,
                     nh,
                     image::imageops::FilterType::Triangle,
-                );
-                apply_tone16(&small, &tone)
+                )
             } else {
-                apply_tone16(&img16, &tone)
+                img16
+            };
+            let toned = if skip_tone {
+                work16
+            } else {
+                apply_tone16(&work16, &tone)
             };
             rgb16_to_rgb8(&toned)
         }
         _ => {
             let img = image::open(&source.path)?;
-            let (w, h) = img.dimensions();
+            let cropped = if crop.is_identity() {
+                None
+            } else {
+                Some(apply_crop8(&img.to_rgb8(), &crop, ResampleQuality::Bilinear))
+            };
+            let (w, h) = cropped
+                .as_ref()
+                .map(|c| c.dimensions())
+                .unwrap_or_else(|| img.dimensions());
             let scale = (max_size as f32 / w.max(h) as f32).min(1.0);
-            let rgb8 = if scale < 1.0 {
+            let rgb8 = if let Some(c) = cropped {
+                if scale < 1.0 {
+                    let nw = ((w as f32 * scale).round().max(1.0)) as u32;
+                    let nh = ((h as f32 * scale).round().max(1.0)) as u32;
+                    image::imageops::resize(&c, nw, nh, image::imageops::FilterType::Triangle)
+                } else {
+                    c
+                }
+            } else if scale < 1.0 {
                 let nw = ((w as f32 * scale).round().max(1.0)) as u32;
                 let nh = ((h as f32 * scale).round().max(1.0)) as u32;
                 img.resize_exact(nw, nh, image::imageops::FilterType::Triangle)
@@ -220,7 +279,11 @@ pub fn render_adjusted(
             } else {
                 img.to_rgb8()
             };
-            apply_tone8(&rgb8, &tone)
+            if skip_tone {
+                rgb8
+            } else {
+                apply_tone8(&rgb8, &tone)
+            }
         }
     };
     let mut buf = Cursor::new(Vec::new());
@@ -389,5 +452,53 @@ mod tests {
             export_with_preset(&source, &AdjustParams::default(), None, 80, &out).unwrap();
         let loaded = image::open(result).unwrap();
         assert_eq!(loaded.dimensions(), (400, 300));
+    }
+
+    #[test]
+    fn test_export_with_crop_rotation_and_long_edge_produces_exact_dimensions_without_black_corners() {
+        let dir = TempDir::new().unwrap();
+        let src_path = dir.path().join("bright.png");
+        let img = image::RgbImage::from_pixel(600, 400, image::Rgb([190, 210, 140]));
+        img.save(&src_path).unwrap();
+
+        let out_dir = TempDir::new().unwrap();
+        let out = out_dir.path().join("cropped.jpg");
+        let source = SourceFile {
+            path: src_path,
+            format: ImageFormat::Png,
+            file_size: None,
+        };
+        let crop = crate::crop::rotate_crop_preserving_frame(
+            &photo_domain::CropParams {
+                quarter_turns: 1,
+                ..Default::default()
+            },
+            15.0,
+            600,
+            400,
+        );
+        let params = AdjustParams {
+            crop,
+            ..Default::default()
+        };
+        let (expected_w, expected_h) = crop.output_dimensions(600, 400);
+        let result = export_with_preset(&source, &params, None, 95, &out).unwrap();
+        let loaded = image::open(&result).unwrap().to_rgb8();
+        assert_eq!(loaded.dimensions(), (expected_w, expected_h));
+        for &(x, y) in &[
+            (0, 0),
+            (expected_w - 1, 0),
+            (0, expected_h - 1),
+            (expected_w - 1, expected_h - 1),
+        ] {
+            let p = loaded.get_pixel(x, y);
+            assert!(p[0] > 160 && p[1] > 180 && p[2] > 110, "黑角 ({x},{y}): {p:?}");
+        }
+
+        // long_edge 作用于裁切后尺寸
+        let out_scaled = out_dir.path().join("cropped_scaled.jpg");
+        export_with_preset(&source, &params, Some(120), 92, &out_scaled).unwrap();
+        let loaded_scaled = image::open(&out_scaled).unwrap();
+        assert_eq!(loaded_scaled.width().max(loaded_scaled.height()), 120);
     }
 }

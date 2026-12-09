@@ -28,11 +28,17 @@ use gpui_kit::{
     SharedString, StyledImage as _, TestSupportExt as _, Window, div, img, prelude::*, px,
 };
 use photo_config::StackMode;
-use photo_domain::{CaptureMeta, Flag, FocusShape, ImageFormat, RecognitionFailureStage, RecognitionStatus};
+use photo_domain::{
+    BBox, CaptureMeta, CropParams, Flag, FocusShape, ImageFormat, RecognitionFailureStage,
+    RecognitionStatus,
+};
+use photo_engine::crop::{
+    project_bbox_orig_to_cropped, project_point_orig_to_cropped, unproject_point_cropped_to_orig,
+};
 
 use crate::actions::{
-    CenterSubject, OpenSubjectReview, ToggleBbox, ToggleClipping, ToggleCompare, ToggleFocus,
-    ToggleRegionSelect, ToggleView, ZoomIn, ZoomOut,
+    CenterSubject, OpenSubjectReview, ToggleBbox, ToggleClipping, ToggleCompare,
+    ToggleCropOverlay, ToggleFocus, ToggleRegionSelect, ToggleView, ZoomIn, ZoomOut,
 };
 use crate::image::{MASTER_SIZE, source_file_of};
 use crate::model::preview_math::{
@@ -105,13 +111,33 @@ pub fn render_photo_preview(
 
     // 调整参数（ADR 0007）：装载焦点图的参数；非中性时预览走「调整母版」，不再请求原图母版
     state.ensure_adjustments_loaded(&meta.primary_path, window, cx);
+    if state.crop_mode {
+        return crate::views::crop_overlay::render_crop_stage(
+            state,
+            &meta,
+            container_w,
+            container_h,
+            window,
+            cx,
+        );
+    }
     let adjust_active = state.adjust_path.as_deref() == Some(meta.primary_path.as_str())
         && !state.adjust.is_neutral();
     // before/after：按住反斜杠时改用未调整母版（没有调整时预览本来就是原图，无需切换）
     let holding_original = state.before_after_held && adjust_active;
 
-    let natural_w = meta.image_width.unwrap_or(4000) as f64;
-    let natural_h = meta.image_height.unwrap_or(3000) as f64;
+    let orig_w = meta.image_width.unwrap_or(4000).max(1);
+    let orig_h = meta.image_height.unwrap_or(3000).max(1);
+    let active_crop = (!holding_original
+        && state.adjust_path.as_deref() == Some(meta.primary_path.as_str())
+        && !state.adjust.crop.is_identity())
+        .then_some(state.adjust.crop);
+    let (natural_w, natural_h) = if let Some(crop) = active_crop {
+        let (cw, ch) = crop.output_dimensions(orig_w, orig_h);
+        (cw as f64, ch as f64)
+    } else {
+        (orig_w as f64, orig_h as f64)
+    };
 
     // 适应窗口的绝对缩放系数（内边距 / 小图不放大都在 preview_fit 里，与状态层同源）
     let fit = crate::model::preview_fit((container_w, container_h), (natural_w, natural_h));
@@ -133,7 +159,16 @@ pub fn render_photo_preview(
 
     // 网格缩略图：既是列表图，也是预览的即时占位（§7.2），零系统调用查内存索引
     state.prioritize_around_active(2);
-    let thumb_path = state.image_manager.ready_thumb_for_meta(&meta);
+    let thumb_path = if !holding_original && meta.has_crop && meta.crop_hash != 0 {
+        state
+            .cropped_thumbs
+            .get(&meta.primary_path)
+            .filter(|(h, _, _)| *h == meta.crop_hash)
+            .map(|(_, p, _)| p.clone())
+            .or_else(|| state.image_manager.ready_thumb_for_meta(&meta))
+    } else {
+        state.image_manager.ready_thumb_for_meta(&meta)
+    };
 
     // §7.2：预览绝不直接渲染原图；命中内存母版直接画，否则本帧用缩略图占位并在后台备母版。
     let source = source_file_of(&meta);
@@ -435,8 +470,9 @@ pub fn render_photo_preview(
                             && rw > 0.0
                             && rh > 0.0
                         {
-                            let norm_x = ((f32::from(event.position.x) as f64 - rx) / rw) as f32;
-                            let norm_y = ((f32::from(event.position.y) as f64 - ry) / rh) as f32;
+                            let raw_nx = ((f32::from(event.position.x) as f64 - rx) / rw) as f32;
+                            let raw_ny = ((f32::from(event.position.y) as f64 - ry) / rh) as f32;
+                            let (norm_x, norm_y) = unproject_preview_norm(state, raw_nx, raw_ny);
                             if let Some(hit_idx) = state
                                 .primary_selected_meta()
                                 .and_then(|m| hit_test_subject(&m.subjects, norm_x, norm_y))
@@ -473,6 +509,7 @@ pub fn render_photo_preview(
                             let bbox = state
                                 .preview_image_rect
                                 .and_then(|rect| region_bbox_from_drag(start, end, rect))
+                                .map(|b| unproject_region_bbox(state, b))
                                 .filter(|b| (b.x2 - b.x1) * (b.y2 - b.y1) >= 0.0004);
                             state.region_bbox = bbox;
                             if let Some(b) = bbox {
@@ -503,8 +540,10 @@ pub fn render_photo_preview(
                                     && rw > 0.0
                                     && rh > 0.0
                                 {
-                                    let norm_x = ((up_x - rx) / rw) as f32;
-                                    let norm_y = ((up_y - ry) / rh) as f32;
+                                    let raw_nx = ((up_x - rx) / rw) as f32;
+                                    let raw_ny = ((up_y - ry) / rh) as f32;
+                                    let (norm_x, norm_y) =
+                                        unproject_preview_norm(state, raw_nx, raw_ny);
                                     if let Some(hit_idx) = state
                                         .primary_selected_meta()
                                         .and_then(|m| hit_test_subject(&m.subjects, norm_x, norm_y))
@@ -529,7 +568,8 @@ pub fn render_photo_preview(
                             );
                             state.region_bbox = state
                                 .preview_image_rect
-                                .and_then(|rect| region_bbox_from_drag(start, end, rect));
+                                .and_then(|rect| region_bbox_from_drag(start, end, rect))
+                                .map(|b| unproject_region_bbox(state, b));
                             cx.notify();
                         } else if let Some((start_x, start_y)) = state.preview_drag_start {
                             let dx = f32::from(event.position.x - start_x) as f64;
@@ -675,11 +715,25 @@ pub fn render_photo_preview(
                         }))
                         // ── 叠加层：克制语义多主体检测框（V）──
                         .when(state.show_bbox, |this| {
-                            render_subject_bboxes(this, state, &meta, disp_w, disp_h, cx)
+                            render_subject_bboxes(
+                                this,
+                                state,
+                                &meta,
+                                disp_w,
+                                disp_h,
+                                (orig_w, orig_h),
+                                active_crop,
+                                cx,
+                            )
                         })
                         // ── 叠加层：手动框选矩形（已画框时右上角带一键取消 `×`）──
                         .when(region_overlay.is_some(), |this| {
-                            let bbox = region_overlay.unwrap();
+                            let raw_bbox = region_overlay.unwrap();
+                            let bbox = active_crop
+                                .and_then(|c| {
+                                    project_bbox_orig_to_cropped(&raw_bbox, &c, orig_w, orig_h)
+                                })
+                                .unwrap_or(raw_bbox);
                             let bx = bbox.x1 as f64 * disp_w;
                             let by = bbox.y1 as f64 * disp_h;
                             let bw = ((bbox.x2 - bbox.x1) as f64 * disp_w).max(2.0);
@@ -763,7 +817,15 @@ pub fn render_photo_preview(
                         // ── 叠加层：相机 AF 对焦点光学准星（F）──
                         .when(state.show_focus && meta.focus_point.is_some(), |this| {
                             let pt = meta.focus_point.as_ref().unwrap();
-                            render_af_reticle(this, pt, disp_w, disp_h, sem.af_reticle)
+                            render_af_reticle(
+                                this,
+                                pt,
+                                disp_w,
+                                disp_h,
+                                (orig_w, orig_h),
+                                active_crop,
+                                sem.af_reticle,
+                            )
                         }),
                 )
                 // ── 条件模式胶囊（常态隐藏；框选/已画框/识别中提供可点取消与退出按钮）──
@@ -1086,14 +1148,72 @@ fn handle_preview_scroll(
     }
 }
 
+/// 当预览正在显示裁切成品时，把屏幕归一化坐标逆映射到原图归一化空间，供命中检测与手动框选复用。
+fn unproject_preview_norm(state: &AppState, nx: f32, ny: f32) -> (f32, f32) {
+    let holding_original = state.before_after_held && !state.adjust.is_neutral();
+    if holding_original || state.adjust.crop.is_identity() {
+        return (nx, ny);
+    }
+    let (ow, oh) = state
+        .primary_selected_meta()
+        .map(|m| (m.image_width.unwrap_or(4000), m.image_height.unwrap_or(3000)))
+        .unwrap_or((4000, 3000));
+    unproject_point_cropped_to_orig(nx, ny, &state.adjust.crop, ow, oh).unwrap_or((nx, ny))
+}
+
+fn unproject_region_bbox(state: &AppState, bbox: BBox) -> BBox {
+    let holding_original = state.before_after_held && !state.adjust.is_neutral();
+    if holding_original || state.adjust.crop.is_identity() {
+        return bbox;
+    }
+    let (ow, oh) = state
+        .primary_selected_meta()
+        .map(|m| (m.image_width.unwrap_or(4000), m.image_height.unwrap_or(3000)))
+        .unwrap_or((4000, 3000));
+    let corners = [
+        (bbox.x1, bbox.y1),
+        (bbox.x2, bbox.y1),
+        (bbox.x1, bbox.y2),
+        (bbox.x2, bbox.y2),
+    ];
+    let mut min_x = 1.0_f32;
+    let mut min_y = 1.0_f32;
+    let mut max_x = 0.0_f32;
+    let mut max_y = 0.0_f32;
+    let mut mapped_any = false;
+    for (cx, cy) in corners {
+        if let Some((ox, oy)) =
+            unproject_point_cropped_to_orig(cx, cy, &state.adjust.crop, ow, oh)
+        {
+            min_x = min_x.min(ox);
+            min_y = min_y.min(oy);
+            max_x = max_x.max(ox);
+            max_y = max_y.max(oy);
+            mapped_any = true;
+        }
+    }
+    if !mapped_any {
+        return bbox;
+    }
+    BBox {
+        x1: min_x.clamp(0.0, 1.0),
+        y1: min_y.clamp(0.0, 1.0),
+        x2: max_x.clamp(0.0, 1.0),
+        y2: max_y.clamp(0.0, 1.0),
+    }
+}
+
 /// 渲染语义化多主体检测框：摒弃彩虹杂色，统一走 `theme::semantic_colors`。
 /// 当前选中主体框右上角附一键删除 `×`（走 `review_ops::delete_subject`，`Ctrl+Z` 可撤销）。
+#[allow(clippy::too_many_arguments)]
 fn render_subject_bboxes(
     this: gpui_kit::Div,
     state: &AppState,
     meta: &CaptureMeta,
     disp_w: f64,
     disp_h: f64,
+    orig_dims: (u32, u32),
+    active_crop: Option<CropParams>,
     cx: &mut Context<AppState>,
 ) -> gpui_kit::Div {
     let sem = semantic_colors(cx);
@@ -1129,13 +1249,18 @@ fn render_subject_bboxes(
 
         let boxes: Vec<AnyElement> = order
             .into_iter()
-            .map(|pos| {
+            .filter_map(|pos| {
                 let subj = &meta.subjects[pos];
                 let subj_idx = subj.index;
-                let bx = subj.bbox.x1 as f64 * disp_w;
-                let by = subj.bbox.y1 as f64 * disp_h;
-                let bw = ((subj.bbox.x2 - subj.bbox.x1) as f64 * disp_w).max(2.0);
-                let bh = ((subj.bbox.y2 - subj.bbox.y1) as f64 * disp_h).max(2.0);
+                let projected = if let Some(crop) = active_crop {
+                    project_bbox_orig_to_cropped(&subj.bbox, &crop, orig_dims.0, orig_dims.1)?
+                } else {
+                    subj.bbox
+                };
+                let bx = projected.x1 as f64 * disp_w;
+                let by = projected.y1 as f64 * disp_h;
+                let bw = ((projected.x2 - projected.x1) as f64 * disp_w).max(2.0);
+                let bh = ((projected.y2 - projected.y1) as f64 * disp_h).max(2.0);
                 let is_selected = selected_idx == Some(subj_idx);
                 let needs_review = subj.needs_review(threshold, gap_threshold);
                 let is_unrecognized = subj.display_name.trim().is_empty()
@@ -1260,54 +1385,63 @@ fn render_subject_bboxes(
                         )
                 });
 
-                div()
-                    .id(SharedString::from(format!(
-                        "preview-subject-bbox-{subj_idx}"
-                    )))
-                    .test_support()
-                    .absolute()
-                    .top(px(by as f32))
-                    .left(px(bx as f32))
-                    .w(px(bw as f32))
-                    .h(px(bh as f32))
-                    .border(border_w)
-                    .border_color(border_color)
-                    .bg(border_color.opacity(fill_opacity))
-                    .child(badge)
-                    .when_some(delete_btn, |el, btn| el.child(btn))
-                    .when(subj.verified, |el| {
-                        el.child(
-                            div()
-                                .id(SharedString::from(format!(
-                                    "preview-subject-verified-{subj_idx}"
-                                )))
-                                .test_support()
-                                .absolute()
-                                .top(px(1.))
-                                .right(px(1.))
-                                .px(px(2.))
-                                .py(px(1.))
-                                .rounded(px(2.))
-                                .bg(popover_bg)
-                                .border(BORDER_WIDTH)
-                                .border_color(sem.verified)
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(
-                                    Icon::new(IconName::Check)
-                                        .size(px(12.))
-                                        .text_color(sem.verified),
-                                ),
-                        )
-                    })
-                    .into_any_element()
+                Some(
+                    div()
+                        .id(SharedString::from(format!(
+                            "preview-subject-bbox-{subj_idx}"
+                        )))
+                        .test_support()
+                        .absolute()
+                        .top(px(by as f32))
+                        .left(px(bx as f32))
+                        .w(px(bw as f32))
+                        .h(px(bh as f32))
+                        .border(border_w)
+                        .border_color(border_color)
+                        .bg(border_color.opacity(fill_opacity))
+                        .child(badge)
+                        .when_some(delete_btn, |el, btn| el.child(btn))
+                        .when(subj.verified, |el| {
+                            el.child(
+                                div()
+                                    .id(SharedString::from(format!(
+                                        "preview-subject-verified-{subj_idx}"
+                                    )))
+                                    .test_support()
+                                    .absolute()
+                                    .top(px(1.))
+                                    .right(px(1.))
+                                    .px(px(2.))
+                                    .py(px(1.))
+                                    .rounded(px(2.))
+                                    .bg(popover_bg)
+                                    .border(BORDER_WIDTH)
+                                    .border_color(sem.verified)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(
+                                        Icon::new(IconName::Check)
+                                            .size(px(12.))
+                                            .text_color(sem.verified),
+                                    ),
+                            )
+                        })
+                        .into_any_element(),
+                )
             })
             .collect();
 
         this.children(boxes)
-    } else if let Some(bbox) = meta.taxon_bbox.as_ref() {
+    } else if let Some(raw_bbox) = meta.taxon_bbox.as_ref() {
         // 旧记录 subjects 为空时退化为单框渲染
+        let Some(bbox) = (if let Some(crop) = active_crop {
+            project_bbox_orig_to_cropped(raw_bbox, &crop, orig_dims.0, orig_dims.1)
+        } else {
+            Some(*raw_bbox)
+        }) else {
+            return this;
+        };
         let bx = bbox.x1 as f64 * disp_w;
         let by = bbox.y1 as f64 * disp_h;
         let bw = ((bbox.x2 - bbox.x1) as f64 * disp_w).max(2.0);
@@ -1357,10 +1491,20 @@ fn render_af_reticle(
     pt: &photo_domain::FocusPoint,
     disp_w: f64,
     disp_h: f64,
+    orig_dims: (u32, u32),
+    active_crop: Option<CropParams>,
     color: Hsla,
 ) -> gpui_kit::Div {
-    let fx = pt.x as f64 * disp_w;
-    let fy = pt.y as f64 * disp_h;
+    let (px_norm, py_norm) = if let Some(crop) = active_crop {
+        project_point_orig_to_cropped(pt.x, pt.y, &crop, orig_dims.0, orig_dims.1)
+    } else {
+        (pt.x, pt.y)
+    };
+    if !(0.0..=1.0).contains(&px_norm) || !(0.0..=1.0).contains(&py_norm) {
+        return this;
+    }
+    let fx = px_norm as f64 * disp_w;
+    let fy = py_norm as f64 * disp_h;
     const BOX: f32 = 28.0;
     const HALF: f64 = 14.0;
     const CORNER: f32 = 6.0;
@@ -1768,13 +1912,25 @@ fn render_bottom_hud(
                     radius,
                     |_, window, cx| window.dispatch_action(Box::new(ToggleRegionSelect), cx),
                 ))
+                .child(hud_toggle_icon(
+                    "toggle-crop",
+                    IconName::Crop,
+                    "裁切与拉直 (R)",
+                    state.crop_mode,
+                    dark,
+                    primary,
+                    muted,
+                    hover_bg,
+                    radius,
+                    |_, window, cx| window.dispatch_action(Box::new(ToggleCropOverlay), cx),
+                ))
                 .child(sep())
                 // ── 4. 校核 / 对比 / 返回图库 ──
                 .child(hud_toggle_pill(
                     "open-subject-review",
                     IconName::Check,
                     "校核",
-                    "主体校核 (R)",
+                    "主体校核 (Shift+R)",
                     state.subject_review_focus,
                     dark,
                     primary,
@@ -2191,6 +2347,11 @@ fn ensure_compare_secondary_loaded(
         .with(|cell| cell.borrow().as_deref() == Some(sec_meta.primary_path.as_str()));
     if !already_in_flight && let Some(src) = source_file_of(sec_meta) {
         let path = sec_meta.primary_path.clone();
+        let sec_params = if state.adjust_path.as_deref() == Some(path.as_str()) {
+            state.adjust
+        } else {
+            crate::state::engine_ops::load_adjustments(state, &path)
+        };
         COMPARE_SECONDARY_REQUEST.with(|cell| {
             *cell.borrow_mut() = Some(path.clone());
         });
@@ -2199,7 +2360,15 @@ fn ensure_compare_secondary_loaded(
         cx.spawn(async move |_weak, async_cx: &mut gpui_kit::AsyncApp| {
             let result = async_cx
                 .background_executor()
-                .spawn(async move { manager.load_master_image(&src, None) })
+                .spawn(async move {
+                    if sec_params.is_neutral() {
+                        manager.load_master_image(&src, None)
+                    } else {
+                        manager
+                            .build_preview_frame(&src, &sec_params, false)
+                            .map(|frame| frame.image)
+                    }
+                })
                 .await;
             let _ = async_cx.update(|cx| {
                 let _ = entity.update(cx, |state, cx| {
@@ -2288,12 +2457,20 @@ fn render_compare_preview(
             .into_any_element();
     };
 
+    // 装载主图调整参数：若主图已调整/裁切则复用烘焙母版，避免被原始母版盖回
+    state.ensure_adjustments_loaded(&primary_meta.primary_path, window, cx);
+    let primary_adjust_active =
+        state.adjust_path.as_deref() == Some(primary_meta.primary_path.as_str())
+            && !state.adjust.is_neutral();
+    let primary_crop = (!state.adjust.crop.is_identity()).then_some(state.adjust.crop);
+
     // 确保主图母版已触发加载
     let has_primary_master = state
         .preview_image
         .as_ref()
         .is_some_and(|(p, _)| p == &primary_meta.primary_path);
     if !has_primary_master
+        && !primary_adjust_active
         && state.preview_request.as_deref() != Some(primary_meta.primary_path.as_str())
         && let Some(src) = source_file_of(primary_meta)
     {
@@ -2312,19 +2489,47 @@ fn render_compare_preview(
         .as_ref()
         .filter(|(p, _)| p == &primary_meta.primary_path)
         .map(|(_, img)| img.clone());
-    let primary_thumb = state.image_manager.ready_thumb_for_meta(primary_meta);
+    let primary_thumb = if primary_meta.has_crop && primary_meta.crop_hash != 0 {
+        state
+            .cropped_thumbs
+            .get(&primary_meta.primary_path)
+            .filter(|(h, _, _)| *h == primary_meta.crop_hash)
+            .map(|(_, p, _)| p.clone())
+            .or_else(|| state.image_manager.ready_thumb_for_meta(primary_meta))
+    } else {
+        state.image_manager.ready_thumb_for_meta(primary_meta)
+    };
 
     let secondary_master = ensure_compare_secondary_loaded(state, &sec_meta, cx);
-    let secondary_thumb = state.image_manager.ready_thumb_for_meta(&sec_meta);
+    let secondary_thumb = if sec_meta.has_crop && sec_meta.crop_hash != 0 {
+        state
+            .cropped_thumbs
+            .get(&sec_meta.primary_path)
+            .filter(|(h, _, _)| *h == sec_meta.crop_hash)
+            .map(|(_, p, _)| p.clone())
+            .or_else(|| state.image_manager.ready_thumb_for_meta(&sec_meta))
+    } else {
+        state.image_manager.ready_thumb_for_meta(&sec_meta)
+    };
+    let sec_crop = {
+        let p = crate::state::engine_ops::load_adjustments(state, &sec_meta.primary_path);
+        (!p.crop.is_identity()).then_some(p.crop)
+    };
 
     let (pane_w, pane_h) = COMPARE_PANE_SIZE
         .get()
         .unwrap_or((((container_w - 1.0) / 2.0).max(200.0), (container_h - 64.0).max(160.0)));
 
-    let primary_nat = (
-        primary_meta.image_width.unwrap_or(4000) as f64,
-        primary_meta.image_height.unwrap_or(3000) as f64,
+    let (p_ow, p_oh) = (
+        primary_meta.image_width.unwrap_or(4000).max(1),
+        primary_meta.image_height.unwrap_or(3000).max(1),
     );
+    let primary_nat = if let Some(c) = primary_crop {
+        let (cw, ch) = c.output_dimensions(p_ow, p_oh);
+        (cw as f64, ch as f64)
+    } else {
+        (p_ow as f64, p_oh as f64)
+    };
     let primary_fit = crate::model::preview_fit((pane_w, pane_h), primary_nat);
     let primary_scale = if state.preview_zoom == 0.0 {
         1.0
@@ -2451,6 +2656,7 @@ fn render_compare_preview(
         true,
         primary_meta,
         &sec_meta.primary_path,
+        primary_crop,
         primary_master,
         primary_thumb,
         state.thumb_image_cache.as_ref(),
@@ -2468,6 +2674,7 @@ fn render_compare_preview(
         false,
         &sec_meta,
         &primary_meta.primary_path,
+        sec_crop,
         secondary_master,
         secondary_thumb,
         state.thumb_image_cache.as_ref(),
@@ -2522,6 +2729,7 @@ fn render_compare_pane(
     measure_pane: bool,
     meta: &CaptureMeta,
     other_path: &str,
+    crop: Option<CropParams>,
     master: Option<Arc<gpui_kit::Image>>,
     thumb: Option<PathBuf>,
     thumb_cache: Option<&gpui_kit::Entity<crate::image::LruImageCache>>,
@@ -2542,8 +2750,14 @@ fn render_compare_pane(
     let mono = theme.mono_font_family.clone();
     let radius = theme.radius;
 
-    let natural_w = meta.image_width.unwrap_or(4000) as f64;
-    let natural_h = meta.image_height.unwrap_or(3000) as f64;
+    let ow = meta.image_width.unwrap_or(4000).max(1);
+    let oh = meta.image_height.unwrap_or(3000).max(1);
+    let (natural_w, natural_h) = if let Some(c) = crop {
+        let (cw, ch) = c.output_dimensions(ow, oh);
+        (cw as f64, ch as f64)
+    } else {
+        (ow as f64, oh as f64)
+    };
     let fit = crate::model::preview_fit(pane_size, (natural_w, natural_h));
     let scale = if preview_zoom == 0.0 {
         1.0
@@ -2571,12 +2785,17 @@ fn render_compare_pane(
     };
 
     let img_el = if let Some(image) = master {
-        img(image).w_full().h_full().into_any_element()
+        img(image)
+            .w_full()
+            .h_full()
+            .object_fit(gpui_kit::ObjectFit::Contain)
+            .into_any_element()
     } else if let Some(path) = thumb {
         img(path)
             .when_some(thumb_cache, |el, c| el.image_cache(c))
             .w_full()
             .h_full()
+            .object_fit(gpui_kit::ObjectFit::Contain)
             .into_any_element()
     } else {
         div().w_full().h_full().bg(canvas.tile_well).into_any_element()

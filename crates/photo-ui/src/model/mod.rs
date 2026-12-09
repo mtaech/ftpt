@@ -7,6 +7,7 @@ pub mod adjust;
 pub mod atlas;
 pub mod best_frame;
 pub mod context_menu;
+pub mod crop;
 pub mod culling;
 pub mod duplicates;
 pub mod burst;

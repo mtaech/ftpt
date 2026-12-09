@@ -602,6 +602,8 @@ mod tests {
             failure_stage: None,
             candidates: vec![],
             has_adjustments: false,
+            has_crop: false,
+            crop_hash: 0,
         }
     }
 

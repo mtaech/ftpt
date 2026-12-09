@@ -579,16 +579,28 @@ pub fn apply_context_menu_action(
             });
         }
         A::CopyImage => {
-            let (manager, source) = state_entity.update(cx, |state, _| {
+            let (manager, source, params) = state_entity.update(cx, |state, _| {
+                state.flush_adjustments();
                 let source = state
                     .items
                     .iter()
                     .find(|m| m.primary_path == target)
                     .and_then(source_file_of);
-                (state.image_manager.clone(), source)
+                let params = if state.adjust_path.as_deref() == Some(target.as_str()) {
+                    let mut p = state.adjust;
+                    if state.crop_mode {
+                        p.crop = state.crop_draft;
+                    }
+                    p
+                } else {
+                    super::preview::load_adjustments(state, &target)
+                };
+                (state.image_manager.clone(), source, params)
             });
             match source {
-                Some(source) => copy_image_to_clipboard(state_entity.clone(), manager, source, cx),
+                Some(source) => {
+                    copy_image_to_clipboard(state_entity.clone(), manager, source, params, cx)
+                }
                 None => state_entity.update(cx, |state, cx| {
                     state.set_status_message("复制失败：这张照片没有可解码的源文件");
                     cx.notify();

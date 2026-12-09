@@ -99,5 +99,20 @@ actions!(
         ReviewExit,
         ReviewNextPhoto,
         ReviewPrevPhoto,
+        // 裁切与拉直（对标 Lightroom：R 进入/退出确认，CropOverlay 独立键位上下文）
+        ToggleCropOverlay,
+        ConfirmCrop,
+        CancelCrop,
+        ResetCrop,
+        CycleCropGuide,
+        FlipCropGuideOrientation,
+        FlipCropOrientation,
+        ToggleCropAspectLock,
+        CycleCropOverlayVisibility,
+        ToggleCropStraighten,
+        Rotate90Cw,
+        Rotate90Ccw,
+        FlipHorizontal,
+        FlipVertical,
     ]
 );

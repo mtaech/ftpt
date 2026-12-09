@@ -21,7 +21,7 @@ use thiserror::Error;
 use rusqlite_migration::{Migrations, M};
 
 use photo_domain::{
-    AdjustParams, BBox, CnLevel, ImageFormat, Recognition, RecognitionFailureStage,
+    AdjustParams, BBox, CnLevel, CropParams, ImageFormat, Recognition, RecognitionFailureStage,
     RecognitionStatus, SubjectRecognition, TaxonCandidate, TaxonMatch,
 };
 use photo_domain::ExifMetadata;
@@ -679,12 +679,41 @@ impl FolderDb {
         Ok(history)
     }
 
+    /// 单事务按行读取旧值并经 `merge` 合成新值写回（色调与裁切分离批量粘贴用），
+    /// 返回 `(归一化相对路径, 改前参数, 改后参数)` 供撤销日志与 UI 同步使用。
+    pub fn merge_adjustments_batch(
+        &self,
+        rel_paths: &[&str],
+        mut merge: impl FnMut(usize, &AdjustParams) -> AdjustParams,
+    ) -> Result<Vec<(String, AdjustParams, AdjustParams)>, FolderDbError> {
+        if rel_paths.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self.conn.lock();
+        let tx = conn.unchecked_transaction()?;
+        let mut history = Vec::with_capacity(rel_paths.len());
+        {
+            let mut get_stmt = tx.prepare_cached(GET_ADJUSTMENTS_SQL)?;
+            let mut put_stmt = tx.prepare_cached(PUT_ADJUSTMENTS_SQL)?;
+            for (i, &rel_path) in rel_paths.iter().enumerate() {
+                let normalized = rel_path.replace('\\', "/");
+                let before = query_adjustments_with_stmt(&mut get_stmt, &normalized)?
+                    .unwrap_or_default();
+                let after = merge(i, &before);
+                exec_put_adjustments(&mut put_stmt, &normalized, &after)?;
+                history.push((normalized, before, after));
+            }
+        }
+        tx.commit()?;
+        Ok(history)
+    }
+
     /// 全量读取调整行（rel_path → 参数）。重扫回填「已调整」标识用：
     /// 一次 SQL 拿全集，避免逐张 get（N 次加锁 + N 次查询）。
     pub fn all_adjustments(&self) -> Result<HashMap<String, AdjustParams>, FolderDbError> {
         let conn = self.conn.lock();
         let mut stmt = conn.prepare_cached(
-            "SELECT rel_path, exposure, contrast, saturation, shadows, highlights, temperature, tint
+            "SELECT rel_path, exposure, contrast, saturation, shadows, highlights, temperature, tint, crop
              FROM adjustments",
         )?;
         let rows = stmt.query_map([], |row| {
@@ -697,11 +726,13 @@ impl FolderDb {
                 row.get::<_, i64>(5)?,
                 row.get::<_, i64>(6)?,
                 row.get::<_, i64>(7)?,
+                row.get::<_, Option<String>>(8)?,
             ))
         })?;
         let mut out: HashMap<String, AdjustParams> = HashMap::new();
         for row in rows {
-            let (rel, exposure, contrast, saturation, shadows, highlights, temperature, tint) = row?;
+            let (rel, exposure, contrast, saturation, shadows, highlights, temperature, tint, crop) =
+                row?;
             out.insert(
                 rel,
                 adjust_params_from_parts(
@@ -712,6 +743,7 @@ impl FolderDb {
                     highlights,
                     temperature,
                     tint,
+                    crop,
                 )?,
             );
         }
@@ -755,7 +787,7 @@ impl FolderDb {
         {
             let conn = self.conn.lock();
             let mut stmt = conn.prepare_cached(
-                "SELECT exposure, contrast, saturation, shadows, highlights, temperature, tint
+                "SELECT exposure, contrast, saturation, shadows, highlights, temperature, tint, crop
                  FROM adjustments WHERE rel_path = ?1",
             )?;
             for (src_rel, dst_rel) in entries {
@@ -769,9 +801,19 @@ impl FolderDb {
                         row.get::<_, i64>(4)?,
                         row.get::<_, i64>(5)?,
                         row.get::<_, i64>(6)?,
+                        row.get::<_, Option<String>>(7)?,
                     ))
                 }) {
-                    Ok((exposure, contrast, saturation, shadows, highlights, temperature, tint)) => {
+                    Ok((
+                        exposure,
+                        contrast,
+                        saturation,
+                        shadows,
+                        highlights,
+                        temperature,
+                        tint,
+                        crop,
+                    )) => {
                         let params = adjust_params_from_parts(
                             exposure,
                             contrast,
@@ -780,6 +822,7 @@ impl FolderDb {
                             highlights,
                             temperature,
                             tint,
+                            crop,
                         )?;
                         pairs.push((dst_rel.clone(), params));
                     }
@@ -1306,6 +1349,7 @@ fn size_to_i64(size: u64) -> i64 {
 
 /// adjustments 行 → AdjustParams。contrast/saturation 由 i64 收窄到 i32，
 /// 越界（数据损坏）返回 ValueOutOfRange 而非静默截断。
+#[allow(clippy::too_many_arguments)]
 fn adjust_params_from_parts(
     exposure: f64,
     contrast: i64,
@@ -1314,6 +1358,7 @@ fn adjust_params_from_parts(
     highlights: i64,
     temperature: i64,
     tint: i64,
+    crop_raw: Option<String>,
 ) -> Result<AdjustParams, FolderDbError> {
     // 非有限曝光归零（库被手改成 nan 时，f32::NAN 会一路传染进 tone 表）
     let exposure = if exposure.is_finite() {
@@ -1325,7 +1370,6 @@ fn adjust_params_from_parts(
         i32::try_from(v).map_err(|_| FolderDbError::ValueOutOfRange(name))
     };
     Ok(AdjustParams {
-
         exposure,
         contrast: narrow(contrast, "contrast")?,
         saturation: narrow(saturation, "saturation")?,
@@ -1333,8 +1377,54 @@ fn adjust_params_from_parts(
         highlights: narrow(highlights, "highlights")?,
         temperature: narrow(temperature, "temperature")?,
         tint: narrow(tint, "tint")?,
-            ..AdjustParams::default()
-        })
+        crop: crop_from_db_text(crop_raw),
+    })
+}
+
+/// 解析 `adjustments.crop` 文本列（支持当前 JSON 格式及早期 `"x1,y1,x2,y2"` 历史文本）。
+fn crop_from_db_text(raw: Option<String>) -> CropParams {
+    let Some(s) = raw else {
+        return CropParams::default();
+    };
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return CropParams::default();
+    }
+    if let Ok(parsed) = serde_json::from_str::<CropParams>(trimmed) {
+        return parsed.sanitized();
+    }
+    // 兼容极早期逗号格式 "x1,y1,x2,y2"
+    let parts: Vec<&str> = trimmed.split(',').collect();
+    if parts.len() == 4
+        && let (Ok(x1), Ok(y1), Ok(x2), Ok(y2)) = (
+            parts[0].trim().parse::<f32>(),
+            parts[1].trim().parse::<f32>(),
+            parts[2].trim().parse::<f32>(),
+            parts[3].trim().parse::<f32>(),
+        )
+    {
+        return CropParams {
+            left: x1,
+            top: y1,
+            right: x2,
+            bottom: y2,
+            aspect_locked: false,
+            aspect_ratio: None,
+            ..Default::default()
+        }
+        .sanitized();
+    }
+    tracing::warn!("adjustments.crop 文本解析失败，回退默认无裁切: {trimmed}");
+    CropParams::default()
+}
+
+fn crop_to_db_text(crop: &CropParams) -> Result<Option<String>, FolderDbError> {
+    let s = crop.sanitized();
+    if s.is_identity() {
+        Ok(None)
+    } else {
+        Ok(Some(serde_json::to_string(&s)?))
+    }
 }
 
 fn file_fingerprint(path: &Path) -> std::io::Result<(u64, u64)> {
@@ -1489,14 +1579,14 @@ const PUT_XMP_SQL: &str =
 
 /// `get_adjustments` 与 `put_adjustments_batch` 共用的查询 SQL。
 const GET_ADJUSTMENTS_SQL: &str =
-    "SELECT exposure, contrast, saturation, shadows, highlights, temperature, tint
+    "SELECT exposure, contrast, saturation, shadows, highlights, temperature, tint, crop
      FROM adjustments WHERE rel_path = ?1";
 
 /// `put_adjustments` 与 `put_adjustments_batch` 共用的写入 SQL。
 const PUT_ADJUSTMENTS_SQL: &str =
     "INSERT OR REPLACE INTO adjustments
-        (rel_path, exposure, contrast, saturation, shadows, highlights, temperature, tint)
-     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)";
+        (rel_path, exposure, contrast, saturation, shadows, highlights, temperature, tint, crop)
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)";
 
 fn query_xmp_with_stmt(
     stmt: &mut rusqlite::Statement<'_>,
@@ -1529,9 +1619,10 @@ fn query_adjustments_with_stmt(
             row.get::<_, i64>(4)?,
             row.get::<_, i64>(5)?,
             row.get::<_, i64>(6)?,
+            row.get::<_, Option<String>>(7)?,
         ))
     }) {
-        Ok((exposure, contrast, saturation, shadows, highlights, temperature, tint)) => {
+        Ok((exposure, contrast, saturation, shadows, highlights, temperature, tint, crop)) => {
             Ok(Some(adjust_params_from_parts(
                 exposure,
                 contrast,
@@ -1540,6 +1631,7 @@ fn query_adjustments_with_stmt(
                 highlights,
                 temperature,
                 tint,
+                crop,
             )?))
         }
         Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
@@ -1552,6 +1644,7 @@ fn exec_put_adjustments(
     normalized_rel: &str,
     params: &AdjustParams,
 ) -> Result<(), FolderDbError> {
+    let crop_text = crop_to_db_text(&params.crop)?;
     stmt.execute(rusqlite::params![
         normalized_rel,
         params.exposure as f64,
@@ -1561,6 +1654,7 @@ fn exec_put_adjustments(
         params.highlights as i64,
         params.temperature as i64,
         params.tint as i64,
+        crop_text,
     ])?;
     Ok(())
 }
@@ -2739,6 +2833,75 @@ mod tests {
         assert_eq!(history[1], ("sub/b.jpg".to_string(), AdjustParams::default()));
         assert_eq!(db.get_adjustments("a.jpg").unwrap(), Some(next));
         assert_eq!(db.get_adjustments("sub/b.jpg").unwrap(), Some(next));
+    }
+
+    #[test]
+    fn test_adjustments_crop_roundtrip_and_legacy_compat() {
+        let tmp = TempDir::new().unwrap();
+        let db = FolderDb::open_in_dir(tmp.path()).unwrap();
+
+        let crop = CropParams {
+            left: 0.12,
+            top: 0.18,
+            right: 0.88,
+            bottom: 0.82,
+            angle: -3.45,
+            quarter_turns: 1,
+            flip_h: true,
+            flip_v: false,
+            aspect_locked: true,
+            aspect_ratio: Some(1.5),
+        };
+        let params = AdjustParams {
+            exposure: 0.3,
+            crop,
+            ..Default::default()
+        };
+        db.put_adjustments("bird.jpg", &params).unwrap();
+
+        let loaded = db.get_adjustments("bird.jpg").unwrap().unwrap();
+        assert_eq!(loaded, params);
+        let all = db.all_adjustments().unwrap();
+        assert_eq!(all.get("bird.jpg"), Some(&params));
+
+        // 恒等裁切写回 NULL，读出恢复默认
+        let reset = AdjustParams::default();
+        db.put_adjustments("bird.jpg", &reset).unwrap();
+        assert_eq!(db.get_adjustments("bird.jpg").unwrap(), Some(reset));
+
+        // 跨库复制保留裁切参数
+        db.put_adjustments("bird.jpg", &params).unwrap();
+        let tmp2 = TempDir::new().unwrap();
+        let mut db2 = FolderDb::open_in_dir(tmp2.path()).unwrap();
+        db.copy_adjustments_to(&mut db2, &[("bird.jpg".into(), "copied.jpg".into())])
+            .unwrap();
+        assert_eq!(db2.get_adjustments("copied.jpg").unwrap(), Some(params));
+
+        // 历史逗号格式 "x1,y1,x2,y2" 与损坏文本兼容
+        {
+            let conn = db.conn.lock();
+            conn.execute(
+                "INSERT OR REPLACE INTO adjustments (rel_path, exposure, contrast, saturation, crop)
+                 VALUES ('legacy.jpg', 0.0, 0, 0, '0.1,0.2,0.9,0.8')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT OR REPLACE INTO adjustments (rel_path, exposure, contrast, saturation, crop)
+                 VALUES ('corrupt.jpg', 0.0, 0, 0, '{bad_json')",
+                [],
+            )
+            .unwrap();
+        }
+        let legacy = db.get_adjustments("legacy.jpg").unwrap().unwrap();
+        assert!((legacy.crop.left - 0.1).abs() < 1e-5);
+        assert!((legacy.crop.top - 0.2).abs() < 1e-5);
+        assert!((legacy.crop.right - 0.9).abs() < 1e-5);
+        assert!((legacy.crop.bottom - 0.8).abs() < 1e-5);
+        assert!(!legacy.crop.aspect_locked);
+
+        let corrupt = db.get_adjustments("corrupt.jpg").unwrap().unwrap();
+        assert!(corrupt.crop.is_identity());
     }
 
     #[test]

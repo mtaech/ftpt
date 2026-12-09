@@ -176,6 +176,7 @@ pub fn preset_chip_label(preset: &AdjustPreset) -> String {
         highlights: preset.highlights,
         temperature: preset.temperature,
         tint: preset.tint,
+        ..Default::default()
     };
     format!("{}（{}）", preset.name, describe_adjust(&params))
 }
@@ -598,6 +599,7 @@ mod tests {
             highlights: -20,
             temperature: 15,
             tint: -15,
+            ..Default::default()
         };
         for field in AdjustField::ALL {
             assert!(!field.is_neutral(&p), "{} 初始应为非中性", field.label());

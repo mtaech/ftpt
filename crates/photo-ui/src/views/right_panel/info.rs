@@ -660,7 +660,7 @@ fn render_recognition_section(
                     .justify_center()
                     .icon(IconName::Check)
                     .label("校核")
-                    .tooltip("打开主体校核面板 (R)")
+                    .tooltip("打开主体校核面板 (Shift+R)")
                     .on_click(|_, window, cx| {
                         window.dispatch_action(Box::new(OpenSubjectReview), cx);
                     }),
@@ -1088,6 +1088,8 @@ mod tests {
             failure_stage: None,
             candidates: vec![],
             has_adjustments: false,
+            has_crop: false,
+            crop_hash: 0,
         }
     }
 

@@ -116,6 +116,16 @@ v1 提供单张导出闭环——**裁切的价值依赖导出兑现**（无导�
   下次编辑时才被量化到 0.3 的整数倍
 - 上文表格里的「±2.0，步进 0.05」是当时的决策原文，按 ADR 惯例保留不追改
 
+## 修订（2026-12-08：Lightroom 级无损裁切与拉直完整重建）
+
+在 GPUI 桌面架构下重新设计与落地对标 Lightroom Classic（Crop & Straighten）的非破坏性几何编辑管线：
+
+- **领域与持久化**：`photo-domain::CropParams`（归一化拉直后画幅 `[left, top, right, bottom]`、`angle ∈ [-45°, +45°]`、`quarter_turns ∈ 0..4`、`flip_h`/`flip_v`、`aspect_locked`、`aspect_ratio: Option<f32>`）复用既有的 `adjustments.crop TEXT` 列存为 JSON，兼容旧 `"x1,y1,x2,y2"` 格式与损坏回退（零数据库迁移）。
+- **无黑边几何引擎（`photo-engine::crop`）**：解析射线与旋转边界约束（`constrain_crop_to_image`、`drag_crop_handle`、`rotate_crop_preserving_frame`）保证 4 顶点始终严落有效像素内，支持 8 手柄拖拽（角拖过对角线自动翻横竖、`Alt` 中心对称、`Shift` 临时反锁比例）、框内平移、框外自由旋转（往回旋向 `0°` 时按拖拽基线自然恢复框大小）、拉直尺、90° 旋转与镜像翻转，以及裁切前后坐标双向映射（供检测框、AF 对焦点与框选识别对齐）。
+- **像素管线统一顺序**：先裁切/拉直重采样（预览 `Bilinear`、导出 `Bicubic` Catmull-Rom，含 16-bit RAW `apply_crop16` 与 8-bit `apply_crop8`），再按 `long_edge` 缩放，最后应用 7 项色调调整。编辑态在旋转/翻转/调色时通过后台 `render_rotated_canvas_bgra` 生成整图 BGRA `RenderImage`（单在途合并 + 150ms 停手清晰化）。
+- **色调与裁切彻底分离**：调整预设（`AdjustPreset`）、`Ctrl+Shift+C/V`、「沿用前张」与「套用到选中 N 张」仅作用 7 项色调（`with_tone_from`），保留每张图各自的裁切；右栏专设独立「复制裁切 / 粘贴裁切」（粘贴对跨画幅旋转角施加逐图无黑边约束）。
+- **全视图同步与性能隔离**：确认裁切后同步反映到单图预览、1:1、双图对比（`C`）、幻灯片、导出（`bake_rgb8`/`export_adjusted`）、剪贴板烘焙（JPEG 95 / RGBA 回退）及网格/胶片条裁切缩略图（`.pt/thumbs` 隔离 `crop_{hash}` 变体 + `AppState.cropped_thumbs` 零系统调用内存索引；可移动设备上遵守零写卡原则重定向到本地配置目录）。
+
 ## 影响
 
 - 正：culling 决策闭环（拉曝光 → 看效果 → 参数入库 → 切下一张），RAW「能不能救」可验证

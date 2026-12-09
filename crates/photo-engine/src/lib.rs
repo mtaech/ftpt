@@ -4,6 +4,7 @@ pub mod adjustments;
 pub mod batch_ops;
 pub mod convert;
 pub mod copy;
+pub mod crop;
 pub mod exif;
 pub mod export_ebird;
 pub mod histogram;

@@ -1,7 +1,7 @@
 //! 系统剪贴板写入（文本路径 + 常规图原字节 / RAW 内嵌 JPG + RGBA 回退）。
 
 use gpui_kit::{App, Entity};
-use photo_domain::{ImageFormat, SourceFile};
+use photo_domain::{AdjustParams, ImageFormat, SourceFile};
 
 use crate::image::ImageManager;
 
@@ -46,18 +46,21 @@ enum ClipboardWriteOutcome {
         dims: Option<(u32, u32)>,
         bytes: usize,
     },
+    /// 带裁切或调色时烘焙成品 JPEG 字节（不附带未裁原文件 URI）
+    BakedAdjustedJpeg { w: u32, h: u32, bytes: usize },
     /// 回退路径：解码成 RGBA 后由 arboard 编码 PNG
     Png { w: u32, h: u32, mb: f64 },
 }
 
 /// 复制图片到系统剪贴板：
-/// - 常规图：优先源文件原字节 + 文件路径（Wayland 不可用时自动回退 X11/Xwayland，支持 INCR 大图与懒转 PNG）；
-/// - RAW：优先提取相机内嵌 JPG 字节写入剪贴板（不挂 RAW 文件 URI）；无内嵌时回退 2560px 预览 JPG；
+/// - 无调整/无裁切：常规图优先源文件原字节 + 文件路径；RAW 优先相机内嵌 JPG / 预览 JPG；
+/// - 有裁切或色调调整：全尺寸烘焙裁切与调色后输出 JPEG 95（不挂未裁源文件的 `text/uri-list`）；
 /// - 非 Linux 或强制旧路径时回退 `arboard` RGBA→PNG。
 pub fn copy_image_to_clipboard(
     state_entity: Entity<AppState>,
     manager: ImageManager,
     source: SourceFile,
+    params: AdjustParams,
     cx: &mut App,
 ) {
     let name = source
@@ -77,6 +80,51 @@ pub fn copy_image_to_clipboard(
         let copied = async_cx
             .background_executor()
             .spawn(async move {
+                if !params.is_neutral() {
+                    let rgb8 = photo_engine::convert::bake_rgb8(&source, &params, None)
+                        .map_err(|e| e.to_string())?;
+                    let (w, h) = rgb8.dimensions();
+                    if !crate::state::clipboard_file::legacy_png_forced() {
+                        let mut buf = std::io::Cursor::new(Vec::new());
+                        let mut encoder =
+                            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, 95);
+                        if encoder
+                            .encode(
+                                rgb8.as_raw(),
+                                w,
+                                h,
+                                image::ExtendedColorType::Rgb8,
+                            )
+                            .is_ok()
+                        {
+                            let jpeg_bytes = buf.into_inner();
+                            let byte_len = jpeg_bytes.len();
+                            match crate::state::clipboard_file::copy_image_bytes(
+                                jpeg_bytes,
+                                "image/jpeg",
+                            ) {
+                                Ok(()) => {
+                                    return Ok::<ClipboardWriteOutcome, String>(
+                                        ClipboardWriteOutcome::BakedAdjustedJpeg {
+                                            w,
+                                            h,
+                                            bytes: byte_len,
+                                        },
+                                    );
+                                }
+                                Err(err) => {
+                                    tracing::warn!("已裁切/调色成品挂剪贴板失败，回退 RGBA：{err}");
+                                }
+                            }
+                        }
+                    }
+                    let rgba = image::DynamicImage::ImageRgb8(rgb8).to_rgba8();
+                    let raw = rgba.into_raw();
+                    let mb = raw.len() as f64 / (1024.0 * 1024.0);
+                    write_image_to_system_clipboard(w, h, raw)?;
+                    return Ok(ClipboardWriteOutcome::Png { w, h, mb });
+                }
+
                 if !crate::state::clipboard_file::legacy_png_forced() {
                     if let Some(mime) = crate::state::clipboard_file::image_mime_for(&source.format)
                     {
@@ -154,6 +202,12 @@ pub fn copy_image_to_clipboard(
                             None => format!("RAW 预览 JPG，{kb:.0} KB"),
                         };
                         state.set_status_message(format!("已复制 {name}（{detail}）"));
+                    }
+                    Ok(ClipboardWriteOutcome::BakedAdjustedJpeg { w, h, bytes }) => {
+                        let kb = bytes as f64 / 1024.0;
+                        state.set_status_message(format!(
+                            "已复制成品图片：{name}（{w}×{h}，{kb:.0} KB）"
+                        ));
                     }
                     Ok(ClipboardWriteOutcome::Png { w, h, mb }) => state.set_status_message(format!(
                         "已复制图片到剪贴板：{name}（{w}×{h}，RGBA {mb:.1} MB）"

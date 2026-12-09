@@ -7,7 +7,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use photo_config::AppConfig;
-use photo_domain::{AdjustParams, BBox, CaptureMeta, ImageFormat, SortBy, SortDirection};
+use photo_domain::{
+    AdjustParams, BBox, CaptureMeta, CropParams, ImageFormat, SortBy, SortDirection,
+};
 use photo_engine::folder_db::FolderDb;
 use photo_engine::histogram::HistogramData;
 use photo_engine::global_db::GlobalDb;
@@ -30,6 +32,9 @@ use crate::model::adjust::{
     preset_index_for_params, previous_in_order,
 };
 use crate::model::best_frame::pick_best_frame;
+use crate::model::crop::{
+    CropDragState, CropGuideMode, CropHit, CropOverlayVisibility, describe_crop,
+};
 use crate::model::export::ExportDraft;
 use crate::model::burst::{BurstGroupMap, compute_burst_groups};
 use crate::model::filter::{FilterCriteria, default_filter_criteria, has_active_filters};
@@ -450,6 +455,51 @@ pub filmstrip_synced: std::cell::Cell<Option<(u64, Option<usize>)>>,
     /// 本次未落盘改动的「改前值」：落盘时写一条 UndoOp::Adjust（单张滑杆也能 Ctrl+Z）
     pub adjust_before_change: Option<AdjustParams>,
 
+    // ── 裁切与拉直（对标 Lightroom Crop & Straighten） ──
+    /// 是否处于裁切叠加编辑模式（R 进入，R/Enter 确认，Esc 取消）
+    pub crop_mode: bool,
+    /// 当前裁切编辑会话草稿（拖动中仅改此草稿，不写 DB）
+    pub crop_draft: CropParams,
+    /// 进入裁切编辑会话时的初始值（Esc 取消时还原）
+    pub crop_session_origin: CropParams,
+    /// 旋转/拉直/角度滑杆拖动起点快照（往回旋回 0° 时据此自然展开框体）
+    pub crop_rotate_base: Option<CropParams>,
+    /// 画布当前拖拽状态
+    pub crop_drag: CropDragState,
+    /// 画布悬停命中项（驱动手柄高亮、光标与 Auto 参考线显示）
+    pub crop_hover: Option<CropHit>,
+    /// 拉直尺工具开关（点击启用，或按住 Ctrl 临时启用）
+    pub crop_straighten_tool: bool,
+    /// 构图参考线模式（O 循环）
+    pub crop_guide: CropGuideMode,
+    /// 构图参考线方向索引（Shift+O 切换）
+    pub crop_guide_orientation: u8,
+    /// 参考线显隐策略（H 循环：Always / Auto / Never）
+    pub crop_guide_visibility: CropOverlayVisibility,
+    /// 右栏角度滑杆（-45° ~ +45°，步进 0.1°）
+    pub crop_angle_slider: Option<Entity<SliderState>>,
+    pub _crop_angle_sub: Option<Subscription>,
+    /// 右栏自定义宽高比面板展开态与输入框
+    pub crop_custom_ratio_open: bool,
+    pub crop_custom_w_input: Option<Entity<InputState>>,
+    pub crop_custom_h_input: Option<Entity<InputState>>,
+    /// 进程内裁切参数剪贴板（与色调剪贴板分离，决策 A4）
+    pub crop_clipboard: Option<CropParams>,
+    /// 裁切编辑态旋转/翻转/调色后的完整原图 BGRA 纹理
+    pub crop_canvas_image: Option<(String, Arc<gpui_kit::RenderImage>)>,
+    /// 待延迟释放的裁切画布纹理（无 `cx` 路径切图时暂存，下一帧释放）
+    pub pending_drop_crop_images: Vec<Arc<gpui_kit::RenderImage>>,
+    /// 当前 `crop_canvas_image` 对应的几何+色调指纹，避免纯框缩放时重复重绘旋转图
+    pub crop_canvas_geom_key: Option<(String, i32, u8, bool, bool, (i32, i32, i32, i32, i32, i32, i32))>,
+    pub crop_canvas_seq: u64,
+    pub crop_canvas_settle_seq: u64,
+    pub crop_canvas_in_flight: bool,
+    pub crop_canvas_pending: Option<(String, photo_domain::SourceFile, AdjustParams, u32)>,
+    /// 网格/胶片条裁切缩略图缓存：`primary_path -> (crop_hash, path, dims)`
+    pub cropped_thumbs: HashMap<String, (u64, PathBuf, (u32, u32))>,
+    /// 裁切缩略图后台生成去重标记 `(primary_path, crop_hash)`
+    pub cropped_thumbs_in_flight: HashSet<(String, u64)>,
+
     // ── 幻灯片状态 ──
     pub slideshow_pos: usize,
     pub slideshow_paused: bool,
@@ -732,7 +782,13 @@ impl AppState {
         self.adjust = super::engine_ops::load_adjustments(self, primary_path);
         self.adjust_path = Some(primary_path.to_string());
         self.adjust_dirty = false;
+        self.crop_draft = self.adjust.crop;
+        self.crop_session_origin = self.adjust.crop;
+        self.crop_rotate_base = None;
+        self.crop_drag = CropDragState::None;
+        self.crop_hover = None;
         self.sync_sliders(window, cx);
+        self.sync_crop_angle_slider(Some(window), cx);
         self.request_adjust_preview(cx);
     }
 
@@ -791,15 +847,25 @@ impl AppState {
         self.on_adjust_changed(cx);
     }
 
-    /// 全部重置
+    /// 全部重置（色调 + 裁切）
     pub fn reset_all_adjustments(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.adjust.is_neutral() {
+        if self.adjust.is_neutral() && (!self.crop_mode || self.crop_draft.is_identity()) {
             return;
         }
         self.note_adjust_before_change();
         self.adjust = AdjustParams::default();
+        self.crop_draft = CropParams::default();
+        self.crop_session_origin = CropParams::default();
+        self.crop_rotate_base = None;
+        if let Some(path) = self.adjust_path.clone() {
+            self.cropped_thumbs.remove(&path);
+        }
         self.sync_sliders(window, cx);
+        self.sync_crop_angle_slider(Some(window), cx);
         self.on_adjust_changed(cx);
+        if self.crop_mode {
+            self.request_crop_canvas_render(false, cx);
+        }
     }
 
     /// 参数变化后的统一收尾：立即重绘（数值 chip 跟手）+ 标脏去抖落盘 + 预览重算
@@ -807,16 +873,37 @@ impl AppState {
         self.adjust_dirty = true;
         // 1:1 / 高倍放大下的全分辨率重算：滑杆停手 400ms 后才跑（拖动中只走 1600 即时链路）
         self.schedule_adjust_full(cx);
-        // 网格 / 胶片条的「已调整」徽标立即跟上，不等重扫（重扫只在打开新目录时发生）
+        // 网格 / 胶片条的「已调整 / 已裁切」徽标立即跟上，不等重扫
+        let mut refresh_thumb: Option<(String, photo_domain::SourceFile, CropParams)> = None;
         if let Some(path) = self.adjust_path.clone() {
             let adjusted = !self.adjust.is_neutral();
+            let cropped = !self.adjust.crop.is_identity();
+            let crop_hash = if cropped { self.adjust.crop.cache_hash() } else { 0 };
+            if crop_hash == 0 {
+                self.cropped_thumbs.remove(&path);
+            }
             if let Some(meta) = self.items.iter_mut().find(|m| m.primary_path == path) {
+                let hash_changed = meta.crop_hash != crop_hash;
                 meta.has_adjustments = adjusted;
+                meta.has_crop = cropped;
+                meta.crop_hash = crop_hash;
+                if !self.crop_mode
+                    && hash_changed
+                    && crop_hash != 0
+                    && let Some(src) = source_file_of(meta)
+                {
+                    refresh_thumb = Some((path, src, self.adjust.crop));
+                }
             }
         }
         cx.notify();
         self.schedule_adjust_persist(cx);
         self.request_adjust_preview(cx);
+        if self.crop_mode {
+            self.request_crop_canvas_render(true, cx);
+        } else if let Some((p, src, c)) = refresh_thumb {
+            super::engine_ops::refresh_cropped_thumb(self, p, src, c, cx);
+        }
     }
 
     /// 350ms 去抖后写库（拖动期间每帧都改内存，但不每帧写盘）
@@ -995,11 +1082,11 @@ impl AppState {
         self.primary_selected_index().into_iter().collect()
     }
 
-    /// 把参数写到目标集：逐张落库 + 徽标即时更新 + 记撤销 + 焦点图同步（面板/预览跟着变）。
-    pub fn apply_adjustments_to(
+    /// 仅套用 7 项色调到目标集（保留目标图各自原有的裁切，决策 A4）：逐张落库 + 记撤销 + 焦点图同步。
+    pub fn apply_tone_to(
         &mut self,
         targets: &[usize],
-        params: AdjustParams,
+        tone_source: &AdjustParams,
         verb: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1009,36 +1096,36 @@ impl AppState {
             cx.notify();
             return;
         }
-        // 批量路径自己产生逐张撤销记录：把单张快照清掉，避免同一次改动记两条
         self.adjust_before_change = None;
-        let ops = super::engine_ops::apply_adjustments_batch(self, targets, params);
+        let ops = super::engine_ops::apply_tone_batch(self, targets, tone_source);
         if !ops.is_empty() {
-            // 单槽日志：与批量文件操作共用 Ctrl+Z（撤销时带 folder_db，见 undo_last_op）
             self.op_journal.record(ops);
         }
-        // 焦点图在目标集里 → 面板数值、滑杆、预览一起跟上（否则面板显示的还是旧值）
         if let Some(path) = self.adjust_path.clone()
             && let Some(idx) = self.items.iter().position(|m| m.primary_path == path)
             && targets.contains(&idx)
         {
-            self.adjust = params;
+            self.adjust = self.adjust.with_tone_from(tone_source);
             self.adjust_dirty = false;
             self.sync_sliders(window, cx);
             self.request_adjust_preview(cx);
+            if self.crop_mode {
+                self.request_crop_canvas_render(false, cx);
+            }
         }
         let n = targets.len();
-        self.set_status_message(format!("{verb}调整参数到 {n} 张（Ctrl+Z 可撤销）"));
+        self.set_status_message(format!("{verb}色调调整到 {n} 张（已保留各自裁切，Ctrl+Z 可撤销）"));
         cx.notify();
     }
 
-    /// 「套用到选中 N 张」按钮：只认选中集 ∩ 筛选结果（按钮也只在 N > 1 时出现）
+    /// 「套用到选中 N 张」按钮：只套用 7 项色调（不覆盖选中集各自的裁切，决策 A4）。
     pub fn apply_adjustments_to_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let params = self.adjust;
         let targets = adjust_targets(&self.selected_indices, &self.display_order);
-        self.apply_adjustments_to(&targets, params, "套用", window, cx);
+        self.apply_tone_to(&targets, &params, "套用", window, cx);
     }
 
-    /// 复制焦点图的调整参数到进程内剪贴板
+    /// 复制焦点图的色调调整参数到进程内剪贴板（不含裁切，决策 A4）
     pub fn copy_adjustments(&mut self) {
         if self.adjust_path.is_none() {
             self.set_status_message("未选中照片");
@@ -1051,7 +1138,7 @@ impl AppState {
         ));
     }
 
-    /// 粘贴到作用域（选中集 ∩ 筛选结果；无选中 = 焦点图）
+    /// 粘贴色调到作用域（选中集 ∩ 筛选结果；无选中 = 焦点图），保留目标图裁切（决策 A4）
     pub fn paste_adjustments(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(params) = self.adjust_clipboard else {
             self.set_status_message("剪贴板里没有调整参数（先按 Ctrl+Shift+C 复制）");
@@ -1059,10 +1146,96 @@ impl AppState {
             return;
         };
         let targets = self.adjust_apply_scope();
-        self.apply_adjustments_to(&targets, params, "粘贴", window, cx);
+        self.apply_tone_to(&targets, &params, "粘贴", window, cx);
     }
 
-    /// 保存当前参数为调整预设（自动命名「预设 N」；落配置文件，重启后仍在）
+    /// 复制当前裁切参数到进程内裁切剪贴板（独立于色调，决策 A4）
+    pub fn copy_crop(&mut self) {
+        let Some(meta) = self.primary_selected_meta() else {
+            self.set_status_message("未选中照片");
+            return;
+        };
+        let crop = if self.crop_mode {
+            self.crop_draft
+        } else {
+            self.adjust.crop
+        };
+        let (ow, oh) = (
+            meta.image_width.unwrap_or(4000),
+            meta.image_height.unwrap_or(3000),
+        );
+        self.crop_clipboard = Some(crop);
+        self.set_status_message(format!("已复制裁切参数（{}）", describe_crop(&crop, ow, oh)));
+    }
+
+    /// 粘贴裁切参数到作用域（保留目标图各自色调，决策 A4）
+    pub fn paste_crop(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
+        let Some(crop) = self.crop_clipboard else {
+            self.set_status_message("还没有复制裁切参数");
+            cx.notify();
+            return;
+        };
+        let targets = self.adjust_apply_scope();
+        if targets.is_empty() {
+            self.set_status_message("未选中照片");
+            cx.notify();
+            return;
+        }
+        self.adjust_before_change = None;
+        let (ops, changed) = super::engine_ops::apply_crop_batch(self, &targets, crop);
+        if !ops.is_empty() {
+            self.op_journal.record(ops);
+        }
+        let applied_focus = self.adjust_path.as_ref().and_then(|path| {
+            let idx = self.items.iter().position(|m| &m.primary_path == path)?;
+            changed
+                .iter()
+                .find(|(ci, _)| *ci == idx)
+                .map(|(_, c)| *c)
+                .or_else(|| {
+                    targets.contains(&idx).then(|| {
+                        if crop.angle.abs() > 1e-4 {
+                            let ow = self.items[idx].image_width.unwrap_or(4000).max(1);
+                            let oh = self.items[idx].image_height.unwrap_or(3000).max(1);
+                            photo_engine::crop::constrain_crop_to_image(&crop.sanitized(), ow, oh)
+                        } else {
+                            crop.sanitized()
+                        }
+                    })
+                })
+        });
+        if let Some(applied_crop) = applied_focus {
+            self.adjust = self.adjust.with_crop(applied_crop);
+            self.crop_draft = self.adjust.crop;
+            self.crop_session_origin = self.adjust.crop;
+            self.crop_rotate_base = None;
+            self.adjust_dirty = false;
+            self.sync_crop_angle_slider(window, cx);
+            self.request_adjust_preview(cx);
+            if self.crop_mode {
+                self.request_crop_canvas_render(false, cx);
+            }
+        }
+        for (idx, target_crop) in changed {
+            if let Some(meta) = self.items.get(idx).cloned()
+                && meta.has_crop
+                && let Some(src) = source_file_of(&meta)
+            {
+                super::engine_ops::refresh_cropped_thumb(
+                    self,
+                    meta.primary_path,
+                    src,
+                    target_crop,
+                    cx,
+                );
+            }
+        }
+        let n = targets.len();
+        self.set_status_message(format!("粘贴裁切参数到 {n} 张（Ctrl+Z 可撤销）"));
+        cx.notify();
+    }
+
+    /// 保存当前参数为调整预设（自动命名「预设 N」；落配置文件，重启后仍在；预设不含裁切）
     pub fn save_adjust_preset(&mut self, cx: &mut Context<Self>) {
         let name = format!("预设 {}", self.app_config.adjust_presets.len() + 1);
         let preset = preset_from_params(name.clone(), &self.adjust);
@@ -1075,7 +1248,7 @@ impl AppState {
         cx.notify();
     }
 
-    /// 套用某个调整预设到作用域（选中集 ∩ 筛选结果；无选中 = 焦点图），可 Ctrl+Z 撤销
+    /// 套用某个调整预设到作用域（仅套用 7 项色调，保留各图裁切，决策 A4），可 Ctrl+Z 撤销
     pub fn apply_adjust_preset(
         &mut self,
         index: usize,
@@ -1095,10 +1268,11 @@ impl AppState {
             highlights: preset.highlights,
             temperature: preset.temperature,
             tint: preset.tint,
+            ..Default::default()
         };
         let targets = self.adjust_apply_scope();
         let verb = format!("套用预设「{}」的", preset.name);
-        self.apply_adjustments_to(&targets, params, &verb, window, cx);
+        self.apply_tone_to(&targets, &params, &verb, window, cx);
     }
 
     /// 删除某个调整预设（落配置文件）
@@ -1117,7 +1291,7 @@ impl AppState {
         preset_index_for_params(&self.app_config.adjust_presets, &self.adjust)
     }
 
-    /// 沿用「可见顺序里的上一张」的调整参数（套到作用域上）
+    /// 沿用「可见顺序里的上一张」的色调调整参数（不覆盖目标裁切，决策 A4）
     pub fn reuse_previous_adjustments(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(prev) = previous_in_order(self.primary_selected_index(), &self.display_order)
         else {
@@ -1130,7 +1304,7 @@ impl AppState {
         };
         let params = super::engine_ops::load_adjustments(self, &prev_path);
         let targets = self.adjust_apply_scope();
-        self.apply_adjustments_to(&targets, params, "沿用上一张的", window, cx);
+        self.apply_tone_to(&targets, &params, "沿用上一张的", window, cx);
     }
 
     /// 重扫后调用：焦点图若已不在列表里（源文件被外部删除），把预览 / 调整槽位一起清掉。
@@ -1160,6 +1334,18 @@ impl AppState {
         self.adjust_preview_16bit = false;
         self.adjust_dirty = false;
         self.adjust_before_change = None;
+        self.crop_mode = false;
+        self.crop_draft = CropParams::default();
+        self.crop_session_origin = CropParams::default();
+        self.crop_rotate_base = None;
+        self.crop_drag = CropDragState::None;
+        self.crop_hover = None;
+        self.crop_straighten_tool = false;
+        if let Some((_, old)) = self.crop_canvas_image.take() {
+            self.pending_drop_crop_images.push(old);
+        }
+        self.crop_canvas_geom_key = None;
+        self.crop_canvas_pending = None;
         self.reset_subject_review_for_photo();
     }
 
@@ -1472,6 +1658,32 @@ impl AppState {
             adjust_sliders: None,
             adjust_clipboard: None,
             adjust_before_change: None,
+
+            crop_mode: false,
+            crop_draft: CropParams::default(),
+            crop_session_origin: CropParams::default(),
+            crop_rotate_base: None,
+            crop_drag: CropDragState::None,
+            crop_hover: None,
+            crop_straighten_tool: false,
+            crop_guide: CropGuideMode::RuleOfThirds,
+            crop_guide_orientation: 0,
+            crop_guide_visibility: CropOverlayVisibility::Always,
+            crop_angle_slider: None,
+            _crop_angle_sub: None,
+            crop_custom_ratio_open: false,
+            crop_custom_w_input: None,
+            crop_custom_h_input: None,
+            crop_clipboard: None,
+            crop_canvas_image: None,
+            pending_drop_crop_images: Vec::new(),
+            crop_canvas_geom_key: None,
+            crop_canvas_seq: 0,
+            crop_canvas_settle_seq: 0,
+            crop_canvas_in_flight: false,
+            crop_canvas_pending: None,
+            cropped_thumbs: HashMap::new(),
+            cropped_thumbs_in_flight: HashSet::new(),
 
             slideshow_pos: 0,
             slideshow_paused: false,
@@ -3060,6 +3272,9 @@ impl AppState {
     /// 单击选择
     pub fn select_single(&mut self, item_idx: usize) {
         let previous_primary = self.primary_selected_index();
+        if previous_primary != Some(item_idx) && self.crop_mode {
+            let _ = self.commit_crop_sync();
+        }
         self.selected_indices = vec![item_idx];
         self.anchor_index = Some(item_idx);
         self.preview_zoom = 1.0;
@@ -3121,6 +3336,9 @@ impl AppState {
     /// 取消全选
     pub fn deselect_all(&mut self) {
         let previous_primary = self.primary_selected_index();
+        if self.crop_mode {
+            let _ = self.commit_crop_sync();
+        }
         self.selected_indices.clear();
         self.anchor_index = None;
         self.sync_region_overlay_to_selection(previous_primary);
@@ -3212,6 +3430,43 @@ impl AppState {
             self.recognize_cancel.store(true, Ordering::Relaxed);
             self.clear_region_box();
             return true;
+        }
+        // 3a. 裁切模式 -> Esc 逐级取消（进行中拖拽/拉直 > 关闭拉直工具 > 退出裁切并还原会话前裁切）
+        if self.crop_mode {
+            match self.crop_drag {
+                CropDragState::Handle { start_crop, .. }
+                | CropDragState::Move { start_crop, .. }
+                | CropDragState::Rotate { start_crop, .. }
+                | CropDragState::StraightenLine { start_crop, .. } => {
+                    self.crop_drag = CropDragState::None;
+                    self.crop_rotate_base = None;
+                    self.crop_draft = start_crop;
+                    self.set_status_message("已取消当前裁切操作");
+                    return true;
+                }
+                CropDragState::None => {
+                    if self.crop_custom_ratio_open {
+                        self.crop_custom_ratio_open = false;
+                        return true;
+                    }
+                    if self.crop_straighten_tool {
+                        self.crop_straighten_tool = false;
+                        self.set_status_message("已关闭拉直尺");
+                        return true;
+                    }
+                    self.crop_mode = false;
+                    self.crop_hover = None;
+                    self.crop_rotate_base = None;
+                    self.crop_draft = self.crop_session_origin;
+                    self.crop_canvas_pending = None;
+                    self.crop_canvas_geom_key = None;
+                    if let Some((_, old)) = self.crop_canvas_image.take() {
+                        self.pending_drop_crop_images.push(old);
+                    }
+                    self.set_status_message("已取消裁切");
+                    return true;
+                }
+            }
         }
         // 3b. 框选状态 -> Esc 逐级取消（进行中拖拽 > 已画框/在途框选识别 > 框选模式）
         //     用户报过「Shift 框选不能取消」「框选识图没法取消已经框选的框」。
@@ -3341,12 +3596,12 @@ impl AppState {
     /// 作用对象与标记键一致：预览/幻灯片取当前那张，网格取主选中项。
     /// 对应已删除的 Tauri 版 `copy_image_to_clipboard` command。
     pub fn copy_current_image_to_clipboard(&mut self, cx: &mut Context<Self>) {
-        if self.primary_selected_meta().is_none() {
+        let Some(meta) = self.primary_selected_meta().cloned() else {
             self.set_status_message("未选中照片");
             cx.notify();
             return;
-        }
-        let Some(source) = self.primary_selected_meta().and_then(source_file_of) else {
+        };
+        let Some(source) = source_file_of(&meta) else {
             self.set_status_message("无法识别该文件的图片格式，未复制");
             cx.notify();
             return;
@@ -3356,11 +3611,545 @@ impl AppState {
             cx.notify();
             return;
         }
-        // image_manager 在这里取出后传进去：本函数运行在 listener 里，AppState 正被租借，
-        // 引擎侧再 read 同一实体会 panic（与 load_preview_image 的调用口径一致）。
+        self.flush_adjustments();
+        let params = if self.adjust_path.as_deref() == Some(meta.primary_path.as_str()) {
+            let mut p = self.adjust;
+            if self.crop_mode {
+                p.crop = self.crop_draft;
+            }
+            p
+        } else {
+            super::engine_ops::load_adjustments(self, &meta.primary_path)
+        };
         let manager = self.image_manager.clone();
-        self.set_status_message("正在解码全尺寸图片…");
-        super::engine_ops::copy_image_to_clipboard(cx.entity().clone(), manager, source, cx);
+        self.set_status_message(if params.is_neutral() {
+            "正在解码全尺寸图片…"
+        } else {
+            "正在烘焙裁切与调色成品…"
+        });
+        super::engine_ops::copy_image_to_clipboard(cx.entity().clone(), manager, source, params, cx);
+        cx.notify();
+    }
+
+    // ── 裁切与拉直会话状态机（对标 Lightroom） ──
+
+    /// 释放已移出的裁切画布 GPU 纹理（在异步 App 更新中安全调用，避免窗口借用冲突）。
+    pub fn flush_dropped_crop_images(&mut self, cx: &mut Context<Self>) {
+        if self.pending_drop_crop_images.is_empty() {
+            return;
+        }
+        let images = std::mem::take(&mut self.pending_drop_crop_images);
+        cx.spawn(async move |_weak, async_cx: &mut gpui_kit::AsyncApp| {
+            let _ = async_cx.update(|cx| {
+                for img in images {
+                    cx.drop_image(img, None);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn drop_crop_canvas_image_now(&mut self, cx: &mut Context<Self>) {
+        if let Some((_, old)) = self.crop_canvas_image.take() {
+            self.pending_drop_crop_images.push(old);
+        }
+        self.crop_canvas_geom_key = None;
+        self.flush_dropped_crop_images(cx);
+    }
+
+    /// 当前焦点图原始像素尺寸（缺省 EXIF 时回落 4000×3000）。
+    pub fn primary_original_dims(&self) -> (u32, u32) {
+        self.primary_selected_meta()
+            .map(|m| (m.image_width.unwrap_or(4000), m.image_height.unwrap_or(3000)))
+            .unwrap_or((4000, 3000))
+    }
+
+    /// 懒创建右栏裁切角度滑杆与自定义比例输入框。
+    pub fn ensure_crop_controls(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.crop_angle_slider.is_none() {
+            let slider = cx.new(|_| SliderState::new().min(-45.0).max(45.0).step(0.1));
+            let sub = cx.subscribe(&slider, |state, _, event, cx| {
+                if let SliderEvent::Change(val) = event {
+                    let deg = ((val.start() * 10.0).round() / 10.0).clamp(-45.0, 45.0);
+                    let deg = if deg.abs() < 0.05 { 0.0 } else { deg };
+                    let (ow, oh) = state.primary_original_dims();
+                    let base = if let Some(b) = state.crop_rotate_base {
+                        b
+                    } else {
+                        let cur = if state.crop_mode {
+                            state.crop_draft
+                        } else {
+                            state.adjust.crop
+                        };
+                        state.crop_rotate_base = Some(cur);
+                        cur
+                    };
+                    let next = photo_engine::crop::rotate_crop_preserving_frame(&base, deg, ow, oh);
+                    state.apply_crop_edit(next, true, false, None, cx);
+                }
+            });
+            self.crop_angle_slider = Some(slider);
+            self._crop_angle_sub = Some(sub);
+            self.sync_crop_angle_slider(Some(window), cx);
+        }
+        if self.crop_custom_w_input.is_none() {
+            let w_input = cx.new(|cx| InputState::new(window, cx).placeholder("宽 (如 16)"));
+            let h_input = cx.new(|cx| InputState::new(window, cx).placeholder("高 (如 9)"));
+            self.crop_custom_w_input = Some(w_input);
+            self.crop_custom_h_input = Some(h_input);
+        }
+    }
+
+    pub fn sync_crop_angle_slider(&self, window: Option<&mut Window>, cx: &mut Context<Self>) {
+        let Some(slider) = &self.crop_angle_slider else {
+            return;
+        };
+        let angle = if self.crop_mode {
+            self.crop_draft.angle
+        } else {
+            self.adjust.crop.angle
+        };
+        if let Some(win) = window {
+            slider.update(cx, |s, cx| s.set_value(angle, win, cx));
+        }
+    }
+
+    /// 从自定义宽/高输入框应用纵横比。
+    pub fn apply_custom_aspect_ratio(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(w_in) = &self.crop_custom_w_input else {
+            return;
+        };
+        let Some(h_in) = &self.crop_custom_h_input else {
+            return;
+        };
+        let w_val = w_in.read(cx).value().trim().parse::<f32>().ok();
+        let h_val = h_in.read(cx).value().trim().parse::<f32>().ok();
+        let (Some(w), Some(h)) = (w_val, h_val) else {
+            self.set_status_message("请输入有效的宽高正数（如 16 和 9）");
+            cx.notify();
+            return;
+        };
+        if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
+            self.set_status_message("宽高比例必须大于 0");
+            cx.notify();
+            return;
+        }
+        let ratio = (w / h).clamp(0.05, 20.0);
+        let (ow, oh) = self.primary_original_dims();
+        let cur = if self.crop_mode {
+            self.crop_draft
+        } else {
+            self.adjust.crop
+        };
+        let next = photo_engine::crop::set_crop_aspect(&cur, Some(ratio), true, ow, oh);
+        self.crop_rotate_base = None;
+        self.crop_custom_ratio_open = false;
+        self.apply_crop_edit(next, false, true, Some(window), cx);
+        if let Some(root) = self.focus_handle.clone() {
+            window.on_next_frame(move |win, cx| root.focus(win, cx));
+        }
+    }
+
+    /// 进入裁切模式（R 键或按钮）：自动切入预览、退出对比/框选/校核、打开裁切画布。
+    pub fn enter_crop_mode(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
+        let Some(meta) = self.primary_selected_meta().cloned() else {
+            self.set_status_message("请先选择一张照片再裁切");
+            cx.notify();
+            return;
+        };
+        let Some(src) = source_file_of(&meta) else {
+            return;
+        };
+        if src.format.is_other() {
+            self.set_status_message("视频文件不支持裁切");
+            cx.notify();
+            return;
+        }
+        if self.crop_mode {
+            return;
+        }
+
+        if self.view_mode != ViewMode::Preview {
+            self.view_mode = ViewMode::Preview;
+            self.preview_zoom = 1.0;
+            self.preview_pan = (0.0, 0.0);
+            self.preview_drag_start = None;
+        }
+        self.compare_mode = false;
+        self.region_select = false;
+        self.region_drag_start = None;
+        self.region_bbox = None;
+        self.subject_review_focus = false;
+        self.catalog_search_open = false;
+        self.before_after_held = false;
+
+        if self.adjust_path.as_deref() != Some(meta.primary_path.as_str()) {
+            self.flush_adjustments();
+            self.adjust = super::engine_ops::load_adjustments(self, &meta.primary_path);
+            self.adjust_path = Some(meta.primary_path.clone());
+            self.adjust_dirty = false;
+            self.adjust_before_change = None;
+        } else {
+            self.flush_adjustments();
+        }
+
+        self.crop_mode = true;
+        self.crop_session_origin = self.adjust.crop;
+        self.crop_draft = self.adjust.crop;
+        self.crop_rotate_base = None;
+        self.crop_drag = CropDragState::None;
+        self.crop_hover = None;
+        self.crop_straighten_tool = false;
+
+        if let Some(win) = window {
+            self.ensure_crop_controls(win, cx);
+            self.sync_sliders(win, cx);
+            self.sync_crop_angle_slider(Some(win), cx);
+            if let Some(area) = self.dock_area.clone()
+                && area.read(cx).is_dock_open(DockPlacement::Right)
+            {
+                crate::views::dock_panels::activate_panel(
+                    &area,
+                    crate::views::dock_panels::DockPanelKind::Adjustments,
+                    win,
+                    cx,
+                );
+            }
+            if let Some(root) = self.focus_handle.clone() {
+                win.on_next_frame(move |w, cx| root.focus(w, cx));
+            }
+        }
+        self.request_crop_canvas_render(false, cx);
+        cx.notify();
+    }
+
+    /// 同步提交当前裁切草稿到 `adjust`、`folder_db`、`op_journal` 与 `items` 元数据（供无 `cx` 的切图路径兜底）。
+    pub fn commit_crop_sync(&mut self) -> Option<(String, photo_domain::SourceFile, CropParams)> {
+        if !self.crop_mode {
+            return None;
+        }
+        self.crop_mode = false;
+        self.crop_drag = CropDragState::None;
+        self.crop_hover = None;
+        self.crop_rotate_base = None;
+        self.crop_straighten_tool = false;
+        self.crop_canvas_pending = None;
+        self.crop_canvas_geom_key = None;
+        if let Some((_, old)) = self.crop_canvas_image.take() {
+            self.pending_drop_crop_images.push(old);
+        }
+
+        let final_crop = self.crop_draft.sanitized();
+        if final_crop == self.crop_session_origin {
+            return None;
+        }
+        let before = self.adjust;
+        let next = self.adjust.with_crop(final_crop);
+        self.adjust = next;
+        self.crop_draft = final_crop;
+        self.crop_session_origin = final_crop;
+        self.adjust_dirty = false;
+        self.adjust_before_change = None;
+
+        let path = self.adjust_path.clone()?;
+        super::engine_ops::persist_adjustments(self, &path, &next);
+
+        if let Some(dir) = self.current_dir.as_ref()
+            && let Some(rel) = crate::model::adjust::rel_path_of(dir, std::path::Path::new(&path))
+            && before != next
+        {
+            self.op_journal
+                .record(vec![photo_engine::undo::UndoOp::Adjust {
+                    rel_path: rel,
+                    before,
+                    after: next,
+                }]);
+        }
+
+        let cropped = !final_crop.is_identity();
+        let crop_hash = if cropped { final_crop.cache_hash() } else { 0 };
+        if crop_hash == 0 {
+            self.cropped_thumbs.remove(&path);
+        }
+        let mut source = None;
+        if let Some(meta) = self.items.iter_mut().find(|m| m.primary_path == path) {
+            meta.has_adjustments = !next.is_neutral();
+            meta.has_crop = cropped;
+            meta.crop_hash = crop_hash;
+            source = source_file_of(meta);
+        }
+        source.map(|s| (path, s, final_crop))
+    }
+
+    /// 确认并退出裁切模式（R / Enter / 双击），写库并刷新预览、1:1 与网格缩略图。
+    pub fn confirm_crop(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
+        if !self.crop_mode {
+            return;
+        }
+        let committed = self.commit_crop_sync();
+        self.sync_crop_angle_slider(window, cx);
+        self.flush_dropped_crop_images(cx);
+        if let Some((path, source, crop)) = committed {
+            self.request_adjust_preview(cx);
+            self.schedule_adjust_full(cx);
+            super::engine_ops::refresh_cropped_thumb(
+                self,
+                path,
+                source,
+                crop,
+                cx,
+            );
+            let (ow, oh) = self.primary_original_dims();
+            self.set_status_message(format!(
+                "已应用裁切（{}，Ctrl+Z 可撤销）",
+                describe_crop(&crop, ow, oh)
+            ));
+        } else if self.adjust.crop.is_identity() && self.adjust_preview_toned {
+            self.request_adjust_preview(cx);
+        }
+        cx.notify();
+    }
+
+    /// 取消裁切并退出（Esc / 取消按钮）：恢复进入前状态，不写库。
+    pub fn cancel_crop(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
+        if !self.crop_mode {
+            return;
+        }
+        self.crop_mode = false;
+        self.crop_drag = CropDragState::None;
+        self.crop_hover = None;
+        self.crop_rotate_base = None;
+        self.crop_straighten_tool = false;
+        self.crop_canvas_pending = None;
+        self.crop_draft = self.crop_session_origin;
+        self.sync_crop_angle_slider(window, cx);
+        self.drop_crop_canvas_image_now(cx);
+        self.set_status_message("已取消裁切");
+        cx.notify();
+    }
+
+    /// 重置当前照片裁切（保留色调参数，Ctrl+Alt+R 或面板「重置」按钮）。
+    pub fn reset_crop(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
+        if self.crop_mode {
+            self.crop_draft = CropParams::default();
+            self.crop_rotate_base = None;
+            self.crop_drag = CropDragState::None;
+            self.sync_crop_angle_slider(window, cx);
+            self.request_crop_canvas_render(false, cx);
+            self.set_status_message("已重置裁切框");
+            cx.notify();
+        } else if !self.adjust.crop.is_identity() {
+            self.note_adjust_before_change();
+            self.adjust.crop = CropParams::default();
+            self.crop_draft = CropParams::default();
+            self.crop_session_origin = CropParams::default();
+            self.crop_rotate_base = None;
+            self.sync_crop_angle_slider(window, cx);
+            self.on_adjust_changed(cx);
+            self.set_status_message("已重置裁切（Ctrl+Z 可撤销）");
+        }
+    }
+
+    /// 更新裁切参数：在裁切模式下只更新草稿并按需重算旋转画布；在非裁切模式下（如右栏按钮直接操作）直接落入调整管线。
+    pub fn apply_crop_edit(
+        &mut self,
+        next: CropParams,
+        interactive: bool,
+        sync_slider: bool,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let next = next.sanitized();
+        if self.crop_mode {
+            if self.crop_draft == next {
+                return;
+            }
+            self.crop_draft = next;
+            if sync_slider {
+                self.sync_crop_angle_slider(window, cx);
+            }
+            self.request_crop_canvas_render(interactive, cx);
+            cx.notify();
+        } else {
+            if self.adjust.crop == next {
+                return;
+            }
+            self.note_adjust_before_change();
+            self.adjust.crop = next;
+            self.crop_draft = next;
+            if sync_slider {
+                self.sync_crop_angle_slider(window, cx);
+            }
+            self.on_adjust_changed(cx);
+        }
+    }
+
+    /// 按需刷新裁切编辑态 BGRA 旋转画布（单在途合并 + 150ms 停手清晰化）。
+    pub fn request_crop_canvas_render(&mut self, interactive: bool, cx: &mut Context<Self>) {
+        if !self.crop_mode {
+            return;
+        }
+        let Some(path) = self.adjust_path.clone() else {
+            return;
+        };
+        let Some(meta) = self.items.iter().find(|m| m.primary_path == path) else {
+            return;
+        };
+        let Some(source) = source_file_of(meta) else {
+            return;
+        };
+
+        let crop = self.crop_draft.sanitized();
+        let params = self.adjust.with_crop(crop);
+
+        // 0°、无离散旋转/翻转、且色调完全中性时，直接复用现有预览母版，零旋转像素开销！
+        if params.is_tone_neutral()
+            && crop.angle.abs() < 1e-4
+            && (crop.quarter_turns % 4) == 0
+            && !crop.flip_h
+            && !crop.flip_v
+        {
+            self.crop_canvas_pending = None;
+            if self.crop_canvas_image.is_some() {
+                self.drop_crop_canvas_image_now(cx);
+            }
+            return;
+        }
+
+        let angle_q = (crop.angle * 100.0).round() as i32;
+        let tone_key = (
+            (params.exposure * 100.0).round() as i32,
+            params.contrast,
+            params.saturation,
+            params.shadows,
+            params.highlights,
+            params.temperature,
+            params.tint,
+        );
+        let geom_key = (
+            path.clone(),
+            angle_q,
+            crop.quarter_turns % 4,
+            crop.flip_h,
+            crop.flip_v,
+            tone_key,
+        );
+        // 若旋转/朝向/色调都没变且已有有效纹理，纯框缩放/平移不必重算旋转整图！
+        if self.crop_canvas_geom_key.as_ref() == Some(&geom_key)
+            && self.crop_canvas_image.as_ref().is_some_and(|(p, _)| p == &path)
+        {
+            return;
+        }
+        self.crop_canvas_geom_key = Some(geom_key);
+
+        let max_edge = if interactive { 1000 } else { 1600 };
+        if self.crop_canvas_in_flight {
+            self.crop_canvas_pending = Some((path, source, params, max_edge));
+        } else {
+            self.crop_canvas_seq = self.crop_canvas_seq.wrapping_add(1);
+            let seq = self.crop_canvas_seq;
+            self.crop_canvas_in_flight = true;
+            super::engine_ops::render_crop_canvas(
+                cx.entity(),
+                self.image_manager.clone(),
+                path,
+                source,
+                params,
+                max_edge,
+                seq,
+                cx,
+            );
+        }
+
+        if interactive {
+            self.crop_canvas_settle_seq = self.crop_canvas_settle_seq.wrapping_add(1);
+            let settle_seq = self.crop_canvas_settle_seq;
+            let entity = cx.entity();
+            cx.spawn(async move |_weak, async_cx: &mut gpui_kit::AsyncApp| {
+                async_cx
+                    .background_executor()
+                    .timer(Duration::from_millis(150))
+                    .await;
+                let _ = async_cx.update(|cx| {
+                    entity.update(cx, |state, cx| {
+                        if state.crop_mode
+                            && state.crop_canvas_settle_seq == settle_seq
+                            && !state.crop_drag.is_active()
+                        {
+                            // 清除 geom_key 迫使 1600px 清晰版重算一次
+                            state.crop_canvas_geom_key = None;
+                            state.request_crop_canvas_render(false, cx);
+                        }
+                    });
+                });
+            })
+            .detach();
+        }
+    }
+
+    /// 撤销纯调整操作后同步内存元数据、当前焦点图面板与裁切缩略图（免整目录重扫）。
+    pub fn refresh_after_adjust_undo(
+        &mut self,
+        outcomes: &[photo_engine::undo::UndoOutcome],
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(dir) = self.current_dir.clone() else {
+            return;
+        };
+        let mut touched_focus = false;
+        let mut to_refresh_thumbs: Vec<(String, photo_domain::SourceFile, CropParams)> = Vec::new();
+        for outcome in outcomes {
+            if outcome.result.is_err() {
+                continue;
+            }
+            if let photo_engine::undo::UndoOp::Adjust { rel_path, before, .. } = &outcome.op {
+                let target_full = dir.join(rel_path).to_string_lossy().to_string();
+                let cropped = !before.crop.is_identity();
+                let crop_hash = if cropped { before.crop.cache_hash() } else { 0 };
+                if crop_hash == 0 {
+                    self.cropped_thumbs.remove(&target_full);
+                }
+                if let Some(meta) = self.items.iter_mut().find(|m| {
+                    crate::model::adjust::rel_path_of(&dir, std::path::Path::new(&m.primary_path))
+                        .as_deref()
+                        == Some(rel_path.as_str())
+                }) {
+                    meta.has_adjustments = !before.is_neutral();
+                    meta.has_crop = cropped;
+                    meta.crop_hash = crop_hash;
+                    if crop_hash == 0 {
+                        self.cropped_thumbs.remove(&meta.primary_path);
+                    } else if let Some(src) = source_file_of(meta) {
+                        to_refresh_thumbs.push((meta.primary_path.clone(), src, before.crop));
+                    }
+                    if self.adjust_path.as_deref() == Some(meta.primary_path.as_str()) {
+                        self.adjust = *before;
+                        self.crop_draft = before.crop;
+                        self.crop_session_origin = before.crop;
+                        self.crop_rotate_base = None;
+                        self.adjust_dirty = false;
+                        self.adjust_before_change = None;
+                        touched_focus = true;
+                    }
+                }
+            }
+        }
+        if touched_focus {
+            if let Some(win) = window {
+                self.sync_sliders(win, cx);
+                self.sync_crop_angle_slider(Some(win), cx);
+            }
+            self.request_adjust_preview(cx);
+            self.schedule_adjust_full(cx);
+            if self.crop_mode {
+                self.crop_canvas_geom_key = None;
+                self.request_crop_canvas_render(false, cx);
+            }
+        }
+        for (path, src, crop) in to_refresh_thumbs {
+            super::engine_ops::refresh_cropped_thumb(self, path, src, crop, cx);
+        }
         cx.notify();
     }
 }

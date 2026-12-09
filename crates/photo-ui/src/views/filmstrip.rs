@@ -146,7 +146,16 @@ fn render_thumb(
     let active_idx = state.primary_selected_index();
     let meta = state.items.get(item_idx)?;
     let is_active = Some(item_idx) == active_idx;
-    let thumb_path = state.image_manager.ready_thumb_for_meta(meta);
+    let thumb_path = if meta.has_crop && meta.crop_hash != 0 {
+        state
+            .cropped_thumbs
+            .get(&meta.primary_path)
+            .filter(|(h, _, _)| *h == meta.crop_hash)
+            .map(|(_, p, _)| p.clone())
+    } else {
+        None
+    }
+    .or_else(|| state.image_manager.ready_thumb_for_meta(meta));
     let stack_badge = stack_badge_for_item(state, item_idx);
 
     let theme = cx.theme();
@@ -226,6 +235,7 @@ fn render_thumb(
                             .when_some(state.thumb_image_cache.as_ref(), |el, c| el.image_cache(c))
                             .w_full()
                             .h_full()
+                            .object_fit(gpui_kit::ObjectFit::Contain)
                             .into_any_element()
                     } else {
                         div().w_full().h_full().bg(canvas.tile_well).into_any_element()

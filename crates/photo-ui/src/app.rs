@@ -14,8 +14,8 @@ use gpui_kit::component::searchable_list::{SearchableListDelegate as _, Searchab
 use gpui_kit::component::select::{SelectEvent, SelectState};
 use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit::{
-    App, Context, Decorations, IntoElement, KeyBinding, Render, SharedString, Window, div,
-    prelude::*,
+    App, Context, Decorations, Focusable as _, IntoElement, KeyBinding, Render, SharedString,
+    Window, div, prelude::*,
 };
 use photo_domain::{ColorLabel, Flag, Rating};
 
@@ -344,8 +344,8 @@ impl AppState {
             // 不占键位（Esc 语义已多，不抢）。
             KeyBinding::new("ctrl-shift-s", StartCopy, Some("PhotoBrowser")),
             KeyBinding::new("ctrl-,", OpenSettings, None),
-            // ── 群鸟多主体校核台（§6.6：独立 SubjectReview 上下文，1–5 绝不触发照片评分）──
-            KeyBinding::new("r", OpenSubjectReview, Some("PhotoBrowser")),
+            // ── 群鸟多主体校核台（§6.6：Shift+R 进入；独立 SubjectReview 上下文，1–5 绝不触发照片评分）──
+            KeyBinding::new("shift-r", OpenSubjectReview, Some("PhotoBrowser")),
             KeyBinding::new("left", ReviewPrevSubject, Some("SubjectReview")),
             KeyBinding::new("right", ReviewNextSubject, Some("SubjectReview")),
             KeyBinding::new("1", ReviewPickCandidate1, Some("SubjectReview")),
@@ -363,6 +363,31 @@ impl AppState {
             KeyBinding::new("ctrl-z", Undo, Some("SubjectReview")),
             KeyBinding::new("z", CenterSubject, Some("SubjectReview")),
             KeyBinding::new("v", ToggleBbox, Some("SubjectReview")),
+            // ── 裁切与拉直（对标 Lightroom：R 进入/确认，独立 CropOverlay 上下文）──
+            KeyBinding::new("r", ToggleCropOverlay, Some("PhotoBrowser")),
+            KeyBinding::new("r", ConfirmCrop, Some("CropOverlay")),
+            KeyBinding::new("enter", ConfirmCrop, Some("CropOverlay")),
+            KeyBinding::new("escape", CancelCrop, Some("CropOverlay")),
+            KeyBinding::new("o", CycleCropGuide, Some("CropOverlay")),
+            KeyBinding::new("shift-o", FlipCropGuideOrientation, Some("CropOverlay")),
+            KeyBinding::new("x", FlipCropOrientation, Some("CropOverlay")),
+            KeyBinding::new("a", ToggleCropAspectLock, Some("CropOverlay")),
+            KeyBinding::new("h", CycleCropOverlayVisibility, Some("CropOverlay")),
+            KeyBinding::new("l", ToggleLightsOut, Some("CropOverlay")),
+            KeyBinding::new("ctrl-alt-r", ResetCrop, Some("CropOverlay")),
+            KeyBinding::new("ctrl-z", Undo, Some("CropOverlay")),
+            KeyBinding::new("ctrl-c", CopyImage, Some("CropOverlay")),
+            KeyBinding::new("ctrl-shift-c", CopyAdjustments, Some("CropOverlay")),
+            KeyBinding::new("ctrl-shift-v", PasteAdjustments, Some("CropOverlay")),
+            KeyBinding::new("ctrl-e", Export, Some("CropOverlay")),
+            KeyBinding::new("ctrl-[", ToggleLeftPanel, Some("CropOverlay")),
+            KeyBinding::new("ctrl-]", ToggleRightPanel, Some("CropOverlay")),
+            KeyBinding::new("[", AdjustExposureDown, Some("CropOverlay")),
+            KeyBinding::new("]", AdjustExposureUp, Some("CropOverlay")),
+            KeyBinding::new("shift-[", AdjustExposureDownCoarse, Some("CropOverlay")),
+            KeyBinding::new("shift-]", AdjustExposureUpCoarse, Some("CropOverlay")),
+            KeyBinding::new("left", Prev, Some("CropOverlay")),
+            KeyBinding::new("right", Next, Some("CropOverlay")),
         ]);
     }
 }
@@ -432,6 +457,7 @@ impl Render for AppState {
                 window.on_next_frame(move |window, cx| root.focus(window, cx));
             }
         }
+        self.flush_dropped_crop_images(cx);
         // 关灯模式（L 三态循环：正常 → 暗光 → 全黑）：四周壳体叠加纯黑暗房幕布，不重排布局
         let lights_out = self.lights_out;
         let dark_theme = crate::theme::is_dark(cx);
@@ -440,10 +466,23 @@ impl Render for AppState {
         } else {
             cx.theme().background
         };
+        let crop_input_focused = self.crop_mode
+            && (self
+                .crop_custom_w_input
+                .as_ref()
+                .is_some_and(|i| i.read(cx).focus_handle(cx).is_focused(window))
+                || self
+                    .crop_custom_h_input
+                    .as_ref()
+                    .is_some_and(|i| i.read(cx).focus_handle(cx).is_focused(window)));
         let root_key_context = if self.active_dialog.is_some() {
             "PhotoModal"
         } else if self.catalog_search_open {
             "SubjectReviewSearch"
+        } else if crop_input_focused {
+            "CropOverlayInput"
+        } else if self.crop_mode {
+            "CropOverlay"
         } else if self.subject_review_focus {
             "SubjectReview"
         } else {
@@ -515,11 +554,23 @@ impl Render for AppState {
                 let had_dialog = this.active_dialog.is_some();
                 let prev_lights_out = this.lights_out;
                 let prev_review_or_search = this.subject_review_focus || this.catalog_search_open;
+                let prev_custom_ratio = this.crop_custom_ratio_open;
                 if !this.handle_escape() {
                     if this.selected_indices.len() > 1 {
                         if let Some(&first) = this.selected_indices.first() {
                             this.select_single(first);
                         }
+                    }
+                }
+                this.flush_dropped_crop_images(cx);
+                this.sync_crop_angle_slider(Some(window), cx);
+                if this.crop_mode {
+                    this.request_crop_canvas_render(false, cx);
+                    if prev_custom_ratio
+                        && !this.crop_custom_ratio_open
+                        && let Some(focus) = this.focus_handle.clone()
+                    {
+                        window.on_next_frame(move |window, cx| focus.focus(window, cx));
                     }
                 }
                 if prev_lights_out.is_active() && !this.lights_out.is_active() {
@@ -539,7 +590,10 @@ impl Render for AppState {
                 }
                 cx.notify();
             }))
-            .on_action(cx.listener(|this, _: &Prev, _window, cx| {
+            .on_action(cx.listener(|this, _: &Prev, window, cx| {
+                if this.crop_mode {
+                    this.confirm_crop(Some(window), cx);
+                }
                 match this.view_mode {
                     ViewMode::Slideshow => {
                         if !this.display_order.is_empty() {
@@ -556,7 +610,10 @@ impl Render for AppState {
                 }
                 cx.notify();
             }))
-            .on_action(cx.listener(|this, _: &Next, _window, cx| {
+            .on_action(cx.listener(|this, _: &Next, window, cx| {
+                if this.crop_mode {
+                    this.confirm_crop(Some(window), cx);
+                }
                 match this.view_mode {
                     ViewMode::Slideshow => {
                         if !this.display_order.is_empty() {
@@ -570,13 +627,19 @@ impl Render for AppState {
                 }
                 cx.notify();
             }))
-            .on_action(cx.listener(|this, _: &Home, _window, cx| {
+            .on_action(cx.listener(|this, _: &Home, window, cx| {
+                if this.crop_mode {
+                    this.confirm_crop(Some(window), cx);
+                }
                 if let Some(&first) = this.display_order.first() {
                     this.select_single(first);
                     cx.notify();
                 }
             }))
-            .on_action(cx.listener(|this, _: &End, _window, cx| {
+            .on_action(cx.listener(|this, _: &End, window, cx| {
+                if this.crop_mode {
+                    this.confirm_crop(Some(window), cx);
+                }
                 if let Some(&last) = this.display_order.last() {
                     this.select_single(last);
                     cx.notify();
@@ -594,7 +657,10 @@ impl Render for AppState {
                     cx.notify();
                 }
             }))
-            .on_action(cx.listener(|this, _: &ToggleView, _window, cx| {
+            .on_action(cx.listener(|this, _: &ToggleView, window, cx| {
+                if this.crop_mode {
+                    this.confirm_crop(Some(window), cx);
+                }
                 match this.view_mode {
                     ViewMode::Grid => {
                         if this.primary_selected_meta().is_some() {
@@ -613,7 +679,10 @@ impl Render for AppState {
                 }
                 cx.notify();
             }))
-            .on_action(cx.listener(|this, _: &Slideshow, _window, cx| {
+            .on_action(cx.listener(|this, _: &Slideshow, window, cx| {
+                if this.crop_mode {
+                    this.confirm_crop(Some(window), cx);
+                }
                 if this.view_mode == ViewMode::Slideshow {
                     this.view_mode = this.view_before_slideshow;
                 } else if !this.display_order.is_empty() {
@@ -640,7 +709,10 @@ impl Render for AppState {
                     cx.notify();
                 }
             }))
-            .on_action(cx.listener(|this, _: &Stats, _window, cx| {
+            .on_action(cx.listener(|this, _: &Stats, window, cx| {
+                if this.crop_mode {
+                    this.confirm_crop(Some(window), cx);
+                }
                 if this.view_mode == ViewMode::Stats {
                     this.view_mode = ViewMode::Grid;
                 } else {
@@ -810,6 +882,9 @@ impl Render for AppState {
             }))
             // Ctrl+F：聚焦检索框（名录态聚焦名录搜索，否则聚焦图库检索）
             .on_action(cx.listener(|this, _: &FocusSearch, window, cx| {
+                if this.crop_mode {
+                    this.confirm_crop(Some(window), cx);
+                }
                 let target = if this.view_mode == ViewMode::Stats {
                     this.atlas_search_input.clone()
                 } else {
@@ -974,7 +1049,154 @@ impl Render for AppState {
             .on_action(cx.listener(|this, _: &ReviewPrevPhoto, _window, cx| {
                 this.step_review_photo(-1, cx);
             }))
-            .on_action(cx.listener(|this, _: &Undo, _window, cx| {
+            // ── 裁切与拉直动作分发（R 进入，CropOverlay 上下文处理确认/取消/参考线/比例/旋转）──
+            .on_action(cx.listener(|this, _: &ToggleCropOverlay, window, cx| {
+                if this.crop_mode {
+                    this.confirm_crop(Some(window), cx);
+                } else {
+                    this.enter_crop_mode(Some(window), cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ConfirmCrop, window, cx| {
+                this.confirm_crop(Some(window), cx);
+            }))
+            .on_action(cx.listener(|this, _: &CancelCrop, window, cx| {
+                let prev_custom_ratio = this.crop_custom_ratio_open;
+                if this.handle_escape() {
+                    this.flush_dropped_crop_images(cx);
+                    this.sync_crop_angle_slider(Some(window), cx);
+                    if this.crop_mode {
+                        this.request_crop_canvas_render(false, cx);
+                        if prev_custom_ratio
+                            && !this.crop_custom_ratio_open
+                            && let Some(focus) = this.focus_handle.clone()
+                        {
+                            window.on_next_frame(move |window, cx| focus.focus(window, cx));
+                        }
+                    }
+                } else {
+                    this.cancel_crop(Some(window), cx);
+                }
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &ResetCrop, window, cx| {
+                this.reset_crop(Some(window), cx);
+            }))
+            .on_action(cx.listener(|this, _: &CycleCropGuide, _window, cx| {
+                this.crop_guide = this.crop_guide.next();
+                this.set_status_message(format!("构图参考线：{}", this.crop_guide.label()));
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &FlipCropGuideOrientation, _window, cx| {
+                this.crop_guide_orientation = (this.crop_guide_orientation + 1) % 4;
+                if this.crop_guide.supports_orientation() {
+                    this.set_status_message("已切换参考线方向");
+                }
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &FlipCropOrientation, window, cx| {
+                let (ow, oh) = this.primary_original_dims();
+                let cur = if this.crop_mode {
+                    this.crop_draft
+                } else {
+                    this.adjust.crop
+                };
+                let next = photo_engine::crop::flip_crop_orientation(&cur, ow, oh);
+                this.crop_rotate_base = None;
+                this.apply_crop_edit(next, false, true, Some(window), cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleCropAspectLock, window, cx| {
+                let (ow, oh) = this.primary_original_dims();
+                let mut cur = if this.crop_mode {
+                    this.crop_draft
+                } else {
+                    this.adjust.crop
+                };
+                let new_lock = !cur.aspect_locked;
+                cur.aspect_locked = new_lock;
+                if new_lock && cur.aspect_ratio.is_none() {
+                    let (d_ow, d_oh) = cur.oriented_dimensions(ow, oh);
+                    let orig_r = (d_ow as f32 / d_oh.max(1) as f32).max(1e-4);
+                    let box_r = ((cur.right - cur.left) * d_ow as f32
+                        / ((cur.bottom - cur.top) * d_oh as f32).max(1e-4))
+                    .max(1e-4);
+                    if (box_r - orig_r).abs() > 2e-3 {
+                        cur.aspect_ratio = Some(box_r);
+                    }
+                }
+                this.apply_crop_edit(cur, false, false, Some(window), cx);
+                this.set_status_message(if new_lock {
+                    "比例已锁定 (A)"
+                } else {
+                    "已切为自由比例 (A)"
+                });
+            }))
+            .on_action(cx.listener(|this, _: &CycleCropOverlayVisibility, _window, cx| {
+                this.crop_guide_visibility = this.crop_guide_visibility.next();
+                this.set_status_message(format!("参考线显隐：{}", this.crop_guide_visibility.label()));
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &ToggleCropStraighten, _window, cx| {
+                this.crop_straighten_tool = !this.crop_straighten_tool;
+                this.set_status_message(if this.crop_straighten_tool {
+                    "拉直尺已启用：沿地平线或垂直参考线拖拽"
+                } else {
+                    "已关闭拉直尺"
+                });
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &Rotate90Cw, window, cx| {
+                let cur = if this.crop_mode {
+                    this.crop_draft
+                } else {
+                    this.adjust.crop
+                };
+                let next = photo_engine::crop::apply_quarter_turn(&cur, 1);
+                this.crop_rotate_base = None;
+                this.apply_crop_edit(next, false, true, Some(window), cx);
+            }))
+            .on_action(cx.listener(|this, _: &Rotate90Ccw, window, cx| {
+                let cur = if this.crop_mode {
+                    this.crop_draft
+                } else {
+                    this.adjust.crop
+                };
+                let next = photo_engine::crop::apply_quarter_turn(&cur, -1);
+                this.crop_rotate_base = None;
+                this.apply_crop_edit(next, false, true, Some(window), cx);
+            }))
+            .on_action(cx.listener(|this, _: &FlipHorizontal, window, cx| {
+                let cur = if this.crop_mode {
+                    this.crop_draft
+                } else {
+                    this.adjust.crop
+                };
+                let next = photo_engine::crop::apply_flip_h(&cur);
+                this.crop_rotate_base = None;
+                this.apply_crop_edit(next, false, true, Some(window), cx);
+            }))
+            .on_action(cx.listener(|this, _: &FlipVertical, window, cx| {
+                let cur = if this.crop_mode {
+                    this.crop_draft
+                } else {
+                    this.adjust.crop
+                };
+                let next = photo_engine::crop::apply_flip_v(&cur);
+                this.crop_rotate_base = None;
+                this.apply_crop_edit(next, false, true, Some(window), cx);
+            }))
+            .on_action(cx.listener(|this, _: &Undo, window, cx| {
+                // 裁切编辑态内若存在未确认草稿改动，Ctrl+Z 优先还原本次裁切草稿而不误撤历史 op
+                if this.crop_mode && this.crop_draft != this.crop_session_origin {
+                    this.crop_draft = this.crop_session_origin;
+                    this.crop_rotate_base = None;
+                    this.crop_drag = crate::model::crop::CropDragState::None;
+                    this.sync_crop_angle_slider(Some(window), cx);
+                    this.request_crop_canvas_render(false, cx);
+                    this.set_status_message("已还原本次裁切修改");
+                    cx.notify();
+                    return;
+                }
                 // 带 folder_db：调整参数 / 识别校核类 op 要写回库（文件类 op 不用库，行为不变）
                 let outcomes = this.undo_last_op();
                 if !outcomes.is_empty() {
@@ -986,13 +1208,24 @@ impl Render for AppState {
                     let all_recognition = outcomes
                         .iter()
                         .all(|o| matches!(o.op, photo_engine::undo::UndoOp::Recognition { .. }));
-                    let rec_refreshed =
-                        crate::state::review_ops::refresh_recognition_after_undo(this, &outcomes, cx);
+                    let all_adjust = outcomes
+                        .iter()
+                        .all(|o| matches!(o.op, photo_engine::undo::UndoOp::Adjust { .. }));
+                    let rec_refreshed = if all_recognition {
+                        crate::state::review_ops::refresh_recognition_after_undo(this, &outcomes, cx)
+                    } else {
+                        0
+                    };
+                    if all_adjust {
+                        this.refresh_after_adjust_undo(&outcomes, Some(window), cx);
+                    }
                     let msg = if failed == 0 {
                         if from_trash {
                             format!("已从回收站恢复 {success} 项")
                         } else if all_recognition && rec_refreshed > 0 {
                             format!("已撤销识别校核 {rec_refreshed} 项")
+                        } else if all_adjust {
+                            format!("已撤销调整参数 {success} 项")
                         } else {
                             format!("撤销完成：{success} 项")
                         }
@@ -1010,6 +1243,7 @@ impl Render for AppState {
                     };
                     this.set_status_message(msg);
                     if !all_recognition
+                        && !all_adjust
                         && let Some(dir) = this.current_dir.clone()
                     {
                         // 撤销后的重扫同样保持当前视图模式（撤销可能恢复的是子目录里的照片）

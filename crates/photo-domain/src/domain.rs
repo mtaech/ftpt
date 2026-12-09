@@ -308,6 +308,12 @@ pub struct CaptureMeta {
     // --- 调整标记（从 folder_db adjustments 表回填；网格/胶片条「已调整」徽标用） ---
     /// 是否存在**非中性**调整参数（显式写全零行 = 已复位，不算「已调整」）
     pub has_adjustments: bool,
+    /// 是否存在非恒等裁切（与 `has_adjustments` 同步维护；网格角标与缩略图缓存用）
+    #[serde(skip)]
+    pub has_crop: bool,
+    /// 当前裁切几何参数哈希（0 = 无裁切；供网格/胶片条 0-syscall 查裁切缩略图缓存）
+    #[serde(skip)]
+    pub crop_hash: u64,
 }
 
 /// 从 Capture 构造 CaptureMeta。注意 index 固定为 0（历史调用约定，
@@ -395,6 +401,8 @@ impl CaptureMeta {
             failure_stage: None,
             candidates: Vec::new(),
             has_adjustments: false,
+            has_crop: false,
+            crop_hash: 0,
         }
     }
 
@@ -957,9 +965,184 @@ impl BBox {
     }
 }
 
+/// 非破坏性裁切与拉直参数（对标 Lightroom Crop & Straighten，per-capture）。
+///
+/// 坐标定义在「已应用离散朝向（`quarter_turns` / `flip_h` / `flip_v`）与细粒度拉直旋转（`angle`）」
+/// 后的归一化拉直画幅 `[0, 1] × [0, 1]` 内，严格满足无黑边约束（四角始终位于原图有效像素内）。
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CropParams {
+    /// 左边界（0.0–1.0）
+    #[serde(default)]
+    pub left: f32,
+    /// 上边界（0.0–1.0）
+    #[serde(default)]
+    pub top: f32,
+    /// 右边界（0.0–1.0）
+    #[serde(default = "default_crop_one")]
+    pub right: f32,
+    /// 下边界（0.0–1.0）
+    #[serde(default = "default_crop_one")]
+    pub bottom: f32,
+    /// 细粒度旋转/拉直角度（度，范围 `-45.0..=45.0`，正值 = 图像顺时针旋转）
+    #[serde(default)]
+    pub angle: f32,
+    /// 90° 顺时针旋转增量次数（`0..=3`）
+    #[serde(default)]
+    pub quarter_turns: u8,
+    /// 水平镜像翻转
+    #[serde(default)]
+    pub flip_h: bool,
+    /// 垂直镜像翻转
+    #[serde(default)]
+    pub flip_v: bool,
+    /// 是否锁定长宽比（LR 默认开启并锁定原图比例）
+    #[serde(default = "default_true")]
+    pub aspect_locked: bool,
+    /// 指定宽/高比例：`None` + `aspect_locked=true` 表示原图比例；`Some(r)` 为目标比例
+    #[serde(default)]
+    pub aspect_ratio: Option<f32>,
+}
+
+fn default_crop_one() -> f32 {
+    1.0
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for CropParams {
+    fn default() -> Self {
+        Self {
+            left: 0.0,
+            top: 0.0,
+            right: 1.0,
+            bottom: 1.0,
+            angle: 0.0,
+            quarter_turns: 0,
+            flip_h: false,
+            flip_v: false,
+            aspect_locked: true,
+            aspect_ratio: None,
+        }
+    }
+}
+
+impl CropParams {
+    /// 是否为恒等裁切（全图、0° 拉直、无 90° 旋转、无翻转）
+    pub fn is_identity(&self) -> bool {
+        self.left.abs() < 1e-4
+            && self.top.abs() < 1e-4
+            && (self.right - 1.0).abs() < 1e-4
+            && (self.bottom - 1.0).abs() < 1e-4
+            && self.angle.abs() < 1e-3
+            && (self.quarter_turns % 4) == 0
+            && !self.flip_h
+            && !self.flip_v
+    }
+
+    /// 过滤 NaN/Inf、钳制角度/朝向并保证裁切矩形至少有 1% 宽高。
+    pub fn sanitized(&self) -> Self {
+        let mut angle = if self.angle.is_finite() {
+            self.angle.clamp(-45.0, 45.0)
+        } else {
+            0.0
+        };
+        if angle.abs() < 1e-4 {
+            angle = 0.0;
+        }
+        // 非 0° 旋转时，位于旋转后突出角区域的合法裁切框在拉直坐标系中允许略超出 [0, 1]，
+        // 具体无黑边边界由 `photo_engine::crop::constrain_crop_to_image` 按旋转 OBB 解析约束。
+        let (lo, hi) = if angle == 0.0 {
+            (0.0_f32, 1.0_f32)
+        } else {
+            (-2.0_f32, 3.0_f32)
+        };
+        const MIN_SPAN: f32 = 0.01;
+        let clamp_span = |a: f32, b: f32, da: f32, db: f32| -> (f32, f32) {
+            let mut x1 = if a.is_finite() { a.clamp(lo, hi) } else { da };
+            let mut x2 = if b.is_finite() { b.clamp(lo, hi) } else { db };
+            if x1 > x2 {
+                std::mem::swap(&mut x1, &mut x2);
+            }
+            if x2 - x1 < MIN_SPAN {
+                let mid = ((x1 + x2) * 0.5).clamp(lo + MIN_SPAN * 0.5, hi - MIN_SPAN * 0.5);
+                x1 = (mid - MIN_SPAN * 0.5).max(lo);
+                x2 = (x1 + MIN_SPAN).min(hi);
+                x1 = (x2 - MIN_SPAN).max(lo);
+            }
+            (x1, x2)
+        };
+        let (left, right) = clamp_span(self.left, self.right, 0.0, 1.0);
+        let (top, bottom) = clamp_span(self.top, self.bottom, 0.0, 1.0);
+        let aspect_ratio = self
+            .aspect_ratio
+            .filter(|r| r.is_finite() && *r > 0.01 && *r < 100.0);
+        Self {
+            left,
+            top,
+            right,
+            bottom,
+            angle,
+            quarter_turns: self.quarter_turns % 4,
+            flip_h: self.flip_h,
+            flip_v: self.flip_v,
+            aspect_locked: self.aspect_locked,
+            aspect_ratio,
+        }
+    }
+
+    /// 应用 90° 旋转次数后的离散画幅像素尺寸。
+    pub fn oriented_dimensions(&self, src_w: u32, src_h: u32) -> (u32, u32) {
+        let w = src_w.max(1);
+        let h = src_h.max(1);
+        if (self.quarter_turns % 2) == 1 {
+            (h, w)
+        } else {
+            (w, h)
+        }
+    }
+
+    /// 裁切后的最终输出像素尺寸（至少 1×1）。
+    pub fn output_dimensions(&self, src_w: u32, src_h: u32) -> (u32, u32) {
+        let s = self.sanitized();
+        let (ow, oh) = s.oriented_dimensions(src_w, src_h);
+        if s.is_identity() {
+            return (ow, oh);
+        }
+        let w = ((s.right - s.left) as f64 * ow as f64).round().max(1.0) as u32;
+        let h = ((s.bottom - s.top) as f64 * oh as f64).round().max(1.0) as u32;
+        (w, h)
+    }
+
+    /// 裁切几何参数哈希（用于缩略图缓存键；忽略锁定/预设标志以免切锁失效缓存）。
+    /// 恒等裁切固定返回 0。
+    pub fn cache_hash(&self) -> u64 {
+        let s = self.sanitized();
+        if s.is_identity() {
+            return 0;
+        }
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut mix = |bytes: &[u8]| {
+            for &b in bytes {
+                h ^= b as u64;
+                h = h.wrapping_mul(0x0100_0000_01b3);
+            }
+        };
+        mix(&((s.left * 10_000.0).round() as i32).to_le_bytes());
+        mix(&((s.top * 10_000.0).round() as i32).to_le_bytes());
+        mix(&((s.right * 10_000.0).round() as i32).to_le_bytes());
+        mix(&((s.bottom * 10_000.0).round() as i32).to_le_bytes());
+        mix(&((s.angle * 100.0).round() as i32).to_le_bytes());
+        mix(&[s.quarter_turns % 4, u8::from(s.flip_h), u8::from(s.flip_v)]);
+        if h == 0 { 1 } else { h }
+    }
+}
+
 /// 调整参数（参数化非破坏，ADR 0007）：per-capture，全零 = 无调整（短路现有渲染路径）。
-/// 全部为像素值变换（裁切已移除，见 ADR 0007 修订）：
-/// 曝光/对比度/饱和度（v1）+ 阴影/高光/色温/色调（3.13 扩展）。
+/// 含曝光/对比度/饱和度/阴影/高光/色温/色调（像素色调）+ 非破坏裁切与拉直（几何）。
 #[cfg_attr(feature = "specta", derive(specta::Type))]
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -978,6 +1161,9 @@ pub struct AdjustParams {
     pub temperature: i32,
     /// 色调（-100 ~ +100，0 中性；正 = 品红（抬 R/B 压 G），负 = 绿）
     pub tint: i32,
+    /// 非破坏裁切与拉直（默认全图 0°）
+    #[serde(default)]
+    pub crop: CropParams,
 }
 
 impl Default for AdjustParams {
@@ -990,13 +1176,14 @@ impl Default for AdjustParams {
             highlights: 0,
             temperature: 0,
             tint: 0,
+            crop: CropParams::default(),
         }
     }
 }
 
 impl AdjustParams {
-    /// 是否为无调整（全零参数）——渲染路径短路到现有 8-bit 链路
-    pub fn is_neutral(&self) -> bool {
+    /// 色调 7 项是否全部中性（不含裁切）
+    pub fn is_tone_neutral(&self) -> bool {
         self.exposure == 0.0
             && self.contrast == 0
             && self.saturation == 0
@@ -1004,6 +1191,30 @@ impl AdjustParams {
             && self.highlights == 0
             && self.temperature == 0
             && self.tint == 0
+    }
+
+    /// 是否为无调整（色调全零 且 裁切为恒等）——渲染路径短路到现有 8-bit 链路
+    pub fn is_neutral(&self) -> bool {
+        self.is_tone_neutral() && self.crop.is_identity()
+    }
+
+    /// 保留自身裁切，套用另一份参数的 7 项色调（Ctrl+Shift+V / 预设复用口径）
+    pub fn with_tone_from(&self, other: &Self) -> Self {
+        Self {
+            exposure: other.exposure,
+            contrast: other.contrast,
+            saturation: other.saturation,
+            shadows: other.shadows,
+            highlights: other.highlights,
+            temperature: other.temperature,
+            tint: other.tint,
+            crop: self.crop,
+        }
+    }
+
+    /// 保留自身 7 项色调，替换裁切参数（独立复制/粘贴裁切口径）
+    pub fn with_crop(&self, crop: CropParams) -> Self {
+        Self { crop, ..*self }
     }
 }
 
@@ -1750,6 +1961,8 @@ mod tests {
             failure_stage: None,
             candidates: Vec::new(),
             has_adjustments: false,
+            has_crop: false,
+            crop_hash: 0,
         };
         cm.enrich_with_xmp(&xmp);
         assert_eq!(cm.rating, Rating::Three);
@@ -3028,5 +3241,59 @@ mod tests {
             Some(SortBy::LowestConfidence)
         );
         assert_eq!(SortBy::from_str("invalid"), None);
+    }
+
+    #[test]
+    fn test_crop_params_identity_sanitized_and_dimensions() {
+        let def = CropParams::default();
+        assert!(def.is_identity());
+        assert_eq!(def.cache_hash(), 0);
+        assert_eq!(def.oriented_dimensions(6000, 4000), (6000, 4000));
+        assert_eq!(def.output_dimensions(6000, 4000), (6000, 4000));
+
+        // 仅切换锁定标志仍算恒等裁切且不改变 cache_hash
+        let unlocked = CropParams {
+            aspect_locked: false,
+            aspect_ratio: Some(1.5),
+            ..Default::default()
+        };
+        assert!(unlocked.is_identity());
+        assert_eq!(unlocked.cache_hash(), 0);
+
+        // 旋转 90° 后宽高互换，输出尺寸同步换算
+        let turned = CropParams {
+            left: 0.1,
+            top: 0.2,
+            right: 0.6,
+            bottom: 0.7,
+            quarter_turns: 5,
+            angle: f32::NAN,
+            ..Default::default()
+        }
+        .sanitized();
+        assert_eq!(turned.quarter_turns, 1);
+        assert_eq!(turned.angle, 0.0);
+        assert!(!turned.is_identity());
+        assert_ne!(turned.cache_hash(), 0);
+        assert_eq!(turned.oriented_dimensions(6000, 4000), (4000, 6000));
+        assert_eq!(turned.output_dimensions(6000, 4000), (2000, 3000));
+
+        // AdjustParams 组合判断：仅裁切非恒等也算非中性
+        let mut p = AdjustParams::default();
+        assert!(p.is_neutral());
+        assert!(p.is_tone_neutral());
+        p.crop = turned;
+        assert!(p.is_tone_neutral());
+        assert!(!p.is_neutral());
+
+        let tone_src = AdjustParams {
+            exposure: 0.6,
+            contrast: 15,
+            ..Default::default()
+        };
+        let merged = p.with_tone_from(&tone_src);
+        assert_eq!(merged.exposure, 0.6);
+        assert_eq!(merged.contrast, 15);
+        assert_eq!(merged.crop, turned);
     }
 }
