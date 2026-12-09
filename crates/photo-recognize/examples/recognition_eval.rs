@@ -66,6 +66,10 @@ fn options() -> Result<Options, String> {
     }
     Ok(options)
 }
+fn hex_bytes(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 fn signature(path: &Path) -> Result<Value, EvaluationError> {
     let path = path.canonicalize()?;
     let mut file = std::fs::File::open(&path)?;
@@ -86,7 +90,7 @@ fn signature(path: &Path) -> Result<Value, EvaluationError> {
             path.display()
         )));
     }
-    Ok(json!({"path":path,"bytes":after.len(),"sha256":format!("{:x}",digest.finalize())}))
+    Ok(json!({"path":path,"bytes":after.len(),"sha256":hex_bytes(&digest.finalize())}))
 }
 fn captures(manifest: &EvaluationManifest, base: &Path) -> Result<Vec<Capture>, EvaluationError> {
     let mut seen = std::collections::HashSet::new();
@@ -420,7 +424,7 @@ fn execute(options: Options) -> Result<bool, EvaluationError> {
     } else {
         None
     };
-    let report = json!({"schemaVersion":1,"manifestSha256":format!("{:x}",Sha256::digest(&bytes)),"manifest":manifest,"inputSignatures":input_signatures,"duplicateInputHashIds":duplicate_ids,"assetSignatures":assets,"regionDataSignature":region_signature,"replaySignature":replay_signature,"runs":runs,"regionComparison":comparison,
+    let report = json!({"schemaVersion":1,"manifestSha256":hex_bytes(&Sha256::digest(&bytes)),"manifest":manifest,"inputSignatures":input_signatures,"duplicateInputHashIds":duplicate_ids,"assetSignatures":assets,"regionDataSignature":region_signature,"replaySignature":replay_signature,"runs":runs,"regionComparison":comparison,
         "notes":["SyntheticTest 与 Replay 仅验证工具链，不代表真实照片准确率", "相似度不是正确概率，不设置硬拒识阈值", "Top5 = Top1 + 原排名前四个备选，未映射列仍占排名", "分类按主体一对一匹配真值；科信息缺失不猜测", "框指标按管线输出框匹配，含整图回退，不能当原始检测器检出率", "没有样本的指标输出 null；系统错误不算 negative 正确拒绝", "P50/P95为单张整管线墙钟时间，初始化单列；两地区顺序运行可能受缓存影响", "报告包含本地路径与标注来源，分享前审阅隐私；评测期间保持输入与资产不变"]});
     write_report(&options.output, &report)?;
     println!("报告：{}", options.output.display());

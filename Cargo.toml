@@ -14,29 +14,29 @@ edition = "2024"
 
 [workspace.dependencies]
 chrono = { version = "0.4", features = ["serde"] }
-dirs = "6"
+dirs = "7"
 flashraw = "0.7.0"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "tiff", "webp", "bmp", "gif"] }
 jpeg-decoder = "0.3"
-ort = { version = "=2.0.0-rc.12", features = ["directml"] }
-parking_lot = "0.12"
+ort = "=2.0.0-rc.15"
+parking_lot = "0.13"
 rayon = "1"
-rfd = "0.14"
-rusqlite = { version = "0.40", features = ["bundled"] }
-rusqlite_migration = "2.6"
+rfd = "0.18"
+rusqlite = { version = "0.43", features = ["bundled"] }
+rusqlite_migration = "2.9"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # specta：domain/config/recognize 的可选 feature。原为 Tauri 版导出 TS 绑定用，
 # Tauri 版（crates/photo-tauri）已于 2026-09-18 删除，feature 保留、默认构建不启用。
-specta = "2.0.0-rc"
+specta = { version = "2.0.0-rc", features = ["derive"] }
 thiserror = "2"
-toml = "0.8"
-trash = "4"
+toml = "1"
+trash = "5"
 tracing = "0.1"
 tracing-appender = "0.2"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "chrono"] }
 tracing-log = "0.2"
-walkdir = "2"
+walkdir = "3"
 zune-jpeg = "0.5"
 
 [workspace.dependencies.tempfile]

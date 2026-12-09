@@ -455,10 +455,27 @@ fn cpu_intra_threads() -> usize {
     (cores / 2).clamp(2, 8)
 }
 
+/// 进程级全局 ONNX Runtime 环境（`ort 2.0.0-rc.15` 起 `Session::builder(&env)` 必须显式传入 `&Environment`，
+/// 且同一进程只允许创建一次 `Environment`，因此常驻 `OnceLock` 供多次加载与测试复用）。
+pub(crate) fn ort_environment() -> Result<&'static ort::environment::Environment, RecognizeError> {
+    static ENV: std::sync::OnceLock<Result<ort::environment::Environment, String>> =
+        std::sync::OnceLock::new();
+    match ENV.get_or_init(|| {
+        ort::init()
+            .with_name("photo-recognize")
+            .build()
+            .map_err(|e| format!("ONNX Runtime 环境初始化失败: {e}"))
+    }) {
+        Ok(env) => Ok(env),
+        Err(msg) => Err(RecognizeError::ModelLoad(msg.clone())),
+    }
+}
+
 /// CPU Session 加载：显式配置 `intra_threads`，避免识别期间吃满全部核心导致前台卡顿。
 fn load_cpu_model(path: &Path) -> Result<Session, RecognizeError> {
+    let env = ort_environment()?;
     let threads = cpu_intra_threads();
-    let session = Session::builder()?
+    let session = Session::builder(env)?
         .with_intra_threads(threads)
         .map_err(|e| {
             RecognizeError::ModelLoad(format!(
@@ -481,12 +498,13 @@ fn load_cpu_model(path: &Path) -> Result<Session, RecognizeError> {
 fn load_model(path: &Path) -> Result<(Session, Backend), RecognizeError> {
     #[cfg(target_os = "windows")]
     {
+        let env = ort_environment()?;
         // Windows: 先试 DirectML，失败回退 CPU
         // HighPerformance = DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE：
         // 双显卡机型（核显 + N 卡独显）上让 Windows 把 DirectML 设备绑到独显，
         // 否则默认可能落在核显（如 Radeon 780M）上
         match (|| -> Result<_, ort::Error> {
-            let builder = Session::builder()?;
+            let builder = Session::builder(env)?;
             let mut builder = builder.with_execution_providers([ep::DirectML::default()
                 .with_performance_preference(ep::directml::PerformancePreference::HighPerformance)
                 .build()])?;

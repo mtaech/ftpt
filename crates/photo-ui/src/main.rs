@@ -77,7 +77,7 @@ fn main() {
             ..Default::default()
         };
 
-        cx.open_window(window_options, |window, cx| {
+        let open_task = cx.open_window(window_options, |window, cx| {
             // 显式请求一次：部分合成器只在收到客户端请求后才给系统标题栏
             window.request_decorations(gpui_kit::WindowDecorations::Server);
             let app_state = cx.new(|cx| AppState::build(window, cx));
@@ -114,7 +114,13 @@ fn main() {
             // Root 同时提供原生菜单浮层与 Notification 层（0.7.0 起 Root 默认无自绘边框）。
             let root_state = app_state.clone();
             cx.new(|cx| gpui_kit::component::Root::new(root_state, window, cx))
+        });
+        cx.spawn(async move |cx: &mut gpui_kit::AsyncApp| {
+            if let Err(err) = open_task.await {
+                tracing::error!("打开主窗口失败: {err:#}");
+                let _ = cx.update(|cx| cx.quit());
+            }
         })
-        .expect("打开主窗口失败");
+        .detach();
     });
 }

@@ -28,7 +28,7 @@ pub struct TrashedItem {
     /// 平台相关标识：Linux 为 .trashinfo 绝对路径，Windows 为 shell 显示名
     pub id: OsString,
     /// 原文件名
-    pub name: String,
+    pub name: OsString,
     /// 原父目录（Linux 上为 canonicalize 之后的路径）
     pub original_parent: PathBuf,
     /// 删除时刻（Unix 秒）

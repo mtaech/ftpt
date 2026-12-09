@@ -170,7 +170,7 @@ fn main() {
             })),
             ..Default::default()
         };
-        cx.open_window(options, |window, cx| {
+        let open_task = cx.open_window(options, move |window, cx| {
             let state = cx.new(|cx| AppState::build(window, cx));
             state.update(cx, |s, _| s.global_db = None);
             let task = state.clone();
@@ -260,7 +260,11 @@ fn main() {
                 std::process::exit(if errors.is_empty() { 0 } else { 1 });
             }).detach();
             cx.new(|cx| gpui_kit::component::Root::new(state, window, cx))
-        }).unwrap();
+        });
+        cx.spawn(async move |_: &mut gpui_kit::AsyncApp| {
+            open_task.await.expect("打开窗口失败");
+        })
+        .detach();
     });
 }
 

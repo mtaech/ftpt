@@ -97,7 +97,7 @@ fn main() {
             ..Default::default()
         };
 
-        cx.open_window(window_options, |window, cx| {
+        let open_task = cx.open_window(window_options, move |window, cx| {
             let state = cx.new(|cx| AppState::build(window, cx));
             let handle = window.window_handle();
             photo_ui::app::focus_root(&state, window, cx);
@@ -399,7 +399,10 @@ fn main() {
             .detach();
 
             state
+        });
+        cx.spawn(async move |_: &mut gpui_kit::AsyncApp| {
+            open_task.await.expect("打开窗口失败");
         })
-        .expect("开窗失败");
+        .detach();
     });
 }

@@ -8,7 +8,7 @@ Photo Tool 是一个**照片管理与筛选（culling）**应用，用于浏览�
 - `photo-engine` — 文件操作引擎（scanner, ops, exif, thumbnail, convert, folder_db, batch_ops, global_db 跨文件夹鸟种索引, histogram 直方图/剪切, phash 近重复检测 dHash/聚类, template 命名模板, undo 批量撤销日志, removable 可移动设备检测；RAW 解码基于纯 Rust `flashraw 0.7`），**全同步**
 - `photo-recognize` — 物种识别管线（org_det + bird_det 双检测器融合 → **BioCLIP 2 全物种零样本分类 + 可选 BirdTrace 专职鸟类精认** → 名录补充，ONNX Runtime），**全同步**
 - `photo-config` — 配置读写（TOML + SQLite 持久化）
-- `photo-ui` — **GPUI 桌面前端**（gpui-kit 0.12.0：统一 40px 顶栏 + Dock 三栏 + 网格/预览/幻灯片/鸟种名录 + 居中模态弹窗，双区色彩架构：Obsidian Slate / Archival Herbarium 壳体 + 严格零彩度画布背景 + 默认林苔 `#4e7a5b` 自然强调色，全界面 0.5px 发丝线），2026-09 起是唯一前端（原 Tauri v2 + Vue 3 版 `crates/photo-tauri` 已删除）
+- `photo-ui` — **GPUI 桌面前端**（gpui-kit 0.13.0：统一 40px 顶栏 + Dock 三栏 + 网格/预览/幻灯片/鸟种名录 + 居中模态弹窗，双区色彩架构：Obsidian Slate / Archival Herbarium 壳体 + 严格零彩度画布背景 + 默认林苔 `#4e7a5b` 自然强调色，全界面 0.5px 发丝线），2026-09 起是唯一前端（原 Tauri v2 + Vue 3 版 `crates/photo-tauri` 已删除）
 
 核心工作流：**目录扫描（单层/递归可配）→ 浏览/标记/筛选 → 物种识别（单张/批量，BioCLIP 全物种）→ 文件操作（删除/移动/复制/重命名，可撤销）→ 格式转换/导出预设**；另含 **全局物种统计、幻灯片**。历史迁移（Tauri v2 → GPUI 重写）见 git 历史与 `docs/gui-design-manual.md`（GPUI 版设计手册）。
 

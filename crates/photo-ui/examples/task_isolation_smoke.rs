@@ -32,7 +32,7 @@ fn main() {
         .run(move |cx| {
             gpui_kit::component::init(cx);
             photo_ui::theme::apply(None, false, None, None, cx);
-            cx.open_window(WindowOptions::default(), |window, cx| {
+            let open_task = cx.open_window(WindowOptions::default(), move |window, cx| {
                 let state = cx.new(|cx| AppState::build(window, cx));
                 state.update(cx, |s, _| s.global_db = None);
                 let task = state.clone();
@@ -175,7 +175,10 @@ fn main() {
                 })
                 .detach();
                 cx.new(|cx| gpui_kit::component::Root::new(state, window, cx))
+            });
+            cx.spawn(async move |_: &mut gpui_kit::AsyncApp| {
+                open_task.await.expect("打开窗口失败");
             })
-            .unwrap();
+            .detach();
         });
 }

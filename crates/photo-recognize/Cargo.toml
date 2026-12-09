@@ -23,6 +23,9 @@ specta = { workspace = true, optional = true }
 [features]
 specta = ["dep:specta"]
 
+[target.'cfg(target_os = "windows")'.dependencies]
+ort = { workspace = true, features = ["directml"] }
+
 [dev-dependencies]
 tempfile = { workspace = true }
-sha2 = "0.10"
+sha2 = "0.11"

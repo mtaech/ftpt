@@ -55,7 +55,11 @@ fn main() {
     let model = models_dir.join("org_det.onnx");
 
     let img = image::open(&image_path).expect("图片解码失败");
-    let mut session = ort::session::Session::builder()
+    let env = ort::init()
+        .with_name("debug_org_det")
+        .build()
+        .expect("ORT 环境初始化失败");
+    let mut session = ort::session::Session::builder(&env)
         .unwrap()
         .commit_from_file(&model)
         .expect("org_det.onnx 加载失败");

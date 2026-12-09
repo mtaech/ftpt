@@ -1021,7 +1021,10 @@ mod tests {
             eprintln!("SKIP: 缺少 BioCLIP 资产");
             return;
         }
-        let session = Session::builder().unwrap().commit_from_file(&model).unwrap();
+        let session = Session::builder(crate::ort_environment().unwrap())
+            .unwrap()
+            .commit_from_file(&model)
+            .unwrap();
         let assets = BioClipAssets::load(&taxon_dir).unwrap();
         let mut clf = BioClipClassifier::new(session, assets);
 
