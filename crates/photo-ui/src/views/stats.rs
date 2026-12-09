@@ -43,6 +43,9 @@ pub fn render_stats_view(
     window: &mut Window,
     cx: &mut Context<AppState>,
 ) -> impl IntoElement + use<> {
+    // 离开图库/预览进入名录后，切回图库或预览时强制重新定位到当前主选中照片
+    state.grid_synced.set(None);
+    state.filmstrip_synced.set(None);
     let viewport_w = f32::from(window.viewport_size().width);
     let compact = viewport_w < 1480.0;
     let left_w = if compact { px(260.) } else { px(320.) };

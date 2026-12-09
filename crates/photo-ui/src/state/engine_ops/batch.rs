@@ -910,13 +910,13 @@ mod tests {
         assert_eq!(removed, 1);
         assert_eq!(items[0].keywords, vec!["飞版"]);
 
-        // 读回 FolderDb 验证持久化一致
+        // 读回 FolderDb 验证持久化一致（keywords 统一相对路径键）
         let persisted = db.all_keywords().expect("读 keywords 表");
         assert_eq!(
-            persisted.get(&items[0].primary_path).map(Vec::as_slice),
+            persisted.get("a.jpg").map(Vec::as_slice),
             Some(&["飞版".to_string()][..])
         );
-        let b_kws = persisted.get(&items[1].primary_path).unwrap();
+        let b_kws = persisted.get("b.jpg").unwrap();
         assert_eq!(b_kws.len(), 3);
         assert!(b_kws.contains(&"飞版".to_string()));
         assert!(b_kws.contains(&"水倒影".to_string()));

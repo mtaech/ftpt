@@ -29,6 +29,11 @@ pub struct ThumbnailCache {
     cache_dir: PathBuf,
 }
 
+/// 集中式缩略图缓存默认容量上限（2 GiB），由后台 LRU 自动修剪维持。
+pub const DEFAULT_THUMB_CACHE_MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+/// 集中式缩略图缓存默认过期天数（30 天）。
+pub const DEFAULT_THUMB_CACHE_MAX_AGE_DAYS: u64 = 30;
+
 /// 缩略图缓存目录裁剪统计。
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct PruneStats {
@@ -157,6 +162,9 @@ pub fn prune_cache_dir(
 fn write_cache_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQ: AtomicU64 = AtomicU64::new(0);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("cache");
     let tmp = path.with_file_name(format!(
         ".{name}.{}.{}.tmp",
@@ -186,6 +194,48 @@ fn ensure_non_empty(path: &Path, known_size: Option<u64>) -> Result<(), Thumbnai
         return Err(ThumbnailError::EmptyFile);
     }
     Ok(())
+}
+
+/// 跨平台、跨 Rust 版本 100% 确定性的 FNV-1a 128-bit 折叠哈希器（零外部依赖）。
+/// 用于生成磁盘缩略图缓存键，替代不保证跨 rustc 版本稳定的 `DefaultHasher`。
+struct StableHasher(u128);
+
+impl StableHasher {
+    const OFFSET_BASIS: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
+    const PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013b;
+
+    fn new() -> Self {
+        Self(Self::OFFSET_BASIS)
+    }
+
+    fn write_bytes(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 ^= u128::from(b);
+            self.0 = self.0.wrapping_mul(Self::PRIME);
+        }
+    }
+
+    fn write_u8(&mut self, v: u8) {
+        self.write_bytes(&[v]);
+    }
+
+    fn write_u32(&mut self, v: u32) {
+        self.write_bytes(&v.to_le_bytes());
+    }
+
+    fn write_u64(&mut self, v: u64) {
+        self.write_bytes(&v.to_le_bytes());
+    }
+
+    fn write_str(&mut self, s: &str) {
+        // 写入长度前缀防止相邻字符串边界拼接碰撞（如 "ab"+"c" vs "a"+"bc"）
+        self.write_u64(s.len() as u64);
+        self.write_bytes(s.as_bytes());
+    }
+
+    fn finish64(self) -> u64 {
+        ((self.0 >> 64) as u64) ^ (self.0 as u64)
+    }
 }
 
 impl ThumbnailCache {
@@ -347,20 +397,27 @@ impl ThumbnailCache {
         Ok(bytes)
     }
 
-    /// 缓存键（`{:016x}.jpg`）：供 phash 近重复检测按同键直接读磁盘缓存（零解码）
+    /// 缓存键（`{:016x}.jpg`）：供 phash 近重复检测按同键直接读磁盘缓存（零解码）。
+    ///
+    /// 使用跨平台、跨 Rust 版本 100% 确定性的 FNV-1a 128-bit 折叠哈希替代 `DefaultHasher`
+    /// （`DefaultHasher` 不保证跨 rustc 版本输出一致），路径分隔符统一归一化为 `/`。
     pub fn cache_key(&self, source: &SourceFile, size: u32, variant: &str) -> String {
-        use std::hash::{Hash, Hasher};
-        // 缓存格式版本：解码逻辑变更（如切换至 FlashRaw Tone::Standard 机内口径与精确裁剪）时递增，旧缓存自动失效
-        const CACHE_VERSION: u8 = 6;
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        CACHE_VERSION.hash(&mut hasher);
-        // 变体：std（half_size 母版/常规图）与 full（全尺寸母版）分开，键互不冲突
-        variant.hash(&mut hasher);
-        source.path.to_string_lossy().hash(&mut hasher);
-        size.hash(&mut hasher);
-        // 文件大小参与键：同名文件被覆盖（重拍导回）时旧缓存自动失效
-        source.file_size.hash(&mut hasher);
-        format!("{:016x}.jpg", hasher.finish())
+        // 缓存格式版本：哈希算法切换至确定性稳定哈希（v7），旧缓存自动失效
+        const CACHE_VERSION: u8 = 7;
+        let path_norm = source.path.to_string_lossy().replace('\\', "/");
+        let mut h = StableHasher::new();
+        h.write_u8(CACHE_VERSION);
+        h.write_str(variant);
+        h.write_str(&path_norm);
+        h.write_u32(size);
+        match source.file_size {
+            Some(sz) => {
+                h.write_u8(1);
+                h.write_u64(sz);
+            }
+            None => h.write_u8(0),
+        }
+        format!("{:016x}.jpg", h.finish64())
     }
 
     /// 常规图片格式：JPEG 走 DCT 降采样快路径，其余全解码
@@ -1930,5 +1987,25 @@ mod tests {
                 .unwrap()
         );
         assert!(!empty_dst_dir.exists());
+    }
+
+    #[test]
+    fn test_stable_cache_key_deterministic_and_separator_invariant() {
+        let cache = ThumbnailCache::lazy(PathBuf::from("/unused"));
+        let unix = SourceFile {
+            path: PathBuf::from("photos/2026/a.jpg"),
+            format: ImageFormat::Jpeg,
+            file_size: Some(12345),
+        };
+        let win_sep = SourceFile {
+            path: PathBuf::from("photos\\2026\\a.jpg"),
+            format: ImageFormat::Jpeg,
+            file_size: Some(12345),
+        };
+        let k1 = cache.cache_key(&unix, 440, "std");
+        let k2 = cache.cache_key(&win_sep, 440, "std");
+        assert_eq!(k1, k2, "路径分隔符归一化后缓存键必须一致");
+        assert_eq!(k1.len(), 20, "缓存键应保持 16 位十六进制 + .jpg");
+        assert!(k1.ends_with(".jpg"));
     }
 }

@@ -672,10 +672,11 @@ mod platform {
         let (available_bytes, total_bytes) = disk_space_info(root_path)
             .map(|(a, t)| (Some(a), Some(t)))
             .unwrap_or((None, None));
+        let dcim_path = find_dcim_path(root_path);
         DriveInfo {
             path: path_str,
             label,
-            dcim_path: find_dcim_path(root_path),
+            dcim_path,
             volume_id,
             is_read_only,
             total_bytes,

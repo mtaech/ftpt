@@ -34,7 +34,10 @@ pub const DISPLAY_NAME: &str = "Photo Tool";
 pub const MIME_TYPES: &str = "image/jpeg;image/png;image/tiff;image/webp;image/x-dcraw;image/x-nikon-nef;image/x-canon-cr2;image/x-sony-arw;image/x-adobe-dng;image/x-fuji-raf;image/x-panasonic-rw2;";
 
 /// 持久化安装到用户 hicolor 主题的标准 PNG 尺寸目录
-const HICOLOR_PNG_SIZES: &[&str] = &["48x48", "128x128", "256x256", "512x512"];
+const HICOLOR_PNG_SIZES: &[&str] = &[
+    "16x16", "24x24", "32x32", "48x48", "64x64", "96x96", "128x128", "192x192", "256x256",
+    "512x512",
+];
 /// 仅有单张 PNG 源图标时，至少落盘这两个常用高分尺寸（兼容 KDE Plasma / GNOME 高分屏）
 const FALLBACK_PNG_SIZES: &[&str] = &["256x256", "512x512"];
 

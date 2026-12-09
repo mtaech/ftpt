@@ -314,8 +314,16 @@ impl AppState {
             KeyBinding::new("ctrl-a", SelectAll, Some("PhotoBrowser")),
             KeyBinding::new("ctrl-d", DeselectAll, Some("PhotoBrowser")),
             KeyBinding::new("ctrl-z", Undo, Some("PhotoBrowser")),
-            // 剪贴板：复制当前照片（文本框内的 Ctrl+C 由 Input 自己处理，优先于本绑定）
+            // 剪贴板：复制当前照片 / 粘贴图片快速识图（文本框内的 Ctrl+C / Ctrl+V 由 Input 自己处理，优先于本绑定）
             KeyBinding::new("ctrl-c", CopyImage, Some("PhotoBrowser")),
+            KeyBinding::new("ctrl-v", PasteQuickIdentify, Some("PhotoBrowser")),
+            KeyBinding::new("ctrl-v", PasteQuickIdentify, Some("QuickIdentifyDialog")),
+            KeyBinding::new("ctrl-o", QuickIdentifyPickFile, Some("QuickIdentifyDialog")),
+            KeyBinding::new("v", QuickIdentifyToggleBbox, Some("QuickIdentifyDialog")),
+            KeyBinding::new("=", QuickIdentifyZoomIn, Some("QuickIdentifyDialog")),
+            KeyBinding::new("-", QuickIdentifyZoomOut, Some("QuickIdentifyDialog")),
+            KeyBinding::new("0", QuickIdentifyZoomReset, Some("QuickIdentifyDialog")),
+            KeyBinding::new("z", QuickIdentifyCenterSubject, Some("QuickIdentifyDialog")),
             KeyBinding::new("ctrl-[", ToggleLeftPanel, Some("PhotoBrowser")),
             KeyBinding::new("ctrl-]", ToggleRightPanel, Some("PhotoBrowser")),
             KeyBinding::new("f5", Rescan, Some("PhotoBrowser")),
@@ -498,18 +506,26 @@ impl Render for AppState {
             .when_some(self.focus_handle.clone(), |this, handle| {
                 this.track_focus(&handle)
             })
-            // 外部文件/目录拖放：直接拉起导入工作区（或在导入窗空闲时切换来源）
+            // 外部文件/目录拖放：快速识图弹窗打开时走识图，否则拉起导入工作区
             .on_drop::<gpui_kit::ExternalPaths>(cx.listener(
-                |_this, paths: &gpui_kit::ExternalPaths, window, cx| {
+                |this, paths: &gpui_kit::ExternalPaths, window, cx| {
                     let dropped = paths.paths().to_vec();
                     if dropped.is_empty() {
                         return;
                     }
                     let entity = cx.entity().clone();
+                    let in_quick_identify =
+                        this.active_dialog == Some(ActiveDialog::QuickIdentify);
                     window.defer(cx, move |window, cx| {
-                        crate::state::engine_ops::handle_external_drop(
-                            entity, dropped, window, cx,
-                        );
+                        if in_quick_identify {
+                            crate::state::engine_ops::handle_quick_identify_drop(
+                                entity, dropped, window, cx,
+                            );
+                        } else {
+                            crate::state::engine_ops::handle_external_drop(
+                                entity, dropped, window, cx,
+                            );
+                        }
                     });
                 },
             ))
@@ -1265,6 +1281,18 @@ impl Render for AppState {
                 let entity = cx.entity();
                 window.defer(cx, move |window, cx| crate::state::engine_ops::open_import(entity, window, cx));
             }))
+            .on_action(cx.listener(|_this, _: &OpenQuickIdentify, window, cx| {
+                let entity = cx.entity();
+                window.defer(cx, move |window, cx| {
+                    crate::state::engine_ops::open_quick_identify(entity, window, cx);
+                });
+            }))
+            .on_action(cx.listener(|_this, _: &PasteQuickIdentify, window, cx| {
+                let entity = cx.entity();
+                window.defer(cx, move |window, cx| {
+                    crate::state::engine_ops::paste_quick_identify(entity, window, cx, true);
+                });
+            }))
             .on_action(cx.listener(|_this, _: &OpenDirectory, window, cx| {
                 // 目录对话框统一走 folder_picker：Linux 上 rfd 的 portal 后端在 GPUI
                 // executor 上会**静默卡死**（请求根本到不了 portal，也不走 rfd 自带的兜底），
@@ -1330,6 +1358,13 @@ impl Render for AppState {
                 this.child(match dialog {
                     ActiveDialog::Import => {
                         if let Some(session) = self.import_session.clone() {
+                            session.into_any_element()
+                        } else {
+                            div().into_any_element()
+                        }
+                    }
+                    ActiveDialog::QuickIdentify => {
+                        if let Some(session) = self.quick_identify_session.clone() {
                             session.into_any_element()
                         } else {
                             div().into_any_element()

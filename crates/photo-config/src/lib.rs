@@ -584,6 +584,17 @@ pub fn config_dir() -> Result<PathBuf, std::io::Error> {
     )
 }
 
+/// 集中式缩略图与预览母版缓存目录（默认 `<config_dir>/thumbs`）：
+/// - 优先级：`PHOTO_CACHE_DIR` → `<config_dir>/thumbs`（天然继承 `XDG_CONFIG_HOME` 隔离，
+///   无头冒烟与单测不会污染用户真实缓存）；
+/// - 照片目录仅保留轻量的真相库 `.pt/data.db`，可再生缩略图与大体积 RAW 母版集中落盘并受 LRU 容量上限管控。
+pub fn thumb_cache_dir() -> Result<PathBuf, std::io::Error> {
+    if let Some(dir) = std::env::var_os("PHOTO_CACHE_DIR").filter(|d| !d.is_empty()) {
+        return Ok(PathBuf::from(dir));
+    }
+    Ok(config_dir()?.join("thumbs"))
+}
+
 /// `config_dir` 的纯逻辑：环境变量与 home 由调用方传入，便于单测（不动进程全局 env）。
 fn config_dir_from(
     override_dir: Option<std::ffi::OsString>,

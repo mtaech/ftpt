@@ -50,6 +50,8 @@ pub fn render_photo_grid(
     window: &mut Window,
     cx: &mut Context<AppState>,
 ) -> impl IntoElement + use<> {
+    // 离开预览态回到图库后，下次切回预览时强制重新同步胶片条位置
+    state.filmstrip_synced.set(None);
     // ── 1. 空态：尚未打开目录 ──
     if state.current_dir.is_none() {
         return render_empty_state(state, cx).into_any_element();
@@ -78,6 +80,23 @@ fn render_grid_body(
     let cols = state.grid_columns.clamp(2, 5);
     let total_groups = state.stack_groups.len();
     let row_count = total_groups.div_ceil(cols);
+
+    // 名录跳转 / 预览切回图库 / 筛选排序重排后，把主选中照片所在行居中滚入可视区
+    let sync_key = (
+        state.scan_generation,
+        state.pipeline_version,
+        cols,
+        state.primary_selected_index(),
+    );
+    if state.grid_synced.get() != Some(sync_key) {
+        cx.defer_in(window, move |state, _window, cx| {
+            if state.grid_synced.get() == Some(sync_key) {
+                return;
+            }
+            state.sync_grid_to_active(sync_key);
+            cx.notify();
+        });
+    }
 
     let list_vw = f32::from(state.grid_scroll.viewport_bounds().size.width);
     let container_w = state

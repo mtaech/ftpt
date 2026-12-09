@@ -79,6 +79,8 @@ pub fn render_photo_preview(
     window: &mut Window,
     cx: &mut Context<AppState>,
 ) -> impl IntoElement + use<> {
+    // 离开图库态后，下次切回图库时强制重新滚到预览当前照片
+    state.grid_synced.set(None);
     let Some(meta) = state.primary_selected_meta().cloned() else {
         let canvas =
             viewing_canvas_style_for(state.app_config.viewing_background, state.lights_out, cx);

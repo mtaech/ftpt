@@ -18,6 +18,7 @@ use photo_engine::undo::OpJournal;
 use gpui_kit::component::combobox::ComboboxState;
 use gpui_kit::component::dock::{DockArea, DockEvent, DockPlacement};
 use gpui_kit::component::input::{InputEvent, InputState};
+use gpui_kit::component::scroll::ScrollbarHandle as _;
 use gpui_kit::component::slider::{SliderEvent, SliderState};
 use gpui_kit::component::searchable_list::{SearchableListItem, SearchableVec};
 use gpui_kit::component::select::SelectState;
@@ -62,6 +63,7 @@ pub enum ViewMode {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ActiveDialog {
     Import,
+    QuickIdentify,
     Settings,
     Export,
     Duplicates,
@@ -336,13 +338,17 @@ pub struct AppState {
     // ── 右键菜单（§13.4）──
     /// 打开中的右键菜单（None = 未打开）
     pub context_menu: Option<PhotoContextMenu>,
-    /// 胶片条「切图自动定位」的进度：上一次同步过的（扫描世代, 主选中项）。
-pub filmstrip_synced: std::cell::Cell<Option<(u64, Option<usize>)>>,
+    /// 胶片条「切图自动定位」的进度：上一次同步过的（扫描世代, 管线版本, 主选中项）。
+    pub filmstrip_synced: std::cell::Cell<Option<(u64, u64, Option<usize>)>>,
+    /// 图库网格「跳转/切图自动定位」的进度：上一次同步过的（扫描世代, 管线版本, 列数, 主选中项）。
+    pub grid_synced: std::cell::Cell<Option<(u64, u64, usize, Option<usize>)>>,
 
     /// 菜单内容的滚动句柄（超过最大高度时用；键盘移动会 scroll_to_item 跟随）
     pub context_menu_scroll: ScrollHandle,
 
     // ── 派生管线 ──
+    /// 每次 `recompute_pipeline()` 递增，供图库网格 / 胶片条在筛选、排序或 EXIF 重排后重新定位当前选中项。
+    pub pipeline_version: u64,
     pub criteria: FilterCriteria,
     pub sort_by: SortBy,
     pub sort_direction: SortDirection,
@@ -567,6 +573,7 @@ pub filmstrip_synced: std::cell::Cell<Option<(u64, Option<usize>)>>,
     pub status_message: Option<(String, Instant)>,
     pub active_dialog: Option<ActiveDialog>,
     pub import_session: Option<Entity<super::import_session::ImportSession>>,
+    pub quick_identify_session: Option<Entity<super::quick_identify_session::QuickIdentifySession>>,
 
     // ── 历史/收藏目录 ──
     pub favorite_dirs: Vec<PathBuf>,
@@ -1536,7 +1543,25 @@ pub(crate) fn open_global_db_in(dir: &std::path::Path) -> Option<GlobalDb> {
 
 fn open_global_db() -> Option<GlobalDb> {
     match photo_config::config_dir() {
-        Ok(dir) => open_global_db_in(&dir),
+        Ok(dir) => {
+            let db = open_global_db_in(&dir)?;
+            // 后台轻量巡检一次已删除的本地目录与旧版嵌套重复键（离线移动盘自动跳过），不阻塞启动
+            let bg_db = db.clone();
+            std::thread::spawn(move || {
+                match bg_db.prune_missing_entries() {
+                    Ok((folders, rows)) if folders > 0 || rows > 0 => {
+                        tracing::info!(
+                            "global.db 启动巡检：清理 {} 个失效目录、整理 {} 条记录",
+                            folders,
+                            rows
+                        );
+                    }
+                    Ok(_) => {}
+                    Err(e) => tracing::debug!("global.db 启动巡检跳过: {e}"),
+                }
+            });
+            Some(db)
+        }
         Err(e) => {
             tracing::warn!("无法定位全局索引库目录（config_dir 失败）: {e}");
             None
@@ -1597,6 +1622,7 @@ impl AppState {
             context_menu: None,
             context_menu_scroll: ScrollHandle::new(),
 
+            pipeline_version: 0,
             criteria,
             sort_by: SortBy::FileName,
             sort_direction: SortDirection::Ascending,
@@ -1700,6 +1726,7 @@ impl AppState {
             filmstrip_scroll: ScrollHandle::new(),
             filmstrip_item_sizes: std::rc::Rc::new(Vec::new()),
             filmstrip_synced: std::cell::Cell::new(None),
+            grid_synced: std::cell::Cell::new(None),
             dup_scroll: ScrollHandle::new(),
             layout_save_generation: 0,
             _dock_subscription: None,
@@ -1728,6 +1755,7 @@ impl AppState {
             status_message: None,
             active_dialog: None,
             import_session: None,
+            quick_identify_session: None,
 
             favorite_dirs,
             recent_dirs,
@@ -2587,29 +2615,34 @@ impl AppState {
 
     /// 让胶片条滚到主选中那张（用户报「切换到单张的时候底下的滚动条没有同步定位」）。
     ///
-    /// `key` = （扫描世代, 主选中项）——**只在换了图之后做一次**：用户手动拖动胶片条时
-    /// 主选中项没变，就不会被每帧拉回来。视口尺寸要等胶片条布局过一次才有，因此本方法在
-    /// `views::filmstrip` 的 `defer_in` 里调用（那时本帧布局已完成）；视口还没有尺寸就直接放弃
-    /// （下一次渲染会再排一次）。
-    pub fn sync_filmstrip_to_active(&mut self, key: (u64, Option<usize>)) {
+    /// `key` = （扫描世代, 管线版本, 主选中项）——**只在换了图 / 切入预览 / 重排之后做一次**：
+    /// 用户手动拖动胶片条时 key 没变，就不会被每帧拉回来。
+    /// 若本帧胶片条刚挂载、视口或内容尚未完成首次布局测量，**不提前标成已同步**，留待下一帧布局完成后再定位。
+    pub fn sync_filmstrip_to_active(&mut self, key: (u64, u64, Option<usize>)) -> bool {
         if self.filmstrip_synced.get() == Some(key) {
-            return;
+            return false;
         }
-        self.filmstrip_synced.set(Some(key));
 
         let viewport_w = f32::from(self.filmstrip_scroll.bounds().size.width);
         if viewport_w <= 0.0 {
-            return; // 胶片条还没布局过（本帧刚出现）
+            return false; // 胶片条还没布局过（本帧刚出现），等下一帧重试
         }
         let Some(pos) = key
-            .1
+            .2
             .and_then(|idx| self.display_order.iter().position(|&i| i == idx))
         else {
-            return; // 主选中项不在可见序列里（被筛掉 / 列表为空）
+            self.filmstrip_synced.set(Some(key));
+            return false; // 主选中项不在可见序列里（被筛掉 / 列表为空）
         };
 
         let content_w = crate::model::filmstrip::content_width(self.display_order.len());
         let max_offset = f32::from(self.filmstrip_scroll.max_offset().x).max(0.0);
+        if content_w > viewport_w + 1.0 && max_offset <= 0.0 {
+            // 列表内容尚未完成首次测量，不能用 max_offset=0 把目标钳位回 0
+            return false;
+        }
+
+        self.filmstrip_synced.set(Some(key));
         // 内容坐标口径：视口左缘 = −offset.x（gpui 的 offset 往右滚为负）
         let current = -f32::from(self.filmstrip_scroll.offset().x);
         let Some(target) = crate::model::filmstrip::ensure_visible_offset(
@@ -2619,13 +2652,44 @@ impl AppState {
             crate::model::filmstrip::item_left(pos),
             crate::model::filmstrip::THUMB_W,
         ) else {
-            return; // 已经在可视区里 → 不动
+            return false; // 已经在可视区里 → 不动
         };
         tracing::debug!("胶片条定位：pos={pos} {current:.0} → {target:.0}（内容宽 {content_w:.0}）");
         self.filmstrip_scroll.set_offset(gpui_kit::point(
             gpui_kit::px(-target),
             self.filmstrip_scroll.offset().y,
         ));
+        true
+    }
+
+    /// 让图库网格滚到主选中照片所在的堆叠组行（名录跳转 / 预览切回图库 / 筛选排序重排后自动居中定位）。
+    ///
+    /// `key` = （扫描世代, 管线版本, 列数, 主选中项）；未完成首次布局时不提前标记已同步。
+    pub fn sync_grid_to_active(&mut self, key: (u64, u64, usize, Option<usize>)) -> bool {
+        if self.grid_synced.get() == Some(key) {
+            return false;
+        }
+        let viewport_h = f32::from(self.grid_scroll.viewport_bounds().size.height);
+        if viewport_h <= 0.0 {
+            return false; // 网格视口尚未完成首次布局，等下一帧重试
+        }
+        let (_, _, cols, active_idx) = key;
+        let cols = cols.max(1);
+        let Some(group_idx) = active_idx.and_then(|idx| {
+            self.stack_groups
+                .iter()
+                .position(|g| g.active == idx || g.members.contains(&idx))
+        }) else {
+            self.grid_synced.set(Some(key));
+            return false;
+        };
+
+        self.grid_synced.set(Some(key));
+        let row = group_idx / cols;
+        tracing::debug!("图库网格定位：group={group_idx} row={row} cols={cols}");
+        self.grid_scroll
+            .scroll_to_item(row, gpui_kit::ScrollStrategy::Center);
+        true
     }
 
     // ── 预览缩放（§9.6）──
@@ -2936,6 +3000,7 @@ impl AppState {
 
     /// 重算派生管线（§3.2 顺序不可换）
     pub fn recompute_pipeline(&mut self) {
+        self.pipeline_version = self.pipeline_version.wrapping_add(1);
         self.last_thumb_viewport_key.set((0, 0, 0, 0));
         self.criteria.review_threshold = self.app_config.recognition_review_threshold;
         self.criteria.review_gap_threshold = self.app_config.recognition_review_gap_threshold;
@@ -3415,8 +3480,10 @@ impl AppState {
         }
         // 2. 弹窗打开 -> 关弹窗
         if let Some(dialog) = &self.active_dialog {
-            // 导入窗口自行处理 Esc（执行中取消、确认态返回），不允许外层强制销毁。
-            if *dialog == ActiveDialog::Import { return true; }
+            // 导入与快速识图窗口自行处理 Esc（如先退出手动框选再关闭），不允许外层强制销毁。
+            if *dialog == ActiveDialog::Import || *dialog == ActiveDialog::QuickIdentify {
+                return true;
+            }
             // 重复检测进行中：关窗要顺手取消——否则弹窗没了，用户再没有取消入口，
             // 而检测结果本身也不该在用户离场后继续落库（取消 = 不落库）
             if *dialog == ActiveDialog::Duplicates && self.is_detecting_duplicates {
@@ -4302,5 +4369,22 @@ mod tests {
         assert!(state.handle_escape());
         assert_eq!(state.lights_out, LightsOutMode::Off);
         assert_eq!(state.view_mode, ViewMode::Slideshow);
+    }
+
+    #[test]
+    fn test_scroll_sync_does_not_mark_done_before_layout_and_bumps_on_recompute() {
+        let mut state = AppState::new();
+        let v0 = state.pipeline_version;
+        state.recompute_pipeline();
+        assert_eq!(state.pipeline_version, v0 + 1);
+
+        // 未布局前 viewport 宽高为 0：不能提前把 synced 标为已完成，否则首帧后会彻底丢定位
+        let fkey = (state.scan_generation, state.pipeline_version, Some(0));
+        assert!(!state.sync_filmstrip_to_active(fkey));
+        assert_eq!(state.filmstrip_synced.get(), None);
+
+        let gkey = (state.scan_generation, state.pipeline_version, 4, Some(0));
+        assert!(!state.sync_grid_to_active(gkey));
+        assert_eq!(state.grid_synced.get(), None);
     }
 }

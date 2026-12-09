@@ -23,8 +23,8 @@ use gpui_kit::{
 use photo_config::{StackMode, Theme as ConfigTheme, ViewingBackground};
 
 use crate::actions::{
-    OpenImport, OpenSettings, RecognizeAllUnrecognized, Rescan, Stats, ToggleLeftPanel,
-    ToggleLightsOut, ToggleRightPanel,
+    OpenImport, OpenQuickIdentify, OpenSettings, RecognizeAllUnrecognized, Rescan, Stats,
+    ToggleLeftPanel, ToggleLightsOut, ToggleRightPanel,
 };
 use crate::state::engine_ops::{defer_entity_action, start_scan};
 use crate::state::{AppState, ViewMode};
@@ -357,6 +357,17 @@ pub fn render_header(
                     )
                 })
                 .child(recognize_btn)
+                .child(
+                    Button::new("open-quick-identify")
+                        .ghost()
+                        .small()
+                        .icon(IconName::Scan)
+                        .label("识图")
+                        .tooltip("快速识图：粘贴或选择单张图片临时识别（主界面直接 Ctrl+V）")
+                        .on_click(|_, window, cx| {
+                            window.dispatch_action(Box::new(OpenQuickIdentify), cx);
+                        }),
+                )
                 .child(
                     Button::new("open-import")
                         .ghost()

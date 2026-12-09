@@ -2,6 +2,7 @@
 
 pub mod app_state;
 pub mod import_session;
+pub mod quick_identify_session;
 mod browse;
 pub mod engine_ops;
 pub mod clipboard_file;

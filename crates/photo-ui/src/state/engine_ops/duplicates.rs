@@ -53,17 +53,11 @@ pub fn start_duplicates(state_entity: Entity<AppState>, cx: &mut App) {
         return;
     };
 
-    // 零写卡护栏：优先复用当前 ImageManager 的缓存目录；若未初始化且目录在可移动设备上，
-    // 重定向到本地配置目录 `import-thumbs`，绝不在存储卡上建 `.pt/thumbs`。
+    // 统一复用当前 ImageManager 的集中缓存目录；未初始化时回退至集中缩略图缓存（绝不在照片目录或存储卡建 `.pt/thumbs`）。
     let cache = thumb_cache.unwrap_or_else(|| {
-        if photo_engine::removable::drive_of_path(&dir).is_some() {
-            let fallback = photo_config::config_dir()
-                .map(|d| d.join("import-thumbs"))
-                .unwrap_or_else(|_| std::env::temp_dir().join("pt-import-thumbs"));
-            photo_engine::thumbnail::ThumbnailCache::new(fallback)
-        } else {
-            photo_engine::thumbnail::ThumbnailCache::new(dir.join(".pt").join("thumbs"))
-        }
+        let fallback = photo_config::thumb_cache_dir()
+            .unwrap_or_else(|_| std::env::temp_dir().join("pt-thumbs"));
+        photo_engine::thumbnail::ThumbnailCache::new(fallback)
     });
     let progress = Arc::new(AtomicU32::new(0));
     let progress_bg = progress.clone();

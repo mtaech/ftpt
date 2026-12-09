@@ -30,7 +30,7 @@ use super::super::import_session::{
 use super::super::{ActiveDialog, AppState};
 use super::scan::start_scan;
 
-/// 兼容无参入口：默认智能优先已挂载存储卡 DCIM，否则回退主工作区当前目录。
+/// 兼容无参入口：默认不自动选中任何目录，等用户主动选择来源后再扫描展示图片。
 pub fn open_import(parent: Entity<AppState>, window: &mut Window, cx: &mut App) {
     open_import_from(parent, None, None, window, cx);
 }
@@ -57,14 +57,9 @@ pub fn open_import_from(
         }
     }
 
-    // 决定默认源优先级：显式传入 > 首个已挂载存储卡 DCIM（或卡根） > 主工作区 current_dir
-    let default_source = initial_source.or_else(|| {
-        let app = parent.read(cx);
-        app.removable_drives
-            .first()
-            .map(|d| d.dcim_path.clone().unwrap_or_else(|| PathBuf::from(&d.path)))
-            .or_else(|| app.current_dir.clone())
-    });
+    // 仅当调用方显式指定来源（外部拖放 / 左栏设备行导入 / 可移动卡动作栏导入）时自动扫描；
+    // 顶栏「导入」/ Ctrl+Shift+I 打开时保持未选来源空态，让用户先选择目录再展示图片。
+    let default_source = initial_source;
 
     let session = cx.new(|cx| ImportSession::new(parent.clone(), window, cx));
     let grid_focus = session.read(cx).grid_focus.clone();

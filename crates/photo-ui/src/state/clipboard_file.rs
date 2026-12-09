@@ -20,10 +20,15 @@
 //!    中同时声明 `image/png`——仅当只支持 PNG 的粘贴端真正请求 `image/png` 时才惰性转码
 //!    一次（并应用 EXIF Orientation 旋正）且缓存，复制瞬间零额外耗时。
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+use gpui_kit::ClipboardEntry;
 use photo_domain::ImageFormat;
+
+use crate::model::quick_identify::{
+    is_viewable_image_path, parse_clipboard_image_path, parse_uri_list_paths,
+};
 
 /// `text/uri-list`（freedesktop 的文件列表 MIME）
 pub const URI_LIST_MIME: &str = "text/uri-list";
@@ -631,6 +636,179 @@ mod platform {
     }
 }
 
+/// 前台在 UI 线程读取到的 GPUI 剪贴板快照（供后台线程解析与兜底）。
+#[derive(Debug, Clone, Default)]
+pub struct GpuiClipboardSnapshot {
+    pub image_bytes: Option<Vec<u8>>,
+    pub paths: Vec<PathBuf>,
+    pub text: Option<String>,
+}
+
+/// 在 UI 线程抓取一次 GPUI 剪贴板条目快照（不会阻塞后台 IO）。
+pub fn snapshot_gpui_clipboard(cx: &gpui_kit::App) -> GpuiClipboardSnapshot {
+    let Some(item) = cx.read_from_clipboard() else {
+        return GpuiClipboardSnapshot::default();
+    };
+    let mut snapshot = GpuiClipboardSnapshot {
+        text: item.text(),
+        ..Default::default()
+    };
+    for entry in item.entries() {
+        match entry {
+            ClipboardEntry::Image(img) if snapshot.image_bytes.is_none() => {
+                if !img.bytes.is_empty() {
+                    snapshot.image_bytes = Some(img.bytes.clone());
+                }
+            }
+            ClipboardEntry::ExternalPaths(ext) => {
+                snapshot.paths.extend(ext.paths().iter().cloned());
+            }
+            _ => {}
+        }
+    }
+    snapshot
+}
+
+/// 从系统剪贴板读取到的图片载荷。
+#[derive(Debug, Clone)]
+pub enum ClipboardImagePayload {
+    /// 编码后的图片字节（PNG / JPEG / WebP 等）
+    EncodedBytes(Vec<u8>),
+    /// 解码后的 RGBA8 像素数据（`arboard::get_image()`）
+    Rgba {
+        width: u32,
+        height: u32,
+        bytes: Vec<u8>,
+    },
+    /// 剪贴板携带的本地可读图片文件路径
+    FilePath(PathBuf),
+}
+
+const WAYLAND_READ_IMAGE_MIMES: [&str; 6] = [
+    "image/png",
+    "image/jpeg",
+    "image/webp",
+    "image/bmp",
+    "image/tiff",
+    "image/gif",
+];
+
+/// 从系统剪贴板读取图片或本地图片文件（应在后台线程调用）：
+/// 1. Linux Wayland（`WAYLAND_DISPLAY` 非空）优先走 `wl-clipboard-rs` 多 MIME + `text/uri-list`；
+/// 2. GPUI 快照兜底（覆盖 GNOME Mutter Wayland 无 `data-control` 及 X11 多格式）；
+/// 3. 临时 `arboard::Clipboard` 跨平台兜底（Windows / macOS / X11 / Xwayland）；
+/// 4. GPUI 快照文本路径兜底。
+pub fn read_clipboard_image(snapshot: GpuiClipboardSnapshot) -> Result<ClipboardImagePayload, String> {
+    read_clipboard_image_with_system(snapshot, true)
+}
+
+fn read_clipboard_image_with_system(
+    snapshot: GpuiClipboardSnapshot,
+    use_system_backends: bool,
+) -> Result<ClipboardImagePayload, String> {
+    #[cfg(all(
+        unix,
+        not(any(target_os = "macos", target_os = "android", target_os = "emscripten"))
+    ))]
+    if use_system_backends
+        && std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
+        && let Some(payload) = read_wayland_clipboard_image()
+    {
+        return Ok(payload);
+    }
+
+    if let Some(bytes) = snapshot.image_bytes.filter(|b| !b.is_empty()) {
+        return Ok(ClipboardImagePayload::EncodedBytes(bytes));
+    }
+    if let Some(path) = first_existing_viewable_file(&snapshot.paths) {
+        return Ok(ClipboardImagePayload::FilePath(path));
+    }
+
+    if use_system_backends && let Some(payload) = read_arboard_clipboard_image() {
+        return Ok(payload);
+    }
+
+    if let Some(text) = snapshot.text.as_deref()
+        && let Some(path) = parse_clipboard_image_path(text)
+        && path.is_file()
+    {
+        return Ok(ClipboardImagePayload::FilePath(path));
+    }
+
+    Err("剪贴板中没有图片或本地图片文件".to_string())
+}
+
+fn first_existing_viewable_file(paths: &[PathBuf]) -> Option<PathBuf> {
+    paths
+        .iter()
+        .find(|p| p.is_file() && is_viewable_image_path(p))
+        .cloned()
+}
+
+fn read_arboard_clipboard_image() -> Option<ClipboardImagePayload> {
+    // 刻意创建临时实例而不借用 CLIPBOARD_OWNER，避免与写侧后台服务或锁竞争
+    let mut clipboard = arboard::Clipboard::new().ok()?;
+    if let Ok(img) = clipboard.get_image()
+        && img.width > 0
+        && img.height > 0
+        && !img.bytes.is_empty()
+    {
+        return Some(ClipboardImagePayload::Rgba {
+            width: img.width as u32,
+            height: img.height as u32,
+            bytes: img.bytes.into_owned(),
+        });
+    }
+    if let Ok(files) = clipboard.get().file_list()
+        && let Some(path) = first_existing_viewable_file(&files)
+    {
+        return Some(ClipboardImagePayload::FilePath(path));
+    }
+    if let Ok(text) = clipboard.get_text()
+        && let Some(path) = parse_clipboard_image_path(&text)
+        && path.is_file()
+    {
+        return Some(ClipboardImagePayload::FilePath(path));
+    }
+    None
+}
+
+#[cfg(all(
+    unix,
+    not(any(target_os = "macos", target_os = "android", target_os = "emscripten"))
+))]
+fn read_wayland_clipboard_image() -> Option<ClipboardImagePayload> {
+    use std::io::Read as _;
+    use wl_clipboard_rs::paste::{ClipboardType, MimeType, Seat, get_contents};
+
+    for mime in WAYLAND_READ_IMAGE_MIMES {
+        if let Ok((mut reader, _)) =
+            get_contents(ClipboardType::Regular, Seat::Unspecified, MimeType::Specific(mime))
+        {
+            let mut bytes = Vec::new();
+            if reader.read_to_end(&mut bytes).is_ok() && !bytes.is_empty() {
+                return Some(ClipboardImagePayload::EncodedBytes(bytes));
+            }
+        }
+    }
+
+    if let Ok((mut reader, _)) = get_contents(
+        ClipboardType::Regular,
+        Seat::Unspecified,
+        MimeType::Specific(URI_LIST_MIME),
+    ) {
+        let mut raw = Vec::new();
+        if reader.read_to_end(&mut raw).is_ok() && !raw.is_empty() {
+            let paths = parse_uri_list_paths(&raw);
+            if let Some(path) = first_existing_viewable_file(&paths) {
+                return Some(ClipboardImagePayload::FilePath(path));
+            }
+        }
+    }
+
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -681,5 +859,35 @@ mod tests {
     fn test_copy_image_bytes_rejects_empty_slice() {
         let err = copy_image_bytes(Vec::new(), "image/jpeg").unwrap_err();
         assert!(err.contains("为空"));
+    }
+
+    #[test]
+    fn test_read_clipboard_image_prefers_snapshot_bytes_and_parses_paths() {
+        let snap = GpuiClipboardSnapshot {
+            image_bytes: Some(vec![1, 2, 3, 4]),
+            paths: Vec::new(),
+            text: None,
+        };
+        match read_clipboard_image_with_system(snap, false).expect("快照字节应命中") {
+            ClipboardImagePayload::EncodedBytes(b) => assert_eq!(b, vec![1, 2, 3, 4]),
+            other => panic!("unexpected payload: {other:?}"),
+        }
+
+        let dir = std::env::temp_dir().join(format!("ftpt-clip-read-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let img_path = dir.join("中文 鸟图.jpg");
+        std::fs::write(&img_path, b"fake-jpeg").unwrap();
+
+        let snap_uri = GpuiClipboardSnapshot {
+            image_bytes: None,
+            paths: Vec::new(),
+            text: Some(uri_list(&img_path)),
+        };
+        match read_clipboard_image_with_system(snap_uri, false).expect("快照 URI 文本应命中") {
+            ClipboardImagePayload::FilePath(p) => assert_eq!(p, img_path),
+            other => panic!("unexpected payload: {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

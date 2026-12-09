@@ -372,6 +372,21 @@ fn group_key_of(path: &Path) -> Option<(PathBuf, String)> {
     Some((parent, stem))
 }
 
+/// 扫描文件入列时的默认勾选策略：无预选清单时不自动勾选（由用户手动挑图），有预选清单时仅勾命中项，软链接永不勾选。
+pub(crate) fn should_select_scanned_file(
+    is_symlink: bool,
+    path: &Path,
+    preselect: Option<&HashSet<PathBuf>>,
+) -> bool {
+    if is_symlink {
+        false
+    } else if let Some(pre) = preselect {
+        pre.contains(path)
+    } else {
+        false
+    }
+}
+
 #[non_exhaustive]
 pub struct ImportSession {
     pub parent: WeakEntity<AppState>,
@@ -638,6 +653,7 @@ impl ImportSession {
             pair_raw_and_xmp: self.pair_raw_and_xmp,
             ledger_path: config_dir.as_ref().map(|d| d.join("import_ledger.db")),
             import_thumb_cache_dir: config_dir.map(|d| d.join("import-thumbs")),
+            dest_thumb_cache_dir: photo_config::thumb_cache_dir().ok(),
             thumb_size: crate::image::THUMB_SIZE_GRID,
         }
     }
@@ -785,6 +801,12 @@ impl ImportSession {
                             "正在继续扫描来源，已发现 {} 组照片，可先行浏览或点击停止扫描",
                             self.photos.len()
                         ),
+                    };
+                }
+                if self.selected.is_empty() && !self.photos.is_empty() && self.scan_error.is_none() {
+                    return FooterNotice {
+                        tone: NoticeTone::Muted,
+                        text: "请先勾选要导入的照片（可点全选或按 Ctrl+A）".into(),
                     };
                 }
                 if let Some(err) = self.blocking_error(cx) {
@@ -1900,15 +1922,9 @@ impl ImportSession {
                 new_thumb_sources.push(source);
             }
 
-            // 选中策略：有拖入预选集则仅勾命中项；否则默认勾选所有非符号链接项
-            let should_select = if file.is_symlink {
-                false
-            } else if let Some(ref pre) = self.preselect_paths {
-                pre.contains(&file.path)
-            } else {
-                true
-            };
-            if should_select {
+            // 选中策略：有拖入预选集则仅勾命中项；否则默认全部不勾选，让用户先手动挑图
+            if should_select_scanned_file(file.is_symlink, &file.path, self.preselect_paths.as_ref())
+            {
                 self.insert_selected_index(ix);
             }
         }
@@ -2461,9 +2477,6 @@ mod tests {
                 if let Some(key) = gkey {
                     self.group_index_map.entry(key).or_insert(ix);
                 }
-                if !file.is_symlink {
-                    self.selected.insert(ix);
-                }
             }
             self.recompute_totals();
             self.rebuild_filtered();
@@ -2633,11 +2646,18 @@ mod tests {
             )],
             &HashSet::new(),
         );
-        // 折叠为 1 组，JPG 晋升为主图，NEF 进 paired_raw，并保留 xmp
+        // 折叠为 1 组，JPG 晋升为主图，NEF 进 paired_raw，并保留 xmp；扫描后默认不勾选
         assert_eq!(model.photos.len(), 1);
         assert_eq!(model.photos[0].primary.format, ImageFormat::Jpeg);
         assert!(model.photos[0].paired_raw.is_some());
         assert_eq!(model.photos[0].format_badge.as_ref(), "JPG+RAW");
+        assert!(model.selected.is_empty());
+        assert_eq!(model.selected_bytes, 0);
+        assert_eq!(model.selected_file_count, 0);
+
+        // 手动勾选该组后校验配对字节与文件计数
+        model.selected.insert(0);
+        model.recompute_totals();
         // pair_raw_and_xmp = true：5000 + 20000 + 512 = 25512，3 个物理文件
         assert_eq!(model.selected_bytes, 25_512);
         assert_eq!(model.selected_file_count, 3);
@@ -2670,8 +2690,9 @@ mod tests {
             ],
             &dups,
         );
-        // 4 个画面组：a.jpg, b.jpg+NEF, c.CR3, d.mp4
+        // 4 个画面组：a.jpg, b.jpg+NEF, c.CR3, d.mp4；默认全不勾选
         assert_eq!(model.photos.len(), 4);
+        assert!(model.selected.is_empty());
         assert_eq!(model.filtered_indices, vec![0, 1, 2, 3]);
 
         // 格式筛选：RAW 命中 b(JPG+RAW) 和 c(CR3)
@@ -2869,6 +2890,7 @@ mod tests {
             pair_raw_and_xmp: true,
             ledger_path: None,
             import_thumb_cache_dir: None,
+            dest_thumb_cache_dir: None,
             thumb_size: 440,
         };
         let plan = ImportPlan {
@@ -2917,5 +2939,17 @@ mod tests {
         let mut diff_pair = base_opts;
         diff_pair.pair_raw_and_xmp = false;
         assert!(!plan_matches_options(&plan, &diff_pair));
+    }
+
+    #[test]
+    fn test_import_default_unselected_unless_preselected() {
+        let a = PathBuf::from("/card/DCIM/a.jpg");
+        let b = PathBuf::from("/card/DCIM/b.jpg");
+        assert!(!super::should_select_scanned_file(false, &a, None));
+
+        let pre = HashSet::from([a.clone()]);
+        assert!(super::should_select_scanned_file(false, &a, Some(&pre)));
+        assert!(!super::should_select_scanned_file(false, &b, Some(&pre)));
+        assert!(!super::should_select_scanned_file(true, &a, Some(&pre)));
     }
 }

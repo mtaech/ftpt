@@ -11,7 +11,8 @@
 #       --appimage              --format appimage 的快捷参数
 #       --comp <算法>           AppImage SquashFS 压缩算法：zstd（默认，level 3，适配大 .onnx/.npy）| gzip | xz
 #       --appdir-only           仅生成并自检 dist/ftpt.AppDir，不调用 appimagetool
-#       --include-birdtrace     把可选的 models/birdtrace.onnx（CC BY-NC 4.0 非商业）一并打进包（默认跳过）
+#       --include-birdtrace     显式启用 models/birdtrace.onnx（CC BY-NC 4.0，现已默认随包；保留参数向后兼容）
+#       --no-birdtrace          跳过 models/birdtrace.onnx（仅按全物种 BioCLIP 2 打包）
 #       --verify-only           只做「资产/工具/版本校验 + 打印清单」，不构建、不拷贝、不打包
 #   -h, --help                  显示帮助
 #
@@ -50,11 +51,13 @@ usage() {
 用法：scripts/package.sh [选项]
   -c, --configuration <档位>  构建档，默认 release
   -v, --version <版本号>      覆盖版本号（缺省取根 Cargo.toml 的 workspace.version）
-  -f, --format <格式>         打包格式：tar（默认）| appimage | all
+  -f, --format <格式>         打包格式：tar（默认）| appimage | windows | all
       --appimage              等同于 --format appimage
+      --windows               等同于 --format windows（Linux 下 via cargo-xwin 交叉打包 Win x64 zip）
       --comp <算法>           AppImage 压缩算法：zstd（默认）| gzip | xz
       --appdir-only           仅生成并自检 dist/ftpt.AppDir，不封装 .AppImage
-      --include-birdtrace     把可选 models/birdtrace.onnx（CC BY-NC 4.0）一并打进包（默认跳过）
+      --include-birdtrace     显式包含 models/birdtrace.onnx（现已默认随包，保留兼容）
+      --no-birdtrace          跳过 models/birdtrace.onnx（仅用 BioCLIP 2 打包）
       --verify-only           只校验资产/工具与版本、打印清单，不构建不打包
   -h, --help                  显示帮助
 
@@ -70,7 +73,7 @@ version=""
 format="tar"
 comp="zstd"
 appdir_only=0
-include_birdtrace=0
+include_birdtrace=1
 verify_only=0
 
 while [ $# -gt 0 ]; do
@@ -79,9 +82,11 @@ while [ $# -gt 0 ]; do
         -v|--version)       version="${2:?缺少 --version 参数值}"; shift 2 ;;
         -f|--format)        format="${2:?缺少 --format 参数值}"; shift 2 ;;
         --appimage)         format="appimage"; shift ;;
+        --windows)          format="windows"; shift ;;
         --comp)             comp="${2:?缺少 --comp 参数值}"; shift 2 ;;
         --appdir-only)      appdir_only=1; shift ;;
         --include-birdtrace) include_birdtrace=1; shift ;;
+        --no-birdtrace|--exclude-birdtrace) include_birdtrace=0; shift ;;
         --verify-only)      verify_only=1; shift ;;
         -h|--help)          usage; exit 0 ;;
         *)                  echo "未知参数：$1" >&2; usage; exit 2 ;;
@@ -89,9 +94,23 @@ while [ $# -gt 0 ]; do
 done
 
 case "$format" in
-    tar|appimage|all) ;;
-    *) die "不支持的 --format：$format（可选：tar | appimage | all）" ;;
+    tar|appimage|windows|all) ;;
+    *) die "不支持的 --format：$format（可选：tar | appimage | windows | all）" ;;
 esac
+
+if [ "$format" = "windows" ]; then
+    win_script="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/package-windows.sh"
+    [ -x "$win_script" ] || die "缺少 Windows 交叉打包脚本：$win_script"
+    win_args=(-c "$configuration")
+    [ -n "$version" ] && win_args+=(-v "$version")
+    if [ "$include_birdtrace" -eq 1 ]; then
+        win_args+=(--include-birdtrace)
+    else
+        win_args+=(--no-birdtrace)
+    fi
+    [ "$verify_only" -eq 1 ] && win_args+=(--verify-only)
+    exec "$win_script" "${win_args[@]}"
+fi
 
 case "$comp" in
     zstd|gzip|xz) ;;
@@ -337,9 +356,9 @@ fi
 
 if [ -f "$models_dir/birdtrace.onnx" ]; then
     if [ "$include_birdtrace" -eq 1 ]; then
-        echo "==> 专职鸟类分类模型：models/birdtrace.onnx 已启用随包（⚠️ CC BY-NC 4.0，仅限非商业分发）"
+        echo "==> 专职鸟类分类模型：models/birdtrace.onnx 已默认随包（⚠️ CC BY-NC 4.0，仅限非商业分发；传 --no-birdtrace 可跳过）"
     else
-        echo "==> 专职鸟类分类模型：检测到 models/birdtrace.onnx（默认跳过以保持主发布包体积与许可边界，传 --include-birdtrace 可打入）"
+        echo "==> 专职鸟类分类模型：已按 --no-birdtrace 跳过 models/birdtrace.onnx"
     fi
 else
     echo "==> 专职鸟类分类模型：无 models/birdtrace.onnx（可选外挂，缺失 = 全部物种走 BioCLIP 2）"
@@ -635,7 +654,7 @@ build_appimage() {
     fi
 
     local sz
-    for sz in 48 128 256 512; do
+    for sz in 16 24 32 48 64 96 128 192 256 512; do
         resize_png_icon "$src_icon" "$appdir/usr/share/icons/hicolor/${sz}x${sz}/apps/ftpt.png" "$sz"
     done
     if [ -f "$icon_svg" ]; then

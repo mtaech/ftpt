@@ -65,15 +65,15 @@ fn commit_recognition_edit(
     db.upsert_recognition(rel_path, &after)
         .map_err(|e| format!("写入识别记录失败: {e}"))?;
 
-    // 同步全局物种索引（统计页 / eBird 自动跟随）
+    // 同步全局物种索引（统计页 / eBird 自动跟随；始终按直接父目录归属，避免递归重复计数）
     if let (Some(global_db), Some(dir)) = (state.global_db.as_ref(), state.current_dir.as_ref()) {
-        let folder_str = dir.to_string_lossy().to_string();
+        let (folder_str, file_rel) = photo_engine::global_db::canonical_photo_key(dir, rel_path);
         let date_taken = state
             .items
             .get(item_idx)
             .and_then(|m| m.date_taken.as_deref());
-        let rows = SpeciesRow::from_recognition(&folder_str, rel_path, &after, date_taken);
-        if let Err(e) = global_db.replace_photo_rows(&folder_str, rel_path, &rows) {
+        let rows = SpeciesRow::from_recognition(&folder_str, &file_rel, &after, date_taken);
+        if let Err(e) = global_db.replace_photo_rows(&folder_str, &file_rel, &rows) {
             tracing::warn!("[校核] 更新全局物种索引失败: {e}");
         }
     }
@@ -304,7 +304,6 @@ pub fn refresh_recognition_after_undo(
     let Some(dir) = state.current_dir.clone() else {
         return 0;
     };
-    let folder_str = dir.to_string_lossy().to_string();
     let mut refreshed = 0usize;
     let mut last_undone_item: Option<usize> = None;
 
@@ -337,13 +336,15 @@ pub fn refresh_recognition_after_undo(
                     meta.enrich_with_recognition(rec);
                 }
                 if let Some(global_db) = state.global_db.as_ref() {
+                    let (canon_folder, file_rel) =
+                        photo_engine::global_db::canonical_photo_key(&dir, &norm_target);
                     let rows = SpeciesRow::from_recognition(
-                        &folder_str,
-                        &norm_target,
+                        &canon_folder,
+                        &file_rel,
                         rec,
                         date_taken.as_deref(),
                     );
-                    if let Err(e) = global_db.replace_photo_rows(&folder_str, &norm_target, &rows) {
+                    if let Err(e) = global_db.replace_photo_rows(&canon_folder, &file_rel, &rows) {
                         tracing::warn!("[校核撤销] 更新全局物种索引失败: {e}");
                     }
                 }
@@ -361,10 +362,12 @@ pub fn refresh_recognition_after_undo(
                     meta.failure_stage = None;
                     meta.candidates.clear();
                 }
-                if let Some(global_db) = state.global_db.as_ref()
-                    && let Err(e) = global_db.replace_photo_rows(&folder_str, &norm_target, &[])
-                {
-                    tracing::warn!("[校核撤销] 清空全局物种索引失败: {e}");
+                if let Some(global_db) = state.global_db.as_ref() {
+                    let (canon_folder, file_rel) =
+                        photo_engine::global_db::canonical_photo_key(&dir, &norm_target);
+                    if let Err(e) = global_db.replace_photo_rows(&canon_folder, &file_rel, &[]) {
+                        tracing::warn!("[校核撤销] 清空全局物种索引失败: {e}");
+                    }
                 }
             }
         }

@@ -112,8 +112,25 @@ fn resolve_thumb_in_folder(
         format,
         file_size,
     };
+
+    // 1. 优先查询集中式缩略图缓存（整个跨文件夹列表共用一个只读索引实例）
+    const CENTRAL_KEY: &str = "__central_thumbs__";
+    let central = cache.entry(CENTRAL_KEY.to_string()).or_insert_with(|| {
+        let cache_dir = photo_config::thumb_cache_dir().ok();
+        let mgr = ImageManager::new_lazy(cache_dir);
+        if let (Some(tc), Some(ready)) = (mgr.thumbnail_cache(), mgr.ready_index())
+            && tc.cache_dir().is_dir()
+        {
+            ready.hydrate_from_disk(tc);
+        }
+        mgr
+    });
+    if let Some(hit) = central.get_cached_thumb_path(&source, THUMB_SIZE_GRID) {
+        return Some(hit);
+    }
+
+    // 2. 兼容回退：只读查询旧版照片目录 `.pt/thumbs`（或可移动盘 `import-thumbs`），绝不新建目录
     let manager = cache.entry(folder.to_string()).or_insert_with(|| {
-        // 零写卡护栏：绝不在只读查询阶段向任何目录（尤其是可移动存储卡）创建 `.pt/thumbs`。
         let cache_dir = if photo_engine::removable::drive_of_path(std::path::Path::new(folder))
             .is_some()
         {

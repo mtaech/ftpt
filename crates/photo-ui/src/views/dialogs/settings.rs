@@ -1597,6 +1597,12 @@ fn build_shortcuts_page() -> SettingPage {
                         &["刷新", "重扫", "重新扫描", "rescan", "refresh", "F5"],
                     ),
                     shortcut_item(
+                        "快速识图（粘贴剪贴板图片）",
+                        "Ctrl+V",
+                        "直接粘贴微信/浏览器截图或本地图片文件，在独立弹窗中临时识别物种（不写入个人名录）",
+                        &["快速识图", "识图", "粘贴", "剪贴板", "微信", "quick", "paste", "Ctrl+V"],
+                    ),
+                    shortcut_item(
                         "打开导入工作区",
                         "Ctrl+Shift+I",
                         "打开三栏极简暗房导入窗口，支持存储卡扫描、筛选、去重与复制/移动/添加",

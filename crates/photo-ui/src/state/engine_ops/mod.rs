@@ -11,6 +11,7 @@ mod duplicates;
 mod export;
 mod import;
 mod preview;
+mod quick_identify;
 mod recognize;
 mod scan;
 
@@ -38,6 +39,10 @@ pub use preview::{
     load_adjustments, load_preview_base_image, load_preview_full, load_preview_image,
     load_preview_image_with_params, persist_adjustments, refresh_cropped_thumb,
     render_adjust_full, render_adjust_preview, render_crop_canvas,
+};
+pub use quick_identify::{
+    ensure_quick_identify_session, handle_quick_identify_drop, identify_file_in_quick_identify,
+    open_quick_identify, paste_quick_identify, re_recognize_active, recognize_manual_region,
 };
 pub use recognize::{
     open_stats_photo, release_recognizer, select_stats_species, start_recognition,

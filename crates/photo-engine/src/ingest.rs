@@ -81,8 +81,10 @@ pub struct ImportPlanOptions {
     pub pair_raw_and_xmp: bool,
     /// 可选跨会话导入账本路径（如 `config_dir/import_ledger.db`）
     pub ledger_path: Option<PathBuf>,
-    /// 可选导入审阅缩略图缓存目录（如 `config_dir/import-thumbs`），导入后衔接至目标 `.pt/thumbs`
+    /// 可选导入审阅缩略图缓存目录（如 `config_dir/import-thumbs`），导入后衔接至目标缩略图缓存
     pub import_thumb_cache_dir: Option<PathBuf>,
+    /// 可选目标缩略图缓存目录（如集中缓存 `config_dir/thumbs`）；为 `None` 时回退 `dest/.pt/thumbs`
+    pub dest_thumb_cache_dir: Option<PathBuf>,
     /// 网格缩略图边长（默认 440）
     pub thumb_size: u32,
 }
@@ -99,6 +101,7 @@ impl Default for ImportPlanOptions {
             pair_raw_and_xmp: true,
             ledger_path: None,
             import_thumb_cache_dir: None,
+            dest_thumb_cache_dir: None,
             thumb_size: 440,
         }
     }
@@ -512,25 +515,28 @@ impl ReadonlyMetadataCache {
                     continue;
                 };
                 if xmp.is_none() {
-                    xmp = loaded
-                        .xmp
-                        .get(&logical_str)
+                    xmp = rel_in_dir
+                        .as_deref()
+                        .and_then(|rel| loaded.xmp.get(rel))
+                        .or_else(|| loaded.xmp.get(&logical_str))
                         .or_else(|| loaded.xmp.get(&canon_str))
                         .or_else(|| loaded.xmp.get(&raw_str))
                         .cloned();
                 }
                 if keywords.is_none() {
-                    keywords = loaded
-                        .keywords
-                        .get(&logical_str)
+                    keywords = rel_in_dir
+                        .as_deref()
+                        .and_then(|rel| loaded.keywords.get(rel))
+                        .or_else(|| loaded.keywords.get(&logical_str))
                         .or_else(|| loaded.keywords.get(&canon_str))
                         .or_else(|| loaded.keywords.get(&raw_str))
                         .cloned();
                 }
                 if exif.is_none() {
-                    exif = loaded
-                        .exif
-                        .get(&logical_str)
+                    exif = rel_in_dir
+                        .as_deref()
+                        .and_then(|rel| loaded.exif.get(rel))
+                        .or_else(|| loaded.exif.get(&logical_str))
                         .or_else(|| loaded.exif.get(&canon_str))
                         .or_else(|| loaded.exif.get(&raw_str))
                         .cloned();
@@ -1543,9 +1549,14 @@ fn execute_import_plan_with_hooks(
         .import_thumb_cache_dir
         .as_ref()
         .map(|d| ThumbnailCache::lazy(d.clone()));
-    let dst_thumb_cache = src_thumb_cache
-        .as_ref()
-        .map(|_| ThumbnailCache::lazy(plan.destination_display.join(".pt").join("thumbs")));
+    let dst_thumb_cache = src_thumb_cache.as_ref().map(|_| {
+        let dst_dir = plan
+            .options
+            .dest_thumb_cache_dir
+            .clone()
+            .unwrap_or_else(|| plan.destination_display.join(".pt").join("thumbs"));
+        ThumbnailCache::lazy(dst_dir)
+    });
 
     for idx in transfer_indices {
         let item = &plan.items[idx];
@@ -2270,10 +2281,7 @@ mod tests {
         assert!(report.results[0].1.is_ok());
         let target = FolderDb::open_in_dir(&dest).unwrap();
         assert_eq!(
-            target
-                .all_keywords()
-                .unwrap()
-                .get(dest.join("DCIM/a.jpg").to_string_lossy().as_ref()),
+            target.all_keywords().unwrap().get("DCIM/a.jpg"),
             Some(&vec!["鸟".into()])
         );
         assert_eq!(
@@ -2433,6 +2441,7 @@ mod tests {
             pair_raw_and_xmp: true,
             ledger_path: Some(temp.path().join("ledger.db")),
             import_thumb_cache_dir: Some(temp.path().join("import-thumbs")),
+            dest_thumb_cache_dir: None,
             thumb_size: 440,
         };
         // 预先在 import-thumbs 写入源缩略图，验证导入后自动衔接至 dest/.pt/thumbs
@@ -2767,10 +2776,7 @@ mod tests {
         );
         // 内层无关键词时自动由外层补位
         assert_eq!(
-            dst_db
-                .all_keywords()
-                .unwrap()
-                .get(dst_photo.to_string_lossy().as_ref()),
+            dst_db.all_keywords().unwrap().get("DCIM/a.jpg"),
             Some(&vec!["外层词".to_string()])
         );
 

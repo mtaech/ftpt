@@ -165,6 +165,11 @@ pub struct FolderDb {
     conn: Arc<Mutex<rusqlite::Connection>>,
     /// 照片目录根（recognition/adjustments 的相对路径键 → 磁盘存在性判定用）
     root: PathBuf,
+    /// 是否以严格只读模式打开（路由打开子目录库时沿用同一护栏，绝不写卡）
+    readonly: bool,
+    /// 可选直接父目录路由缓存：开启后，含子目录分隔符的相对路径自动分派到其直接父目录的 `.pt/data.db`，
+    /// 避免递归打开父目录与单独打开子目录时出现双库分裂。
+    sub_dbs: Option<Arc<Mutex<HashMap<PathBuf, Option<FolderDb>>>>>,
 }
 
 /// 单条待批量写入目标库的导入元数据（跨表聚合：XMP / 关键词 / 调整 / 识别 / EXIF）。
@@ -257,6 +262,8 @@ impl FolderDb {
         Ok(Some(Self {
             conn: Arc::new(Mutex::new(conn)),
             root: dir.to_path_buf(),
+            readonly: true,
+            sub_dbs: None,
         }))
     }
 
@@ -289,17 +296,93 @@ impl FolderDb {
         // （3.35+ 才引入），且畸形旧库可能整个表缺失；这里用列元数据检查，
         // 新库（migration 建表已含该列）直接跳过。
         ensure_exif_focus_column(&mut conn)?;
+        // 兼容旧库：将历史上以绝对路径存储的 exif_cache / xmp_meta / keywords 键平滑迁移为相对路径，
+        // 确保文件夹改名、搬移、跨盘或跨平台挂载后真相表（星级/旗标/色标/关键词）不再丢失。
+        migrate_abs_paths_to_rel(&mut conn, dir)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             root: dir.to_path_buf(),
+            readonly: false,
+            sub_dbs: None,
         })
+    }
+
+    /// 启用直接父目录路由：含子目录路径（如 `sub/a.jpg`）的读写操作将自动分派到
+    /// `root/sub/.pt/data.db`（键为 `a.jpg`），消除递归打开父目录与单开子目录的数据分裂。
+    /// 只读模式下子目录库同样严格走 `open_readonly_in_dir`（绝不写卡）。
+    pub fn with_subdir_routing(mut self) -> Self {
+        if self.sub_dbs.is_none() {
+            self.sub_dbs = Some(Arc::new(Mutex::new(HashMap::new())));
+        }
+        self
+    }
+
+    /// 在当前库（或其子目录路由缓存）中获取指定目录对应的 `FolderDb`。
+    /// `dir == self.root` 时返回自身克隆；否则按需打开并缓存子目录的独立 `FolderDb`。
+    pub fn open_routed_dir(&self, dir: &Path) -> Option<FolderDb> {
+        if dir == self.root {
+            return Some(self.clone());
+        }
+        let sub_dbs = self.sub_dbs.as_ref()?;
+        let mut map = sub_dbs.lock();
+        if let Some(cached) = map.get(dir) {
+            return cached.clone();
+        }
+        let opened = if self.readonly {
+            Self::open_readonly_in_dir(dir).ok().flatten()
+        } else {
+            Self::open_in_dir(dir).ok()
+        };
+        map.insert(dir.to_path_buf(), opened.clone());
+        opened
+    }
+
+    /// 若已启用子目录路由且 `rel_key` 位于子目录内（含 `/`），解析并返回 `(子目录 FolderDb, 文件名)`。
+    fn route_rel(&self, rel_key: &str) -> Option<(FolderDb, String)> {
+        if self.sub_dbs.is_none() {
+            return None;
+        }
+        let norm = normalize_rel_str(rel_key);
+        let (parent_rel, file_name) = norm.rsplit_once('/')?;
+        if parent_rel.is_empty() || file_name.is_empty() {
+            return None;
+        }
+        let mut sub_dir = self.root.clone();
+        for seg in parent_rel.split('/') {
+            if !seg.is_empty() {
+                sub_dir.push(seg);
+            }
+        }
+        let child = self.open_routed_dir(&sub_dir)?;
+        Some((child, file_name.to_string()))
+    }
+
+    /// 返回该文件夹库锚定的照片根目录。
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// 将任意路径（完整路径或相对路径）归一化为相对于 `self.root` 的正斜杠相对路径键。
+    pub fn rel_key_for_path(&self, path: &Path) -> String {
+        rel_key_for_path_with_root(&self.root, path)
+    }
+
+    /// 将路径字符串（完整路径或相对路径）归一化为相对于 `self.root` 的正斜杠相对路径键。
+    pub fn rel_key_for_str(&self, raw: &str) -> String {
+        rel_key_for_str_with_root(&self.root, raw)
     }
 
     // ── EXIF 缓存 ──
 
     /// 查询缓存。返回 `None` 表示未命中或已失效。
     pub fn get_exif(&self, path: &Path) -> Result<Option<ExifMetadata>, FolderDbError> {
-        let path_str = path.to_string_lossy();
+        let rel_key = self.rel_key_for_path(path);
+        if let Some((child, _)) = self.route_rel(&rel_key)
+            && let Some(hit) = child.get_exif(path)?
+        {
+            return Ok(Some(hit));
+        }
+        let raw_key = path.to_string_lossy();
         let (size, mtime) = match file_fingerprint(path) {
             Ok(f) => f,
             Err(_) => return Ok(None),
@@ -317,25 +400,40 @@ impl FolderDb {
         )?;
 
         match stmt.query_row(
-            rusqlite::params![path_str.as_ref(), size_to_i64(size), mtime as i64],
+            rusqlite::params![rel_key.as_str(), size_to_i64(size), mtime as i64],
             |row| row_to_exif(row),
         ) {
-            Ok(exif) => Ok(Some(exif)),
-            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
-            Err(e) => Err(e.into()),
+            Ok(exif) => return Ok(Some(exif)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => {}
+            Err(e) => return Err(e.into()),
         }
+        // 只读打开未迁移的旧库时回退原完整路径查询
+        if raw_key.as_ref() != rel_key.as_str() {
+            match stmt.query_row(
+                rusqlite::params![raw_key.as_ref(), size_to_i64(size), mtime as i64],
+                |row| row_to_exif(row),
+            ) {
+                Ok(exif) => return Ok(Some(exif)),
+                Err(rusqlite::Error::QueryReturnedNoRows) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(None)
     }
 
     /// 写入缓存。如果路径已存在则更新（UPSERT）。
     pub fn put_exif(&self, path: &Path, exif: &ExifMetadata) -> Result<(), FolderDbError> {
-        let path_str = path.to_string_lossy();
+        let key = self.rel_key_for_path(path);
+        if let Some((child, _)) = self.route_rel(&key) {
+            return child.put_exif(path, exif);
+        }
         let (size, mtime) = match file_fingerprint(path) {
             Ok(f) => f,
             Err(_) => return Ok(()),
         };
 
         let conn = self.conn.lock();
-        let params = exif_to_params(path_str.as_ref(), size, mtime, exif);
+        let params = exif_to_params(key.as_str(), size, mtime, exif);
         let mut stmt = conn.prepare_cached(PUT_EXIF_SQL)?;
         stmt.execute(rusqlite::params_from_iter(params.iter().map(|b| b.as_ref())))?;
         Ok(())
@@ -349,12 +447,47 @@ impl FolderDb {
         if items.is_empty() {
             return Ok(0);
         }
+        if self.sub_dbs.is_some() {
+            let mut local: Vec<(&Path, &ExifMetadata)> = Vec::new();
+            let mut by_child: HashMap<PathBuf, (FolderDb, Vec<(&Path, &ExifMetadata)>)> =
+                HashMap::new();
+            for &(path, exif) in items {
+                let rel = self.rel_key_for_path(path);
+                if let Some((child, _)) = self.route_rel(&rel) {
+                    let root = child.root.clone();
+                    by_child
+                        .entry(root)
+                        .or_insert_with(|| (child, Vec::new()))
+                        .1
+                        .push((path, exif));
+                } else {
+                    local.push((path, exif));
+                }
+            }
+            if !by_child.is_empty() {
+                let mut total = 0usize;
+                for (_, (child, group)) in by_child {
+                    total += child.put_exif_batch(&group)?;
+                }
+                if !local.is_empty() {
+                    total += self.put_exif_batch_local(&local)?;
+                }
+                return Ok(total);
+            }
+        }
+        self.put_exif_batch_local(items)
+    }
+
+    fn put_exif_batch_local(
+        &self,
+        items: &[(&Path, &ExifMetadata)],
+    ) -> Result<usize, FolderDbError> {
         let mut prepared = Vec::with_capacity(items.len());
         for &(path, exif) in items {
             let Ok((size, mtime)) = file_fingerprint(path) else {
                 continue;
             };
-            prepared.push((path.to_string_lossy().into_owned(), size, mtime, exif));
+            prepared.push((self.rel_key_for_path(path), size, mtime, exif));
         }
         if prepared.is_empty() {
             return Ok(0);
@@ -363,8 +496,8 @@ impl FolderDb {
         let tx = conn.unchecked_transaction()?;
         {
             let mut stmt = tx.prepare_cached(PUT_EXIF_SQL)?;
-            for (path_str, size, mtime, exif) in &prepared {
-                let params = exif_to_params(path_str.as_str(), *size, *mtime, exif);
+            for (key, size, mtime, exif) in &prepared {
+                let params = exif_to_params(key.as_str(), *size, *mtime, exif);
                 stmt.execute(rusqlite::params_from_iter(params.iter().map(|b| b.as_ref())))?;
             }
         }
@@ -399,7 +532,7 @@ impl FolderDb {
     }
 
     /// 全量读取 exif_cache（扫描闭包一次性载入内存，替代逐文件 1 查询 + 1 stat）。
-    /// 键为写入时的完整路径字符串（与 get_exif 一致，Windows 下为反斜杠）。
+    /// 键统一归一化为相对于 `self.root` 的正斜杠相对路径（只读打开未迁移旧库时也会在内存中归一化）。
     /// 指纹校验由调用方用自己已 stat 的 (file_size, mtime_ns) 完成，本方法不做磁盘 I/O。
     pub fn all_exif(&self) -> Result<HashMap<String, ExifCacheRow>, FolderDbError> {
         let conn = self.conn.lock();
@@ -426,27 +559,48 @@ impl FolderDb {
         })?;
         let mut map = HashMap::new();
         for row in rows {
-            let (path, cache_row) = row?;
-            map.insert(path, cache_row);
+            let (raw_path, cache_row) = row?;
+            let is_abs = is_abs_key(&raw_path);
+            let key = normalize_stored_key(&self.root, &raw_path);
+            // 若新旧键并存，优先保留已迁移的相对路径行
+            if !is_abs || !map.contains_key(&key) {
+                map.insert(key, cache_row);
+            }
         }
         Ok(map)
     }
 
     /// 获取 XMP 缓存。返回 `None` 表示未缓存。
     pub fn get_xmp(&self, path: &Path) -> Result<Option<XmpMetadata>, FolderDbError> {
-        let path_str = path.to_string_lossy();
+        let rel_key = self.rel_key_for_path(path);
+        if let Some((child, _)) = self.route_rel(&rel_key)
+            && let Some(hit) = child.get_xmp(path)?
+        {
+            return Ok(Some(hit));
+        }
+        let raw_key = path.to_string_lossy();
         let conn = self.conn.lock();
         let mut stmt = conn.prepare_cached(GET_XMP_SQL)?;
-        query_xmp_with_stmt(&mut stmt, path_str.as_ref())
+        if let Some(meta) = query_xmp_with_stmt(&mut stmt, rel_key.as_str())? {
+            return Ok(Some(meta));
+        }
+        // 只读打开未迁移旧库时回退原完整路径查询
+        if raw_key.as_ref() != rel_key.as_str() {
+            return query_xmp_with_stmt(&mut stmt, raw_key.as_ref());
+        }
+        Ok(None)
     }
 
     /// 写入 XMP 缓存。
     pub fn put_xmp(&self, path: &Path, meta: &XmpMetadata) -> Result<(), FolderDbError> {
-        let path_str = path.to_string_lossy();
+        let key = self.rel_key_for_path(path);
+        if let Some((child, _)) = self.route_rel(&key) {
+            return child.put_xmp(path, meta);
+        }
         let conn = self.conn.lock();
         let mut stmt = conn.prepare_cached(PUT_XMP_SQL)?;
         stmt.execute(rusqlite::params![
-            path_str.as_ref(),
+            key.as_str(),
             meta.rating as i32,
             meta.color_label,
             meta.flag
@@ -463,18 +617,53 @@ impl FolderDb {
         if paths.is_empty() {
             return Ok(0);
         }
+        if self.sub_dbs.is_some() {
+            let mut local: Vec<&Path> = Vec::new();
+            let mut by_child: HashMap<PathBuf, (FolderDb, Vec<&Path>)> = HashMap::new();
+            for &path in paths {
+                let rel = self.rel_key_for_path(path);
+                if let Some((child, _)) = self.route_rel(&rel) {
+                    let root = child.root.clone();
+                    by_child
+                        .entry(root)
+                        .or_insert_with(|| (child, Vec::new()))
+                        .1
+                        .push(path);
+                } else {
+                    local.push(path);
+                }
+            }
+            if !by_child.is_empty() {
+                let mut total = 0usize;
+                for (_, (child, group)) in by_child {
+                    total += child.update_xmp_batch_local(&group, &mut update)?;
+                }
+                if !local.is_empty() {
+                    total += self.update_xmp_batch_local(&local, &mut update)?;
+                }
+                return Ok(total);
+            }
+        }
+        self.update_xmp_batch_local(paths, update)
+    }
+
+    fn update_xmp_batch_local(
+        &self,
+        paths: &[&Path],
+        mut update: impl FnMut(&mut XmpMetadata),
+    ) -> Result<usize, FolderDbError> {
         let conn = self.conn.lock();
         let tx = conn.unchecked_transaction()?;
         {
             let mut get_stmt = tx.prepare_cached(GET_XMP_SQL)?;
             let mut put_stmt = tx.prepare_cached(PUT_XMP_SQL)?;
             for &path in paths {
-                let path_str = path.to_string_lossy();
-                let mut meta = query_xmp_with_stmt(&mut get_stmt, path_str.as_ref())?
+                let key = self.rel_key_for_path(path);
+                let mut meta = query_xmp_with_stmt(&mut get_stmt, key.as_str())?
                     .unwrap_or_default();
                 update(&mut meta);
                 put_stmt.execute(rusqlite::params![
-                    path_str.as_ref(),
+                    key.as_str(),
                     meta.rating as i32,
                     meta.color_label,
                     meta.flag
@@ -486,7 +675,7 @@ impl FolderDb {
     }
 
     /// 全量读取 xmp_meta 真相表（扫描闭包一次性载入内存，替代逐文件点查询）。
-    /// 键为写入时的完整路径字符串（与 get_xmp 一致），无指纹校验（与 get_xmp 同语义）。
+    /// 键统一归一化为相对于 `self.root` 的正斜杠相对路径，无指纹校验（与 get_xmp 同语义）。
     pub fn all_xmp_meta(&self) -> Result<HashMap<String, XmpMetadata>, FolderDbError> {
         let conn = self.conn.lock();
         let mut stmt = conn.prepare_cached(
@@ -504,8 +693,12 @@ impl FolderDb {
         })?;
         let mut map = HashMap::new();
         for row in rows {
-            let (path, meta) = row?;
-            map.insert(path, meta);
+            let (raw_path, meta) = row?;
+            let is_abs = is_abs_key(&raw_path);
+            let key = normalize_stored_key(&self.root, &raw_path);
+            if !is_abs || !map.contains_key(&key) {
+                map.insert(key, meta);
+            }
         }
         Ok(map)
     }
@@ -514,6 +707,9 @@ impl FolderDb {
 
     /// UPSERT 一条识别结果。rel_path 使用正斜杠归一化。
     pub fn upsert_recognition(&self, rel_path: &str, rec: &Recognition) -> Result<(), FolderDbError> {
+        if let Some((child, child_rel)) = self.route_rel(rel_path) {
+            return child.upsert_recognition(&child_rel, rec);
+        }
         let conn = self.conn.lock();
         let mut stmt = conn.prepare_cached(UPSERT_RECOGNITION_SQL)?;
         exec_upsert_recognition(&mut stmt, rel_path, rec)
@@ -528,6 +724,41 @@ impl FolderDb {
         if items.is_empty() {
             return Ok(());
         }
+        if self.sub_dbs.is_some() {
+            let mut local: Vec<(&str, &Recognition)> = Vec::new();
+            let mut by_child: HashMap<PathBuf, (FolderDb, Vec<(String, &Recognition)>)> =
+                HashMap::new();
+            for &(rel_path, rec) in items {
+                if let Some((child, child_rel)) = self.route_rel(rel_path) {
+                    let root = child.root.clone();
+                    by_child
+                        .entry(root)
+                        .or_insert_with(|| (child, Vec::new()))
+                        .1
+                        .push((child_rel, rec));
+                } else {
+                    local.push((rel_path, rec));
+                }
+            }
+            if !by_child.is_empty() {
+                for (_, (child, group)) in by_child {
+                    let refs: Vec<(&str, &Recognition)> =
+                        group.iter().map(|(r, rec)| (r.as_str(), *rec)).collect();
+                    child.upsert_recognitions_batch(&refs)?;
+                }
+                if !local.is_empty() {
+                    self.upsert_recognitions_batch_local(&local)?;
+                }
+                return Ok(());
+            }
+        }
+        self.upsert_recognitions_batch_local(items)
+    }
+
+    fn upsert_recognitions_batch_local(
+        &self,
+        items: &[(&str, &Recognition)],
+    ) -> Result<(), FolderDbError> {
         let conn = self.conn.lock();
         let tx = conn.unchecked_transaction()?;
         {
@@ -542,6 +773,11 @@ impl FolderDb {
 
     /// 查询单条识别结果。
     pub fn get_recognition(&self, rel_path: &str) -> Result<Option<Recognition>, FolderDbError> {
+        if let Some((child, child_rel)) = self.route_rel(rel_path)
+            && let Some(hit) = child.get_recognition(&child_rel)?
+        {
+            return Ok(Some(hit));
+        }
         let conn = self.conn.lock();
         let normalized = rel_path.replace('\\', "/");
         let mut stmt = conn.prepare_cached(
@@ -580,8 +816,11 @@ impl FolderDb {
 
     /// 批量删除识别行。
     pub fn delete_recognitions(&self, rel_paths: &[String]) -> Result<(), FolderDbError> {
-        let conn = self.conn.lock();
         for rp in rel_paths {
+            if let Some((child, child_rel)) = self.route_rel(rp) {
+                child.delete_recognitions(&[child_rel])?;
+            }
+            let conn = self.conn.lock();
             let normalized = rp.replace('\\', "/");
             conn.execute("DELETE FROM recognition WHERE rel_path = ?1", rusqlite::params![normalized])?;
         }
@@ -590,6 +829,12 @@ impl FolderDb {
 
     /// 重命名识别行的键（文件重命名后同步）。
     pub fn rename_recognition(&self, old_rel: &str, new_rel: &str) -> Result<(), FolderDbError> {
+        if let (Some((old_child, old_c)), Some((new_child, new_c))) =
+            (self.route_rel(old_rel), self.route_rel(new_rel))
+            && old_child.root == new_child.root
+        {
+            return old_child.rename_recognition(&old_c, &new_c);
+        }
         let conn = self.conn.lock();
         let old_norm = old_rel.replace('\\', "/");
         let new_norm = new_rel.replace('\\', "/");
@@ -637,6 +882,9 @@ impl FolderDb {
 
     /// UPSERT 一条调整参数。全零参数仍写入（显式记录“已复位”），读取侧与无行同义。
     pub fn put_adjustments(&self, rel_path: &str, params: &AdjustParams) -> Result<(), FolderDbError> {
+        if let Some((child, child_rel)) = self.route_rel(rel_path) {
+            return child.put_adjustments(&child_rel, params);
+        }
         let conn = self.conn.lock();
         let normalized = rel_path.replace('\\', "/");
         let mut stmt = conn.prepare_cached(PUT_ADJUSTMENTS_SQL)?;
@@ -646,6 +894,11 @@ impl FolderDb {
 
     /// 查询单条调整参数（无行 = None = 无调整）。
     pub fn get_adjustments(&self, rel_path: &str) -> Result<Option<AdjustParams>, FolderDbError> {
+        if let Some((child, child_rel)) = self.route_rel(rel_path)
+            && let Some(hit) = child.get_adjustments(&child_rel)?
+        {
+            return Ok(Some(hit));
+        }
         let conn = self.conn.lock();
         let normalized = rel_path.replace('\\', "/");
         let mut stmt = conn.prepare_cached(GET_ADJUSTMENTS_SQL)?;
@@ -660,6 +913,18 @@ impl FolderDb {
     ) -> Result<Vec<(String, AdjustParams)>, FolderDbError> {
         if rel_paths.is_empty() {
             return Ok(Vec::new());
+        }
+        if self.sub_dbs.is_some()
+            && rel_paths.iter().any(|rp| self.route_rel(rp).is_some())
+        {
+            let mut history = Vec::with_capacity(rel_paths.len());
+            for &rel_path in rel_paths {
+                let normalized = normalize_rel_str(rel_path);
+                let before = self.get_adjustments(&normalized)?.unwrap_or_default();
+                self.put_adjustments(&normalized, params)?;
+                history.push((normalized, before));
+            }
+            return Ok(history);
         }
         let conn = self.conn.lock();
         let tx = conn.unchecked_transaction()?;
@@ -688,6 +953,19 @@ impl FolderDb {
     ) -> Result<Vec<(String, AdjustParams, AdjustParams)>, FolderDbError> {
         if rel_paths.is_empty() {
             return Ok(Vec::new());
+        }
+        if self.sub_dbs.is_some()
+            && rel_paths.iter().any(|rp| self.route_rel(rp).is_some())
+        {
+            let mut history = Vec::with_capacity(rel_paths.len());
+            for (i, &rel_path) in rel_paths.iter().enumerate() {
+                let normalized = normalize_rel_str(rel_path);
+                let before = self.get_adjustments(&normalized)?.unwrap_or_default();
+                let after = merge(i, &before);
+                self.put_adjustments(&normalized, &after)?;
+                history.push((normalized, before, after));
+            }
+            return Ok(history);
         }
         let conn = self.conn.lock();
         let tx = conn.unchecked_transaction()?;
@@ -752,8 +1030,11 @@ impl FolderDb {
 
     /// 批量删除调整行（文件删除后同步）。
     pub fn delete_adjustments(&self, rel_paths: &[String]) -> Result<(), FolderDbError> {
-        let conn = self.conn.lock();
         for rp in rel_paths {
+            if let Some((child, child_rel)) = self.route_rel(rp) {
+                child.delete_adjustments(&[child_rel])?;
+            }
+            let conn = self.conn.lock();
             let normalized = rp.replace('\\', "/");
             conn.execute(
                 "DELETE FROM adjustments WHERE rel_path = ?1",
@@ -765,6 +1046,12 @@ impl FolderDb {
 
     /// 重命名调整行的键（文件重命名后同步）。
     pub fn rename_adjustment(&self, old_rel: &str, new_rel: &str) -> Result<(), FolderDbError> {
+        if let (Some((old_child, old_c)), Some((new_child, new_c))) =
+            (self.route_rel(old_rel), self.route_rel(new_rel))
+            && old_child.root == new_child.root
+        {
+            return old_child.rename_adjustment(&old_c, &new_c);
+        }
         let conn = self.conn.lock();
         let old_norm = old_rel.replace('\\', "/");
         let new_norm = new_rel.replace('\\', "/");
@@ -839,22 +1126,43 @@ impl FolderDb {
 
     // ── xmp_meta 真相表（评分/色标/旗标持久化，不可当缓存清除）──
 
-    /// 批量删除评分/色标/旗标行。
+    /// 批量删除评分/色标/旗标行（支持传入完整路径或相对路径）。
     pub fn delete_xmp_rows(&self, paths: &[String]) -> Result<(), FolderDbError> {
-        let conn = self.conn.lock();
         for p in paths {
-            conn.execute("DELETE FROM xmp_meta WHERE path = ?1", rusqlite::params![p])?;
+            let key = self.rel_key_for_str(p);
+            if let Some((child, child_rel)) = self.route_rel(&key) {
+                child.delete_xmp_rows(&[child_rel])?;
+            }
+            let conn = self.conn.lock();
+            conn.execute("DELETE FROM xmp_meta WHERE path = ?1", rusqlite::params![key])?;
+            if key != *p {
+                conn.execute("DELETE FROM xmp_meta WHERE path = ?1", rusqlite::params![p])?;
+            }
         }
         Ok(())
     }
 
     /// 重命名 xmp_meta 行的键（文件移动/重命名后同步）。
     pub fn rename_xmp(&self, old_path: &str, new_path: &str) -> Result<(), FolderDbError> {
+        let old_key = self.rel_key_for_str(old_path);
+        let new_key = self.rel_key_for_str(new_path);
+        if let (Some((old_child, old_c)), Some((new_child, new_c))) =
+            (self.route_rel(&old_key), self.route_rel(&new_key))
+            && old_child.root == new_child.root
+        {
+            return old_child.rename_xmp(&old_c, &new_c);
+        }
         let conn = self.conn.lock();
-        conn.execute(
+        let changed = conn.execute(
             "UPDATE xmp_meta SET path = ?1 WHERE path = ?2",
-            rusqlite::params![new_path, old_path],
+            rusqlite::params![new_key, old_key],
         )?;
+        if changed == 0 && old_key != old_path {
+            conn.execute(
+                "UPDATE xmp_meta SET path = ?1 WHERE path = ?2",
+                rusqlite::params![new_key, old_path],
+            )?;
+        }
         Ok(())
     }
 
@@ -870,40 +1178,61 @@ impl FolderDb {
             "SELECT rating, color_label, flag FROM xmp_meta WHERE path = ?1",
         )?;
         for (src, dst) in entries {
-            match stmt.query_row(rusqlite::params![src], |row| {
+            let src_key = self.rel_key_for_str(src);
+            let fetched = match stmt.query_row(rusqlite::params![src_key], |row| {
                 Ok(XmpMetadata {
                     rating: row.get::<_, i32>(0)? as u8,
                     color_label: row.get(1)?,
                     flag: row.get(2)?,
                 })
             }) {
-                Ok(meta) => target_db.put_xmp(std::path::Path::new(dst), &meta)?,
-                Err(rusqlite::Error::QueryReturnedNoRows) => {}
+                Ok(meta) => Some(meta),
+                Err(rusqlite::Error::QueryReturnedNoRows) if src_key != *src => {
+                    match stmt.query_row(rusqlite::params![src], |row| {
+                        Ok(XmpMetadata {
+                            rating: row.get::<_, i32>(0)? as u8,
+                            color_label: row.get(1)?,
+                            flag: row.get(2)?,
+                        })
+                    }) {
+                        Ok(meta) => Some(meta),
+                        Err(rusqlite::Error::QueryReturnedNoRows) => None,
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+                Err(rusqlite::Error::QueryReturnedNoRows) => None,
                 Err(e) => return Err(e.into()),
+            };
+            if let Some(meta) = fetched {
+                target_db.put_xmp(std::path::Path::new(dst), &meta)?;
             }
         }
         Ok(())
     }
 
-    // ── keywords 真相表（用户关键词标签，键为完整路径，不可当缓存清除）──
+    // ── keywords 真相表（用户关键词标签，统一相对路径键，不可当缓存清除）──
 
     /// 全量替换某路径的关键词集合：单事务内先删后插（原子语义，避免中途失败丢关键词或逐词自提交）。
     /// 关键词归一化：去首尾空白、去空串、去重（保序）。
     pub fn set_keywords(&self, path: &str, keywords: &[String]) -> Result<(), FolderDbError> {
+        let key = self.rel_key_for_str(path);
+        if let Some((child, child_rel)) = self.route_rel(&key) {
+            return child.set_keywords(&child_rel, keywords);
+        }
         let conn = self.conn.lock();
         let tx = conn.unchecked_transaction()?;
         {
             let mut del_stmt = tx.prepare_cached("DELETE FROM keywords WHERE path = ?1")?;
             let mut ins_stmt =
                 tx.prepare_cached("INSERT INTO keywords (path, keyword) VALUES (?1, ?2)")?;
-            del_stmt.execute(rusqlite::params![path])?;
+            del_stmt.execute(rusqlite::params![key.as_str()])?;
             let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
             for kw in keywords {
                 let trimmed = kw.trim();
                 if trimmed.is_empty() || !seen.insert(trimmed) {
                     continue;
                 }
-                ins_stmt.execute(rusqlite::params![path, trimmed])?;
+                ins_stmt.execute(rusqlite::params![key.as_str(), trimmed])?;
             }
         }
         tx.commit()?;
@@ -927,9 +1256,9 @@ impl FolderDb {
             if !xmp_items.is_empty() {
                 let mut put_xmp = tx.prepare_cached(PUT_XMP_SQL)?;
                 for &(path, meta) in xmp_items {
-                    let path_str = path.to_string_lossy();
+                    let key = self.rel_key_for_path(path);
                     put_xmp.execute(rusqlite::params![
-                        path_str.as_ref(),
+                        key.as_str(),
                         meta.rating as i32,
                         meta.color_label,
                         meta.flag
@@ -942,14 +1271,15 @@ impl FolderDb {
                 let mut ins_kw =
                     tx.prepare_cached("INSERT INTO keywords (path, keyword) VALUES (?1, ?2)")?;
                 for &(path, keywords) in keyword_items {
-                    del_kw.execute(rusqlite::params![path])?;
+                    let key = self.rel_key_for_str(path);
+                    del_kw.execute(rusqlite::params![key.as_str()])?;
                     let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
                     for kw in keywords {
                         let trimmed = kw.trim();
                         if trimmed.is_empty() || !seen.insert(trimmed) {
                             continue;
                         }
-                        ins_kw.execute(rusqlite::params![path, trimmed])?;
+                        ins_kw.execute(rusqlite::params![key.as_str(), trimmed])?;
                     }
                     written += 1;
                 }
@@ -973,7 +1303,12 @@ impl FolderDb {
             if let Some(exif) = rec.exif.as_ref()
                 && let Ok((size, mtime)) = file_fingerprint(&rec.dest_path)
             {
-                exif_prepared.push((rec.dest_path.to_string_lossy().into_owned(), size, mtime, exif));
+                let rel_key = if rec.dest_rel_path.is_empty() {
+                    self.rel_key_for_path(&rec.dest_path)
+                } else {
+                    rec.dest_rel_path.replace('\\', "/")
+                };
+                exif_prepared.push((rel_key, size, mtime, exif));
             }
         }
 
@@ -991,12 +1326,15 @@ impl FolderDb {
 
             for rec in records {
                 let mut touched = false;
-                let dest_path_str = rec.dest_path.to_string_lossy();
-                let rel_norm = rec.dest_rel_path.replace('\\', "/");
+                let rel_norm = if rec.dest_rel_path.is_empty() {
+                    self.rel_key_for_path(&rec.dest_path)
+                } else {
+                    rec.dest_rel_path.replace('\\', "/")
+                };
 
                 if let Some(xmp) = rec.xmp.as_ref() {
                     put_xmp.execute(rusqlite::params![
-                        dest_path_str.as_ref(),
+                        rel_norm.as_str(),
                         xmp.rating as i32,
                         xmp.color_label,
                         xmp.flag
@@ -1004,14 +1342,14 @@ impl FolderDb {
                     touched = true;
                 }
                 if let Some(keywords) = rec.keywords.as_ref() {
-                    del_kw.execute(rusqlite::params![dest_path_str.as_ref()])?;
+                    del_kw.execute(rusqlite::params![rel_norm.as_str()])?;
                     let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
                     for kw in keywords {
                         let trimmed = kw.trim();
                         if trimmed.is_empty() || !seen.insert(trimmed) {
                             continue;
                         }
-                        ins_kw.execute(rusqlite::params![dest_path_str.as_ref(), trimmed])?;
+                        ins_kw.execute(rusqlite::params![rel_norm.as_str(), trimmed])?;
                     }
                     touched = true;
                 }
@@ -1028,8 +1366,8 @@ impl FolderDb {
                 }
             }
 
-            for (path_str, size, mtime, exif) in &exif_prepared {
-                let params = exif_to_params(path_str.as_str(), *size, *mtime, exif);
+            for (key, size, mtime, exif) in &exif_prepared {
+                let params = exif_to_params(key.as_str(), *size, *mtime, exif);
                 put_exif.execute(rusqlite::params_from_iter(params.iter().map(|b| b.as_ref())))?;
             }
         }
@@ -1037,8 +1375,8 @@ impl FolderDb {
         Ok(written.max(exif_prepared.len()))
     }
 
-    /// 全量读取 keywords 真相表（扫描闭包一次性载入内存，键为完整路径字符串，
-    /// 与 set_keywords 一致）。每个路径的关键词按插入序返回。
+    /// 全量读取 keywords 真相表（扫描闭包一次性载入内存）。
+    /// 键统一归一化为相对于 `self.root` 的正斜杠相对路径，每个路径的关键词按插入序去重返回。
     pub fn all_keywords(&self) -> Result<HashMap<String, Vec<String>>, FolderDbError> {
         let conn = self.conn.lock();
         let mut stmt = conn.prepare_cached(
@@ -1049,28 +1387,53 @@ impl FolderDb {
         })?;
         let mut map: HashMap<String, Vec<String>> = HashMap::new();
         for row in rows {
-            let (path, keyword) = row?;
-            map.entry(path).or_default().push(keyword);
+            let (raw_path, keyword) = row?;
+            let key = normalize_stored_key(&self.root, &raw_path);
+            let list = map.entry(key).or_default();
+            if !list.contains(&keyword) {
+                list.push(keyword);
+            }
         }
         Ok(map)
     }
 
     /// 批量删除关键词行（文件删除后同步，对齐 delete_xmp_rows）。
     pub fn delete_keyword_rows(&self, paths: &[String]) -> Result<(), FolderDbError> {
-        let conn = self.conn.lock();
         for p in paths {
-            conn.execute("DELETE FROM keywords WHERE path = ?1", rusqlite::params![p])?;
+            let key = self.rel_key_for_str(p);
+            if let Some((child, child_rel)) = self.route_rel(&key) {
+                child.delete_keyword_rows(&[child_rel])?;
+            }
+            let conn = self.conn.lock();
+            conn.execute("DELETE FROM keywords WHERE path = ?1", rusqlite::params![key])?;
+            if key != *p {
+                conn.execute("DELETE FROM keywords WHERE path = ?1", rusqlite::params![p])?;
+            }
         }
         Ok(())
     }
 
     /// 重命名关键词行的键（文件移动/重命名后同步，对齐 rename_xmp）。
     pub fn rename_keywords(&self, old_path: &str, new_path: &str) -> Result<(), FolderDbError> {
+        let old_key = self.rel_key_for_str(old_path);
+        let new_key = self.rel_key_for_str(new_path);
+        if let (Some((old_child, old_c)), Some((new_child, new_c))) =
+            (self.route_rel(&old_key), self.route_rel(&new_key))
+            && old_child.root == new_child.root
+        {
+            return old_child.rename_keywords(&old_c, &new_c);
+        }
         let conn = self.conn.lock();
-        conn.execute(
+        let changed = conn.execute(
             "UPDATE keywords SET path = ?1 WHERE path = ?2",
-            rusqlite::params![new_path, old_path],
+            rusqlite::params![new_key, old_key],
         )?;
+        if changed == 0 && old_key != old_path {
+            conn.execute(
+                "UPDATE keywords SET path = ?1 WHERE path = ?2",
+                rusqlite::params![new_key, old_path],
+            )?;
+        }
         Ok(())
     }
 
@@ -1086,10 +1449,17 @@ impl FolderDb {
             "SELECT keyword FROM keywords WHERE path = ?1 ORDER BY rowid",
         )?;
         for (src, dst) in entries {
-            let keywords: Vec<String> = stmt
-                .query_map(rusqlite::params![src], |row| row.get::<_, String>(0))?
+            let src_key = self.rel_key_for_str(src);
+            let mut keywords: Vec<String> = stmt
+                .query_map(rusqlite::params![src_key], |row| row.get::<_, String>(0))?
                 .filter_map(|r| r.ok())
                 .collect();
+            if keywords.is_empty() && src_key != *src {
+                keywords = stmt
+                    .query_map(rusqlite::params![src], |row| row.get::<_, String>(0))?
+                    .filter_map(|r| r.ok())
+                    .collect();
+            }
             if !keywords.is_empty() {
                 target_db.set_keywords(dst, &keywords)?;
             }
@@ -1262,71 +1632,87 @@ impl FolderDb {
             .map(|e| e.full_path.to_string_lossy().to_string())
             .collect();
         let entry_rel_paths: std::collections::HashSet<String> =
-            entries.iter().map(|e| e.rel_path.clone()).collect();
+            entries.iter().map(|e| e.rel_path.replace('\\', "/")).collect();
+
+        let key_exists = |stored: &str| -> bool {
+            if is_abs_key(stored) {
+                entry_paths.contains(stored) || Path::new(stored).exists()
+            } else {
+                let norm = stored.replace('\\', "/");
+                entry_rel_paths.contains(norm.as_str()) || self.full_path_of_rel(&norm).exists()
+            }
+        };
 
         let mut stats = SyncStats::default();
         let conn = self.conn.lock();
+        let tx = conn.unchecked_transaction()?;
 
-        // ── 1. 三表删除多余行 ──
+        // ── 1. 五表删除多余行（单事务包裹，避免逐条隐式提交刷盘）──
         {
-            let mut stmt = conn.prepare_cached("SELECT path FROM exif_cache")?;
+            let mut stmt = tx.prepare_cached("SELECT path FROM exif_cache")?;
             let db_paths: Vec<String> = stmt.query_map([], |row| row.get(0))?
                 .filter_map(|r| r.ok()).collect();
             let total = db_paths.len();
+            let mut del = tx.prepare_cached("DELETE FROM exif_cache WHERE path = ?1")?;
             for (i, p) in db_paths.iter().enumerate() {
                 // 只清「不在本次扫描清单 **且磁盘上确实不存在**」的行：单层扫描时
                 // 子目录文件不在清单里但真实存在，不能当孤儿删掉（会丢用户数据）
-                if !entry_paths.contains(p.as_str()) && !Path::new(p).exists() {
-                    conn.execute("DELETE FROM exif_cache WHERE path = ?1", rusqlite::params![p])?;
+                if !key_exists(p) {
+                    del.execute(rusqlite::params![p])?;
                     stats.cache_deleted += 1;
                 }
                 on_progress(i + 1, total);
             }
         }
         {
-            let mut stmt = conn.prepare_cached("SELECT path FROM xmp_meta")?;
+            let mut stmt = tx.prepare_cached("SELECT path FROM xmp_meta")?;
             let db_paths: Vec<String> = stmt.query_map([], |row| row.get(0))?
                 .filter_map(|r| r.ok()).collect();
+            let mut del = tx.prepare_cached("DELETE FROM xmp_meta WHERE path = ?1")?;
             for p in &db_paths {
-                if !entry_paths.contains(p.as_str()) && !Path::new(p).exists() {
-                    conn.execute("DELETE FROM xmp_meta WHERE path = ?1", rusqlite::params![p])?;
+                if !key_exists(p) {
+                    del.execute(rusqlite::params![p])?;
                 }
             }
         }
         {
-            // keywords 与 xmp_meta 同键约定（完整路径）：文件已不存在的行一并清理，
+            // keywords 统一相对路径键：文件已不存在的行一并清理，
             // 防孤儿行；仍存在的文件其关键词行**保留**（真相表，随文件走）
-            let mut stmt = conn.prepare_cached("SELECT DISTINCT path FROM keywords")?;
+            let mut stmt = tx.prepare_cached("SELECT DISTINCT path FROM keywords")?;
             let db_paths: Vec<String> = stmt.query_map([], |row| row.get(0))?
                 .filter_map(|r| r.ok()).collect();
+            let mut del = tx.prepare_cached("DELETE FROM keywords WHERE path = ?1")?;
             for p in &db_paths {
-                if !entry_paths.contains(p.as_str()) && !Path::new(p).exists() {
-                    conn.execute("DELETE FROM keywords WHERE path = ?1", rusqlite::params![p])?;
+                if !key_exists(p) {
+                    del.execute(rusqlite::params![p])?;
                 }
             }
         }
         {
-            let mut stmt = conn.prepare_cached("SELECT rel_path FROM recognition")?;
+            let mut stmt = tx.prepare_cached("SELECT rel_path FROM recognition")?;
             let db_rel_paths: Vec<String> = stmt.query_map([], |row| row.get(0))?
                 .filter_map(|r| r.ok()).collect();
+            let mut del = tx.prepare_cached("DELETE FROM recognition WHERE rel_path = ?1")?;
             for rp in &db_rel_paths {
                 if !entry_rel_paths.contains(rp.as_str()) && !self.full_path_of_rel(rp).exists() {
-                    conn.execute("DELETE FROM recognition WHERE rel_path = ?1", rusqlite::params![rp])?;
+                    del.execute(rusqlite::params![rp])?;
                     stats.recognition_deleted += 1;
                 }
             }
         }
         {
-            let mut stmt = conn.prepare_cached("SELECT rel_path FROM adjustments")?;
+            let mut stmt = tx.prepare_cached("SELECT rel_path FROM adjustments")?;
             let db_rel_paths: Vec<String> = stmt.query_map([], |row| row.get(0))?
                 .filter_map(|r| r.ok()).collect();
+            let mut del = tx.prepare_cached("DELETE FROM adjustments WHERE rel_path = ?1")?;
             for rp in &db_rel_paths {
                 if !entry_rel_paths.contains(rp.as_str()) && !self.full_path_of_rel(rp).exists() {
-                    conn.execute("DELETE FROM adjustments WHERE rel_path = ?1", rusqlite::params![rp])?;
+                    del.execute(rusqlite::params![rp])?;
                     stats.adjustments_deleted += 1;
                 }
             }
         }
+        tx.commit()?;
 
         // ── 2. 新增/指纹变化 → 不在此提取 EXIF ──
         // 提取统一由 app 层 spawn_enrich_tasks 并发完成（get_or_extract_exif 原子地
@@ -1339,6 +1725,192 @@ impl FolderDb {
         }
         Ok(stats)
     }
+}
+
+/// 判断存储键是否为绝对路径（Unix `/...`、Windows `C:\...`/`C:/...` 或 UNC `\\...`）。
+fn is_abs_key(key: &str) -> bool {
+    key.starts_with('/')
+        || key.starts_with("\\\\")
+        || (key.len() >= 3
+            && key.as_bytes()[0].is_ascii_alphabetic()
+            && key.as_bytes()[1] == b':'
+            && matches!(key.as_bytes()[2], b'/' | b'\\'))
+}
+
+/// 归一化相对路径键：反斜杠转正斜杠，去掉前导 `./`。
+fn normalize_rel_str(raw: &str) -> String {
+    let mut s = raw.replace('\\', "/");
+    while let Some(rest) = s.strip_prefix("./") {
+        s = rest.to_string();
+    }
+    s
+}
+
+/// 将任意路径归一化为相对于 `root` 的正斜杠相对路径键。
+fn rel_key_for_path_with_root(root: &Path, path: &Path) -> String {
+    if let Ok(rel) = path.strip_prefix(root) {
+        return normalize_rel_str(&rel.to_string_lossy());
+    }
+    let raw = path.to_string_lossy();
+    if !is_abs_key(&raw) {
+        return normalize_rel_str(&raw);
+    }
+    // 处理符号链接或相对 root 导致的前缀形式差异
+    if let Ok(canon_root) = root.canonicalize() {
+        if let Ok(rel) = path.strip_prefix(&canon_root) {
+            return normalize_rel_str(&rel.to_string_lossy());
+        }
+        if let Some(parent) = path.parent()
+            && let Some(name) = path.file_name()
+            && let Ok(canon_parent) = parent.canonicalize()
+            && let Ok(rel_parent) = canon_parent.strip_prefix(&canon_root)
+        {
+            let joined = if rel_parent.as_os_str().is_empty() {
+                PathBuf::from(name)
+            } else {
+                rel_parent.join(name)
+            };
+            return normalize_rel_str(&joined.to_string_lossy());
+        }
+    }
+    // 兜底：字符串正斜杠前缀剥离（应对跨平台路径串）
+    let root_norm = root.to_string_lossy().replace('\\', "/");
+    let root_trimmed = root_norm.trim_end_matches('/');
+    let path_norm = raw.replace('\\', "/");
+    if let Some(rest) = path_norm.strip_prefix(root_trimmed)
+        && let Some(after_slash) = rest.strip_prefix('/')
+    {
+        return normalize_rel_str(after_slash);
+    }
+    path_norm
+}
+
+fn rel_key_for_str_with_root(root: &Path, raw: &str) -> String {
+    if !is_abs_key(raw) {
+        return normalize_rel_str(raw);
+    }
+    rel_key_for_path_with_root(root, Path::new(raw))
+}
+
+/// 尝试将旧库中存储的键（可能是旧版绝对路径）映射为当前 `root` 下的相对路径。
+/// 支持：1）同路径剥离前缀；2）文件夹改名/搬移/换盘后，按最长存在后缀自动找回。
+fn try_migrate_stored_key_to_rel(root: &Path, stored: &str) -> Option<String> {
+    if !is_abs_key(stored) {
+        return Some(normalize_rel_str(stored));
+    }
+    let direct = rel_key_for_str_with_root(root, stored);
+    if !is_abs_key(&direct) && !direct.is_empty() {
+        return Some(direct);
+    }
+    // 文件夹改名 / 搬移 / 跨平台换盘兜底：从长到短尝试路径尾部后缀，取最长且在 root 下真实存在的相对路径
+    let norm = stored.replace('\\', "/");
+    let parts: Vec<&str> = norm
+        .split('/')
+        .filter(|seg| !seg.is_empty() && !(seg.len() == 2 && seg.ends_with(':')))
+        .collect();
+    for start in 0..parts.len() {
+        let candidate = parts[start..].join("/");
+        if root.join(&candidate).exists() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// 读取阶段内存归一化（兼容只读打开未迁移的老库）。
+fn normalize_stored_key(root: &Path, stored: &str) -> String {
+    try_migrate_stored_key_to_rel(root, stored).unwrap_or_else(|| stored.replace('\\', "/"))
+}
+
+/// 打开可写库时，将旧版以绝对路径落盘的 `exif_cache` / `xmp_meta` / `keywords` 键平滑迁移为相对路径。
+/// 幂等、单事务执行；若库中已无绝对路径行则零写入直接返回。
+fn migrate_abs_paths_to_rel(conn: &mut rusqlite::Connection, root: &Path) -> Result<(), FolderDbError> {
+    let table_exists = |conn: &rusqlite::Connection, table: &str| -> bool {
+        conn.query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1 LIMIT 1",
+            rusqlite::params![table],
+            |_| Ok(true),
+        )
+        .unwrap_or(false)
+    };
+    let collect_abs = |conn: &rusqlite::Connection, table: &str, sql: &str| -> Result<Vec<String>, FolderDbError> {
+        if !table_exists(conn, table) {
+            return Ok(Vec::new());
+        }
+        let mut stmt = conn.prepare(sql)?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for r in rows {
+            let p = r?;
+            if is_abs_key(&p) {
+                out.push(p);
+            }
+        }
+        Ok(out)
+    };
+
+    let exif_abs = collect_abs(conn, "exif_cache", "SELECT path FROM exif_cache")?;
+    let xmp_abs = collect_abs(conn, "xmp_meta", "SELECT path FROM xmp_meta")?;
+    let kw_abs = collect_abs(conn, "keywords", "SELECT DISTINCT path FROM keywords")?;
+
+    if exif_abs.is_empty() && xmp_abs.is_empty() && kw_abs.is_empty() {
+        return Ok(());
+    }
+
+    let tx = conn.transaction()?;
+
+    for old in &exif_abs {
+        if let Some(rel) = try_migrate_stored_key_to_rel(root, old) {
+            let exists: bool = tx
+                .query_row(
+                    "SELECT 1 FROM exif_cache WHERE path = ?1 LIMIT 1",
+                    rusqlite::params![rel],
+                    |_| Ok(true),
+                )
+                .unwrap_or(false);
+            if exists {
+                tx.execute("DELETE FROM exif_cache WHERE path = ?1", rusqlite::params![old])?;
+            } else {
+                tx.execute(
+                    "UPDATE exif_cache SET path = ?1 WHERE path = ?2",
+                    rusqlite::params![rel, old],
+                )?;
+            }
+        }
+    }
+
+    for old in &xmp_abs {
+        if let Some(rel) = try_migrate_stored_key_to_rel(root, old) {
+            let exists: bool = tx
+                .query_row(
+                    "SELECT 1 FROM xmp_meta WHERE path = ?1 LIMIT 1",
+                    rusqlite::params![rel],
+                    |_| Ok(true),
+                )
+                .unwrap_or(false);
+            if exists {
+                tx.execute("DELETE FROM xmp_meta WHERE path = ?1", rusqlite::params![old])?;
+            } else {
+                tx.execute(
+                    "UPDATE xmp_meta SET path = ?1 WHERE path = ?2",
+                    rusqlite::params![rel, old],
+                )?;
+            }
+        }
+    }
+
+    for old in &kw_abs {
+        if let Some(rel) = try_migrate_stored_key_to_rel(root, old) {
+            tx.execute(
+                "INSERT OR IGNORE INTO keywords (path, keyword) SELECT ?1, keyword FROM keywords WHERE path = ?2 ORDER BY rowid",
+                rusqlite::params![rel, old],
+            )?;
+            tx.execute("DELETE FROM keywords WHERE path = ?1", rusqlite::params![old])?;
+        }
+    }
+
+    tx.commit()?;
+    Ok(())
 }
 
 /// u64 → i64 饱和转换（SQLite INTEGER 为有符号 64 位）。文件大小超过
@@ -2516,8 +3088,8 @@ mod tests {
         }];
         db.sync_with_scan(&entries, &|_, _| {}).unwrap();
         let all = db.all_keywords().unwrap();
-        assert!(all.get(&gone.to_string_lossy().to_string()).is_none(), "gone 的关键词行应被清理");
-        assert!(all.get(&keep.to_string_lossy().to_string()).is_some(), "keep 的关键词行应保留");
+        assert!(all.get("gone.jpg").is_none(), "gone 的关键词行应被清理");
+        assert!(all.get("keep.jpg").is_some(), "keep 的关键词行应保留");
     }
 
     #[test]
@@ -2547,7 +3119,7 @@ mod tests {
         // gone 的 exif 缓存行被清理；f 的关键词行原样保留
         assert_eq!(stats.cache_deleted, 1);
         let all = db.all_keywords().unwrap();
-        assert_eq!(all.get(&f.to_string_lossy().to_string()).unwrap(), &["鸟".to_string()]);
+        assert_eq!(all.get("f.jpg").unwrap(), &["鸟".to_string()]);
     }
 
     #[test]
@@ -2991,9 +3563,7 @@ mod tests {
             .expect("已有库应返回 Some");
         assert_eq!(ro.get_xmp(&photo).unwrap().unwrap().rating, 4);
         assert_eq!(
-            ro.all_keywords()
-                .unwrap()
-                .get(photo.to_string_lossy().as_ref()),
+            ro.all_keywords().unwrap().get("a.jpg"),
             Some(&vec!["白鹭".to_string(), "湿地".to_string()])
         );
         // 只读连接禁止写入
@@ -3078,9 +3648,7 @@ mod tests {
         assert_eq!(count, 2);
         assert_eq!(db.get_xmp(&p1).unwrap().unwrap().rating, 5);
         assert_eq!(
-            db.all_keywords()
-                .unwrap()
-                .get(p1.to_string_lossy().as_ref()),
+            db.all_keywords().unwrap().get("p1.jpg"),
             Some(&vec!["鸟".to_string(), "飞版".to_string()])
         );
 
@@ -3105,11 +3673,154 @@ mod tests {
         assert_eq!(db.get_xmp(&p2).unwrap().unwrap().rating, 3);
         assert_eq!(db.get_adjustments("sub/p2.jpg").unwrap().unwrap().exposure, 0.6);
         assert_eq!(
-            db.all_keywords()
-                .unwrap()
-                .get(p2.to_string_lossy().as_ref()),
+            db.all_keywords().unwrap().get("sub/p2.jpg"),
             Some(&vec!["翠鸟".to_string()])
         );
         assert!(db.get_exif(&p2).unwrap().is_some());
+    }
+
+    #[test]
+    fn test_migrate_abs_paths_survives_folder_rename_and_sync() {
+        let tmp = TempDir::new().unwrap();
+        let old_dir = tmp.path().join("trip_old");
+        let sub_dir = old_dir.join("day1");
+        std::fs::create_dir_all(&sub_dir).unwrap();
+        let photo = sub_dir.join("bird.jpg");
+        std::fs::write(&photo, b"fake-jpeg").unwrap();
+
+        // 先创建库，再直接用 SQL 写入旧版绝对路径行（模拟旧版本落盘）
+        {
+            let db = FolderDb::open_in_dir(&old_dir).unwrap();
+            let (size, mtime) = file_fingerprint(&photo).unwrap();
+            let old_abs = photo.to_string_lossy().to_string();
+            let conn = db.conn.lock();
+            conn.execute(
+                "INSERT INTO xmp_meta (path, rating, color_label, flag) VALUES (?1, 5, 'Green', 'Pick')",
+                rusqlite::params![old_abs],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO keywords (path, keyword) VALUES (?1, '白鹭'), (?1, '湿地')",
+                rusqlite::params![old_abs],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO exif_cache (path, file_size, mtime_ns, make) VALUES (?1, ?2, ?3, 'Sony')",
+                rusqlite::params![old_abs, size as i64, mtime as i64],
+            )
+            .unwrap();
+        }
+
+        // 模拟用户在外部把整个照片目录改名搬走
+        let new_dir = tmp.path().join("trip_renamed");
+        std::fs::rename(&old_dir, &new_dir).unwrap();
+        let moved_photo = new_dir.join("day1/bird.jpg");
+
+        // 重新打开目录：应自动将旧绝对路径迁移为相对路径 day1/bird.jpg
+        let db = FolderDb::open_in_dir(&new_dir).unwrap();
+        let (size, mtime) = file_fingerprint(&moved_photo).unwrap();
+        let entries = vec![FileEntry {
+            full_path: moved_photo.clone(),
+            rel_path: "day1/bird.jpg".into(),
+            file_size: size,
+            mtime_ns: mtime as i64,
+            format: ImageFormat::Jpeg,
+        }];
+        db.sync_with_scan(&entries, &|_, _| {}).unwrap();
+
+        assert_eq!(db.get_xmp(&moved_photo).unwrap().unwrap().rating, 5);
+        assert_eq!(
+            db.all_keywords().unwrap().get("day1/bird.jpg"),
+            Some(&vec!["白鹭".to_string(), "湿地".to_string()])
+        );
+        assert_eq!(
+            db.get_exif(&moved_photo)
+                .unwrap()
+                .unwrap()
+                .camera
+                .make
+                .as_deref(),
+            Some("Sony")
+        );
+    }
+
+    #[test]
+    fn test_readonly_open_normalizes_legacy_abs_keys() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().join("card");
+        std::fs::create_dir_all(&dir).unwrap();
+        let photo = dir.join("DSC001.JPG");
+        std::fs::write(&photo, b"jpg").unwrap();
+
+        {
+            let db = FolderDb::open_in_dir(&dir).unwrap();
+            let conn = db.conn.lock();
+            // 模拟另一台机器/旧挂载点写入的绝对路径
+            let legacy_abs = "D:\\DCIM\\card\\DSC001.JPG";
+            conn.execute(
+                "INSERT INTO xmp_meta (path, rating, color_label, flag) VALUES (?1, 4, 'Red', 'Pick')",
+                rusqlite::params![legacy_abs],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO keywords (path, keyword) VALUES (?1, '翠鸟')",
+                rusqlite::params![legacy_abs],
+            )
+            .unwrap();
+        }
+
+        let ro = FolderDb::open_readonly_in_dir(&dir).unwrap().unwrap();
+        assert_eq!(ro.all_xmp_meta().unwrap().get("DSC001.JPG").unwrap().rating, 4);
+        assert_eq!(
+            ro.all_keywords().unwrap().get("DSC001.JPG"),
+            Some(&vec!["翠鸟".to_string()])
+        );
+    }
+
+    #[test]
+    fn test_subdir_routing_writes_to_direct_parent_folder_db() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("Photos");
+        let sub = root.join("2026-05");
+        std::fs::create_dir_all(&sub).unwrap();
+        let photo = sub.join("egret.jpg");
+        std::fs::write(&photo, b"jpg").unwrap();
+
+        // 在父目录以路由模式写入子目录照片的标记、关键词与调整参数
+        let parent_db = FolderDb::open_in_dir(&root).unwrap().with_subdir_routing();
+        parent_db
+            .put_xmp(
+                &photo,
+                &XmpMetadata {
+                    rating: 5,
+                    color_label: "Green".into(),
+                    flag: "Pick".into(),
+                },
+            )
+            .unwrap();
+        parent_db
+            .set_keywords(&photo.to_string_lossy(), &["白鹭".into()])
+            .unwrap();
+        parent_db
+            .put_adjustments(
+                "2026-05/egret.jpg",
+                &AdjustParams {
+                    exposure: 0.8,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        // 单独打开子目录库应直接读到完全一致的数据（零分裂）
+        let child_db = FolderDb::open_in_dir(&sub).unwrap();
+        assert_eq!(child_db.get_xmp(&photo).unwrap().unwrap().rating, 5);
+        assert_eq!(
+            child_db.all_keywords().unwrap().get("egret.jpg"),
+            Some(&vec!["白鹭".to_string()])
+        );
+        assert_eq!(
+            child_db.get_adjustments("egret.jpg").unwrap().unwrap().exposure,
+            0.8
+        );
     }
 }

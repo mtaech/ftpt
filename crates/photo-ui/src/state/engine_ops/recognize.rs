@@ -47,7 +47,11 @@ pub fn start_recognizer_idle_watch(state_entity: Entity<AppState>, cx: &mut App)
 
         let taken = async_cx.update(|cx| {
             state_entity.update(cx, |state, cx| {
-                let busy = state.is_recognizing || state.region_recognizing;
+                let quick_busy = state
+                    .quick_identify_session
+                    .as_ref()
+                    .is_some_and(|s| s.read(cx).is_recognizing());
+                let busy = state.is_recognizing || state.region_recognizing || quick_busy;
                 if busy {
                     state.recognizer_last_used = Instant::now();
                 }
@@ -136,15 +140,16 @@ fn persist_recognitions(
         }
     }
     if let Some(gdb) = global_db {
-        let folder_str = dir.to_string_lossy().to_string();
         for entry in entries {
+            let (folder_str, file_rel) =
+                photo_engine::global_db::canonical_photo_key(dir, &entry.rel_path);
             let rows = SpeciesRow::from_recognition(
                 &folder_str,
-                &entry.rel_path,
+                &file_rel,
                 &entry.recognition,
                 entry.date_taken.as_deref(),
             );
-            if let Err(e) = gdb.replace_photo_rows(&folder_str, &entry.rel_path, &rows) {
+            if let Err(e) = gdb.replace_photo_rows(&folder_str, &file_rel, &rows) {
                 tracing::warn!("同步 global.db 识别索引失败 {}: {e}", entry.rel_path);
             }
         }
@@ -226,7 +231,7 @@ fn apply_recognition_meta(
 const BACKEND_LABEL: &str = "BioCLIP（全物种）";
 
 /// 确保常驻识别器已装配（**在后台线程调用**；已装配则原地热更新地区掩码）。
-fn ensure_recognizer(
+pub(crate) fn ensure_recognizer(
     slot: &SharedRecognizer,
     models_dir: &Path,
     catalog_db: &Path,

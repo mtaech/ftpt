@@ -191,6 +191,156 @@ pub fn pick_folder_async(
     .detach();
 }
 
+/// 单张图片选择器允许的扩展名（覆盖常见成图与主流相机 RAW）。
+pub const IMAGE_PICKER_EXTENSIONS: &[&str] = &[
+    "jpg", "jpeg", "png", "webp", "bmp", "tif", "tiff", "gif", "heif", "heic", "cr2", "cr3",
+    "nef", "arw", "rw2", "orf", "raf", "dng",
+];
+
+fn kdialog_image_filter() -> String {
+    let patterns: Vec<String> = IMAGE_PICKER_EXTENSIONS
+        .iter()
+        .flat_map(|ext| [format!("*.{ext}"), format!("*.{}", ext.to_ascii_uppercase())])
+        .collect();
+    format!("图片文件 ({})", patterns.join(" "))
+}
+
+fn zenity_image_filter() -> String {
+    let patterns: Vec<String> = IMAGE_PICKER_EXTENSIONS
+        .iter()
+        .flat_map(|ext| [format!("*.{ext}"), format!("*.{}", ext.to_ascii_uppercase())])
+        .collect();
+    format!("--file-filter=图片文件 | {}", patterns.join(" "))
+}
+
+fn run_image_picker(kind: PickerKind, start: Option<&Path>) -> Result<Option<PathBuf>, RunErr> {
+    let mut cmd = match kind {
+        PickerKind::Kdialog => {
+            let mut c = Command::new("kdialog");
+            c.arg("--getopenfilename");
+            if let Some(dir) = start {
+                c.arg(dir);
+            } else {
+                c.arg("");
+            }
+            c.arg(kdialog_image_filter());
+            c
+        }
+        PickerKind::Zenity => {
+            let mut c = Command::new("zenity");
+            c.arg("--file-selection");
+            if let Some(dir) = start {
+                c.arg(format!("--filename={}/", dir.display()));
+            }
+            c.arg(zenity_image_filter());
+            c
+        }
+    };
+
+    let out = cmd.output().map_err(|e| {
+        if e.kind() == io::ErrorKind::NotFound {
+            RunErr::NotFound
+        } else {
+            RunErr::Failed(e.to_string())
+        }
+    })?;
+
+    if out.status.success() {
+        return Ok(parse_picker_output(&out.stdout));
+    }
+    if out.status.code() == Some(1) {
+        return Ok(None);
+    }
+    let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    Err(RunErr::Failed(if err.is_empty() {
+        format!("选择图片失败（退出码 {:?}）", out.status.code())
+    } else {
+        err
+    }))
+}
+
+/// 阻塞式弹单张图片选择框（**必须在独立 OS 线程调用**）。
+pub fn pick_image_file(start: Option<&Path>) -> Result<Option<PathBuf>, String> {
+    #[cfg(target_os = "linux")]
+    {
+        let kde = std::env::var("XDG_CURRENT_DESKTOP")
+            .map(|v| v.to_ascii_uppercase().contains("KDE"))
+            .unwrap_or(false);
+        let mut failure: Option<String> = None;
+        for kind in picker_order(kde) {
+            match run_image_picker(kind, start) {
+                Ok(Some(path)) => return Ok(Some(path)),
+                Ok(None) => return Ok(None),
+                Err(RunErr::NotFound) => continue,
+                Err(RunErr::Failed(msg)) => failure = Some(msg),
+            }
+        }
+        tracing::warn!(
+            "kdialog / zenity 都不可用（{:?}），退回 rfd 文件对话框",
+            failure
+        );
+        let mut dialog = rfd::FileDialog::new().add_filter("图片文件", IMAGE_PICKER_EXTENSIONS);
+        if let Some(dir) = start {
+            dialog = dialog.set_directory(dir);
+        }
+        Ok(dialog.pick_file())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let mut dialog = rfd::FileDialog::new().add_filter("图片文件", IMAGE_PICKER_EXTENSIONS);
+        if let Some(dir) = start {
+            dialog = dialog.set_directory(dir);
+        }
+        Ok(dialog.pick_file())
+    }
+}
+
+/// 在独立线程弹单张图片选择框，回到前台把结果交给回调。
+pub fn pick_image_file_async<V: 'static>(
+    window: &mut Window,
+    cx: &mut Context<V>,
+    on_picked: impl FnOnce(Entity<V>, &mut Window, &mut App, PathBuf) + 'static,
+    on_error: impl FnOnce(Entity<V>, &mut App, String) + 'static,
+) {
+    cx.spawn_in(window, async move |weak, async_cx| {
+        let rx: Receiver<Result<Option<PathBuf>, String>> = {
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::Builder::new()
+                .name("image-picker".into())
+                .spawn(move || {
+                    let _ = tx.send(pick_image_file(None));
+                })
+                .ok();
+            rx
+        };
+        let picked = loop {
+            match rx.try_recv() {
+                Ok(result) => break result,
+                Err(TryRecvError::Empty) => {
+                    async_cx
+                        .background_executor()
+                        .timer(Duration::from_millis(80))
+                        .await;
+                }
+                Err(TryRecvError::Disconnected) => {
+                    break Err("文件对话框线程异常退出".to_string());
+                }
+            }
+        };
+        let _ = async_cx.update(|window, cx| {
+            let Some(entity) = weak.upgrade() else {
+                return;
+            };
+            match picked {
+                Ok(Some(path)) => on_picked(entity, window, cx, path),
+                Ok(None) => {}
+                Err(msg) => on_error(entity, cx, msg),
+            }
+        });
+    })
+    .detach();
+}
+
 #[cfg(test)]
 mod tests {
     use super::{PickerKind, parse_picker_output, picker_order};
@@ -213,5 +363,13 @@ mod tests {
         assert_eq!(parse_picker_output(b"\n  /tmp/x\n"), Some(PathBuf::from("/tmp/x")));
         assert_eq!(parse_picker_output(b""), None, "取消时没有输出");
         assert_eq!(parse_picker_output(b"   \n\n"), None);
+    }
+
+    #[test]
+    fn test_image_picker_filters_include_common_and_raw_extensions() {
+        let k = super::kdialog_image_filter();
+        let z = super::zenity_image_filter();
+        assert!(k.contains("*.jpg") && k.contains("*.JPG") && k.contains("*.cr3"));
+        assert!(z.starts_with("--file-filter=") && z.contains("*.png") && z.contains("*.RW2"));
     }
 }

@@ -6,6 +6,7 @@ pub mod delete_confirm;
 pub mod duplicates_dialog;
 pub mod export_dialog;
 pub mod import_dialog;
+pub mod quick_identify_dialog;
 pub mod rename_dialog;
 pub mod settings;
 

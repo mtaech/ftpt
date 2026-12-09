@@ -31,7 +31,7 @@ pub fn render_filmstrip(
     // 切图（键盘 / 网格点击 / 统计跳转…）后把当前那张滚进可视区：用户报「切换到单张的
     // 时候底下的滚动条没有同步定位」。视口尺寸要等本帧布局完才有，所以真正的偏移放 defer 里做
     // （与筛选栏同步候选同一手法）；只在「扫描世代 / 主选中项」变化后做一次，手动拖动不会被打断。
-    let sync_key = (state.scan_generation, active_idx);
+    let sync_key = (state.scan_generation, state.pipeline_version, active_idx);
     if state.filmstrip_synced.get() != Some(sync_key) {
         cx.defer_in(window, move |state, _window, cx| {
             if state.filmstrip_synced.get() == Some(sync_key) {

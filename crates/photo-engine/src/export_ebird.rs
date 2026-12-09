@@ -72,7 +72,7 @@ pub fn build_rows(dir: &Path) -> Result<Vec<EbirdRow>, EbirdError> {
     let db = FolderDb::open_in_dir(dir)?;
     let recs = db.all_recognitions()?;
     let exif_map = db.all_exif()?;
-    // exif_cache 键为写入时的完整路径串（Windows 反斜杠/大小写），归一化后查表
+    // exif_cache 键为相对于目录根的正斜杠路径（统一相对路径约定），归一化后按 rel_path 查表
     let exif_norm: HashMap<String, ExifMetadata> = exif_map
         .into_iter()
         .map(|(k, v)| (norm_key(&k), v.exif))
@@ -90,7 +90,9 @@ pub fn build_rows(dir: &Path) -> Result<Vec<EbirdRow>, EbirdError> {
         let Some(taxon) = rec.taxon.as_ref() else { continue };
 
         let full_path = dir.join(&rel_path);
-        let exif = exif_norm.get(&norm_key(&full_path.to_string_lossy()));
+        let exif = exif_norm
+            .get(&norm_key(&rel_path))
+            .or_else(|| exif_norm.get(&norm_key(&full_path.to_string_lossy())));
         let (lat, lon) = row_gps(exif);
         file_rows.push(FileRow {
             rel_path,

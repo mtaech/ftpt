@@ -1,94 +1,95 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
   <defs>
-    <!-- 内海报画幅裁剪区（保留等宽纯白内框与强黑圆角外框，浅/深桌面四角轮廓同样干脆） -->
-    <clipPath id="posterClip">
-      <rect x="52" y="52" width="408" height="408" rx="78" ry="78"/>
+    <!-- Photo Tool 应用图标：纯黑白灰阶精密光学镜头（6 叶机械光圈）+ 镜心极简飞羽 -->
+    <linearGradient id="chassisGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#1E1E22"/>
+      <stop offset="50%" stop-color="#111113"/>
+      <stop offset="100%" stop-color="#070709"/>
+    </linearGradient>
+
+    <linearGradient id="outerRingGrad" x1="0.2" y1="0" x2="0.8" y2="1">
+      <stop offset="0%" stop-color="#4A4A52"/>
+      <stop offset="35%" stop-color="#1A1A1E"/>
+      <stop offset="70%" stop-color="#0C0C0E"/>
+      <stop offset="100%" stop-color="#38383E"/>
+    </linearGradient>
+
+    <linearGradient id="bevelGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.34"/>
+      <stop offset="50%" stop-color="#FFFFFF" stop-opacity="0.05"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.16"/>
+    </linearGradient>
+
+    <radialGradient id="glassGrad" cx="40%" cy="32%" r="68%">
+      <stop offset="0%" stop-color="#28282E"/>
+      <stop offset="52%" stop-color="#101014"/>
+      <stop offset="88%" stop-color="#060608"/>
+      <stop offset="100%" stop-color="#18181C"/>
+    </radialGradient>
+
+    <linearGradient id="glareGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.24"/>
+      <stop offset="55%" stop-color="#FFFFFF" stop-opacity="0.05"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
+    </linearGradient>
+
+    <clipPath id="apertureClip">
+      <circle cx="256" cy="256" r="144"/>
     </clipPath>
 
-    <!-- 构成主义完整实心黑圆盘（干净无擦边，乌鸦穿入圆盘处形成强正负形黑白反转） -->
-    <clipPath id="discClip">
-      <circle cx="192" cy="210" r="122"/>
-    </clipPath>
-
-    <!-- 底部构成主义栖木梁裁剪区（尾羽斜穿栖木梁处同步正负形反白） -->
-    <clipPath id="perchClip">
-      <rect x="66" y="388" width="394" height="22"/>
-    </clipPath>
-
-    <!-- 乌鸦侧面剪影主体：平顶硬朗冠线 + 粗壮微弯匕首状鸦喙 + 昂挺胸廓 + 利落脊背与楔形尾羽 -->
-    <path id="crowSilhouette" d="
-      M 244,110
-      L 292,100
-      L 324,114
-      L 338,126
-      Q 384,124 426,152
-      L 340,158
-      L 330,174
-      L 326,192
-      L 342,238
-      L 328,290
-      L 290,330
-      L 230,342
-      L 198,340
-      L 116,436
-      L 82,414
-      L 156,282
-      L 196,196
-      L 224,138
-      Z
-    "/>
-
-    <!-- 乌鸦硬朗几何双足（羽毛股节 + 利落斜撑跗跖 + 抓握横爪） -->
-    <g id="crowLegs">
-      <!-- 后腿 -->
-      <polygon points="234,334 256,334 247,352 239,352"/>
-      <polygon points="240,348 252,348 262,392 250,392"/>
-      <polygon points="242,382 276,382 280,392 242,392"/>
-      <!-- 前腿 -->
-      <polygon points="272,326 296,322 290,348 278,348"/>
-      <polygon points="280,344 292,344 308,392 296,392"/>
-      <polygon points="288,382 328,382 332,392 288,392"/>
-    </g>
+    <!-- 6 片互不重叠的机械光圈叶片遮罩 -->
+    <mask id="bladesMask">
+      <circle cx="256" cy="256" r="144" fill="#FFFFFF"/>
+      <polygon points="256,154 344,205 344,307 256,358 168,307 168,205" fill="#000000"/>
+      <g stroke="#000000" stroke-width="5.5" stroke-linecap="round">
+        <line x1="256" y1="154" x2="168" y2="103"/>
+        <line x1="344" y1="205" x2="344" y2="103"/>
+        <line x1="344" y1="307" x2="432" y2="256"/>
+        <line x1="256" y1="358" x2="344" y2="409"/>
+        <line x1="168" y1="307" x2="168" y2="409"/>
+        <line x1="168" y1="205" x2="80" y2="256"/>
+      </g>
+    </mask>
   </defs>
 
-  <!-- 1. 纯白圆角图标底板 -->
-  <rect x="28" y="28" width="456" height="456" rx="102" ry="102" fill="#FAFAFA"/>
+  <!-- 1. 机身圆角底板 + 极细倒角高光 -->
+  <rect x="24" y="24" width="464" height="464" rx="108" ry="108" fill="url(#chassisGrad)"/>
+  <rect x="25.5" y="25.5" width="461" height="461" rx="106.5" ry="106.5" fill="none" stroke="url(#bevelGrad)" stroke-width="3"/>
 
-  <!-- 2. 内部构成主义黑白海报构图 -->
-  <g clip-path="url(#posterClip)">
-    <!-- 2a. 构成主义完整实心黑圆盘（暗合镜头光圈与俄式构成主义几何圆构图） -->
-    <circle cx="192" cy="210" r="122" fill="#0B0B0C"/>
+  <!-- 右上机身指示圆点 -->
+  <circle cx="420" cy="92" r="9.5" fill="#FFFFFF" fill-opacity="0.88"/>
 
-    <!-- 2b. 右上克制构成主义秩序标尺块（完全落在圆角安全区内，无弧边残缺） -->
-    <rect x="356" y="76" width="58" height="14" fill="#0B0B0C"/>
-    <rect x="400" y="76" width="14" height="36" fill="#0B0B0C"/>
+  <!-- 2. 外镜筒金属倒角环与中层消光阶 -->
+  <circle cx="256" cy="256" r="178" fill="url(#outerRingGrad)"/>
+  <circle cx="256" cy="256" r="177" fill="none" stroke="#FFFFFF" stroke-opacity="0.22" stroke-width="2"/>
+  <circle cx="256" cy="256" r="154" fill="#0A0A0C"/>
+  <circle cx="256" cy="256" r="153" fill="none" stroke="#FFFFFF" stroke-opacity="0.12" stroke-width="2"/>
 
-    <!-- 2c. 底部构成主义水平栖木梁 + 右下梯形重块配重 + 下缘平衡细条 -->
-    <rect x="66" y="388" width="394" height="22" fill="#0B0B0C"/>
-    <polygon points="354,410 460,410 460,460 322,460" fill="#0B0B0C"/>
-    <rect x="176" y="428" width="120" height="12" fill="#0B0B0C"/>
-
-    <!-- 2d. 乌鸦剪影主层：白底区域为纯黑实心剪影 -->
-    <use href="#crowSilhouette" fill="#0B0B0C"/>
-    <use href="#crowLegs" fill="#0B0B0C"/>
-
-    <!-- 2e. 构成主义正负形反转 1：乌鸦落入实心黑圆盘内部的部分反转为纯白 -->
-    <g clip-path="url(#discClip)">
-      <use href="#crowSilhouette" fill="#FAFAFA"/>
-      <!-- 反白折翼区：严格平行于乌鸦脊背倾角的黑色构成主义折翼结构条（下端锚接圆缘） -->
-      <polygon points="262,174 276,182 184,334 170,326" fill="#0B0B0C"/>
-    </g>
-
-    <!-- 2f. 构成主义正负形反转 2：尾羽斜切穿过黑色水平栖木梁处同步反白 -->
-    <g clip-path="url(#perchClip)">
-      <use href="#crowSilhouette" fill="#FAFAFA"/>
-    </g>
-
-    <!-- 2g. 锐利极简几何眼（纯白实心正圆，聚焦灵动） -->
-    <circle cx="302" cy="129" r="8.5" fill="#FAFAFA"/>
+  <!-- 3. 内光学镜腔 + 6 叶机械光圈 + 弧形玻璃反光 -->
+  <circle cx="256" cy="256" r="144" fill="url(#glassGrad)"/>
+  <circle cx="256" cy="256" r="144" fill="#232328" mask="url(#bladesMask)"/>
+  <polygon points="256,154 344,205 344,307 256,358 168,307 168,205" fill="#070709" stroke="#FFFFFF" stroke-opacity="0.2" stroke-width="2"/>
+  <g clip-path="url(#apertureClip)">
+    <path d="M 118,224 A 142,142 0 0,1 328,128 C 266,156 194,196 118,224 Z" fill="url(#glareGrad)"/>
   </g>
 
-  <!-- 3. 均等粗细纯黑圆角外框（浅色与深色桌面/任务栏四角边界同样干脆利落） -->
-  <rect x="34" y="34" width="444" height="444" rx="96" ry="96" fill="none" stroke="#0B0B0C" stroke-width="12"/>
+  <!-- 4. 镜心极简飞羽（自然羽裂缺口 + 中央羽轴负形） -->
+  <g fill="#FFFFFF">
+    <path d="
+      M 206,314
+      C 214,274 234,234 268,206
+      C 282,195 298,190 314,190
+      C 314,208 308,224 298,238
+      L 276,246
+      L 292,252
+      C 282,268 268,282 252,292
+      L 234,292
+      L 244,298
+      C 232,306 218,311 206,314
+      Z
+    "/>
+    <path d="M 192,324 C 216,294 248,256 296,208" fill="none" stroke="#070709" stroke-width="5.5" stroke-linecap="round"/>
+    <path d="M 192,324 L 210,308" fill="none" stroke="#FFFFFF" stroke-width="5.5" stroke-linecap="round"/>
+  </g>
 </svg>

@@ -17,6 +17,7 @@ pub mod filmstrip;
 pub mod filter;
 pub mod histogram;
 pub mod preview_math;
+pub mod quick_identify;
 pub mod recognizer;
 pub mod region;
 pub mod sort;

@@ -56,7 +56,8 @@ pub use detect::{
     map_tile_bbox_to_full,
 };
 pub use pipeline::{
-    ProgressCallback, RecognitionProgress, RecognizeInput, RecognizeMode, RecognizeOptions,
+    ClassifierMode, ProgressCallback, RecognitionProgress, RecognizeInput, RecognizeMode,
+    RecognizeOptions,
 };
 
 // ---------------------------------------------------------------------------

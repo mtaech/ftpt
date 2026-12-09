@@ -73,7 +73,19 @@ pub enum RecognizeMode {
     Region(BBox),
 }
 
-/// 识别管线选项（切片策略、主体上限与小裁片保护阈值），默认与原行为完全兼容。
+/// 识别分类器选择模式（默认 `Auto`：高分鸟框智能分流 BirdTrace，非鸟走 BioCLIP 2）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ClassifierMode {
+    #[default]
+    Auto,
+    /// 强制专职鸟类模型（BirdTrace-FastViT-MA36-10K）：自动检测、整图兜底与手动框选均直走 BirdTrace
+    /// （未加载 `birdtrace.onnx` 时回退 BioCLIP 2）
+    BirdTraceOnly,
+    /// 强制全物种模型（BioCLIP 2）：跳过 BirdTrace，全部走 BioCLIP 2
+    BioClipOnly,
+}
+
+/// 识别管线选项（切片策略、主体上限、小裁片保护阈值与分类器选择），默认与原行为完全兼容。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RecognizeOptions {
     /// 群鸟切片检测模式（默认 [`detect::TileDetectionMode::Auto`]）
@@ -82,6 +94,8 @@ pub struct RecognizeOptions {
     pub max_subjects: usize,
     /// 小裁片保护的像素短边下限（按外扩前原始框计算；默认 32px，0 表示关闭保护）
     pub min_crop_short_side: u32,
+    /// 分类器选择模式（默认 [`ClassifierMode::Auto`]）
+    pub classifier_mode: ClassifierMode,
 }
 
 impl Default for RecognizeOptions {
@@ -90,6 +104,7 @@ impl Default for RecognizeOptions {
             tile_detection: detect::TileDetectionMode::Auto,
             max_subjects: detect::MAX_SUBJECTS,
             min_crop_short_side: bioclip::DEFAULT_MIN_CROP_SHORT_SIDE,
+            classifier_mode: ClassifierMode::Auto,
         }
     }
 }
@@ -221,7 +236,7 @@ pub(crate) fn recognize_input_with_options(
     detection_session: &mut Session,
     mut bird_detection_session: Option<&mut Session>,
     classifier: &mut dyn Classifier,
-    mut bird_classifier: Option<&mut (dyn Classifier + 'static)>,
+    bird_classifier: Option<&mut (dyn Classifier + 'static)>,
     catalog: &CatalogDb,
     input: RecognizeInput<'_>,
     mode: RecognizeMode,
@@ -260,24 +275,34 @@ pub(crate) fn recognize_input_with_options(
         }
     };
 
+    let mut bird_classifier = match options.classifier_mode {
+        ClassifierMode::BioClipOnly => None,
+        ClassifierMode::BirdTraceOnly if bird_classifier.is_none() => {
+            tracing::warn!("[识别] 已请求仅用 BirdTrace，但 BirdTrace 模型未加载，回退 BioCLIP 2");
+            None
+        }
+        ClassifierMode::Auto | ClassifierMode::BirdTraceOnly => bird_classifier,
+    };
+
     match mode {
-        // ---- 手动框选模式：跳过检测，单主体分类（BioCLIP 确认为鸟纲时再由 BirdTrace 精认）----
+        // ---- 手动框选模式：跳过检测，按分类器模式分类 ----
         RecognizeMode::Region(bbox) => {
             report_progress(on_progress, 0.2, "图片加载完成");
             report_progress(on_progress, 0.5, "分类中");
-            let subject = classify_single_subject_with_bird_refine(
+            let subject = classify_single_for_mode(
                 classifier,
                 bird_classifier.as_deref_mut(),
                 catalog,
                 &img,
                 bbox,
                 0,
+                options.classifier_mode,
             );
             report_progress(on_progress, 0.85, "结果整理中");
             Ok(build_recognition(vec![subject], recognized_at))
         }
 
-        // ---- 焦点优先路径：跳过检测，用相机对焦点 ROI 直接分类（BioCLIP 确认为鸟纲时由 BirdTrace 精认）----
+        // ---- 焦点优先路径：跳过检测，用相机对焦点 ROI 直接分类 ----
         RecognizeMode::Auto {
             focus_override: Some(fp),
         } => {
@@ -286,13 +311,14 @@ pub(crate) fn recognize_input_with_options(
             let bbox = focus_to_bbox(&fp);
             report_progress(on_progress, 0.5, "检测完成");
             report_progress(on_progress, 0.7, "分类中");
-            let subject = classify_single_subject_with_bird_refine(
+            let subject = classify_single_for_mode(
                 classifier,
                 bird_classifier.as_deref_mut(),
                 catalog,
                 &img,
                 bbox,
                 0,
+                options.classifier_mode,
             );
             report_progress(on_progress, 0.85, "结果整理中");
             Ok(build_recognition(vec![subject], recognized_at))
@@ -367,30 +393,33 @@ pub(crate) fn recognize_input_with_options(
             let effective_max_subjects = options.effective_max_subjects(tiled);
             report_progress(on_progress, 0.5, "检测完成");
 
-            // 检测无框 → 直接退回整图识别（BioCLIP 全物种标签空间支持整图兜底）
+            // 检测无框 → 直接退回整图识别
             if detections.is_empty() {
                 tracing::debug!("[识别] {base_name} 未检出主体，退回整图识别");
                 report_progress(on_progress, 0.5, "整图识别");
-                let subject = classify_single_subject(
+                let subject = classify_single_for_mode(
                     classifier,
+                    bird_classifier.as_deref_mut(),
                     catalog,
                     &img,
                     BBox::new(0.0, 0.0, 1.0, 1.0),
                     0,
+                    options.classifier_mode,
                 );
                 report_progress(on_progress, 0.85, "结果整理中");
                 return Ok(build_recognition(vec![subject], recognized_at));
             }
 
-            // 小裁片保护（跳过无意义硬猜，直接转 NeedsReview(Detection)）+ 批量分类（鸟框按策略分流 BirdTrace）
+            // 小裁片保护 + 按分类器模式批量分类
             report_progress(on_progress, 0.7, "分类中");
-            let classified = classify_detections_batch_guarded(
+            let classified = classify_detections_for_mode(
                 classifier,
                 bird_classifier.as_deref_mut(),
                 catalog,
                 &img,
                 &detections,
                 options.min_crop_short_side,
+                options.classifier_mode,
             );
 
             // 先交叉验证剔除粗类/细类不自洽的误检框，再清理伴生枝叶背景 + 跨类去重 + 动态上限截断
@@ -423,13 +452,14 @@ pub(crate) fn recognize_input_with_options(
                     &options,
                 );
                 if !rescue_dets.is_empty() {
-                    let rescue_classified = classify_detections_batch_guarded(
+                    let rescue_classified = classify_detections_for_mode(
                         classifier,
                         bird_classifier.as_deref_mut(),
                         catalog,
                         &img,
                         &rescue_dets,
                         options.min_crop_short_side,
+                        options.classifier_mode,
                     );
                     let rescue_classes: Vec<&str> =
                         rescue_dets.iter().map(|d| d.class_name).collect();
@@ -447,12 +477,14 @@ pub(crate) fn recognize_input_with_options(
                     detections.len()
                 );
                 report_progress(on_progress, 0.8, "整图识别");
-                let subject = classify_single_subject(
+                let subject = classify_single_for_mode(
                     classifier,
+                    bird_classifier.as_deref_mut(),
                     catalog,
                     &img,
                     BBox::new(0.0, 0.0, 1.0, 1.0),
                     0,
+                    options.classifier_mode,
                 );
                 report_progress(on_progress, 0.85, "结果整理中");
                 return Ok(build_recognition(vec![subject], recognized_at));
@@ -909,6 +941,72 @@ fn classify_subjects_batch_guarded(
 }
 
 /// 单主体分类（整图兜底路径，仅用全物种 BioCLIP 2，避免非鸟整图触发 BirdTrace 误报）。
+/// 按分类器模式分发检测框批量分类。
+fn classify_detections_for_mode(
+    classifier: &mut dyn Classifier,
+    bird_classifier: Option<&mut (dyn Classifier + 'static)>,
+    catalog: &CatalogDb,
+    img: &DynamicImage,
+    detections: &[detect::DetectionResult],
+    min_crop_short_side: u32,
+    mode: ClassifierMode,
+) -> Vec<SubjectRecognition> {
+    match mode {
+        ClassifierMode::BioClipOnly => {
+            let bboxes: Vec<BBox> = detections.iter().map(|d| d.bbox).collect();
+            classify_subjects_batch_guarded(classifier, catalog, img, &bboxes, min_crop_short_side)
+        }
+        ClassifierMode::BirdTraceOnly => {
+            let bboxes: Vec<BBox> = detections.iter().map(|d| d.bbox).collect();
+            if let Some(bc) = bird_classifier {
+                classify_subjects_batch_guarded(bc, catalog, img, &bboxes, min_crop_short_side)
+            } else {
+                classify_subjects_batch_guarded(
+                    classifier,
+                    catalog,
+                    img,
+                    &bboxes,
+                    min_crop_short_side,
+                )
+            }
+        }
+        ClassifierMode::Auto => classify_detections_batch_guarded(
+            classifier,
+            bird_classifier,
+            catalog,
+            img,
+            detections,
+            min_crop_short_side,
+        ),
+    }
+}
+
+/// 按分类器模式分发单框 / 整图兜底分类。
+fn classify_single_for_mode(
+    classifier: &mut dyn Classifier,
+    bird_classifier: Option<&mut (dyn Classifier + 'static)>,
+    catalog: &CatalogDb,
+    img: &DynamicImage,
+    bbox: BBox,
+    index: u32,
+    mode: ClassifierMode,
+) -> SubjectRecognition {
+    match mode {
+        ClassifierMode::BioClipOnly => classify_single_subject(classifier, catalog, img, bbox, index),
+        ClassifierMode::BirdTraceOnly => {
+            if let Some(bc) = bird_classifier {
+                classify_single_subject(bc, catalog, img, bbox, index)
+            } else {
+                classify_single_subject(classifier, catalog, img, bbox, index)
+            }
+        }
+        ClassifierMode::Auto => {
+            classify_single_subject_with_bird_refine(classifier, bird_classifier, catalog, img, bbox, index)
+        }
+    }
+}
+
+/// 分类单张图片中指定区域（不含智能鸟类精认；仅供 `BioClipOnly` / `BirdTraceOnly` 及回退调用）。
 fn classify_single_subject(
     classifier: &mut dyn Classifier,
     catalog: &CatalogDb,
@@ -1040,7 +1138,8 @@ pub(crate) fn stage_to_status(
 #[cfg(test)]
 mod tests {
     use super::{
-        RecognizeOptions, build_recognition, classify_detections_batch_guarded,
+        ClassifierMode, RecognizeOptions, build_recognition, classify_detections_batch_guarded,
+        classify_detections_for_mode, classify_single_for_mode,
         classify_single_subject_with_bird_refine, classify_subjects_batch_guarded,
         cross_validate_subjects, dedup_and_cap_subjects, focus_to_bbox, prune_subjects,
         prune_subjects_with_limit, should_route_direct_to_bird_specialist, stage_to_status,
@@ -1795,5 +1894,71 @@ mod tests {
         let pruned = prune_subjects(classified, &["bird", "bird"]);
         assert_eq!(pruned.len(), 1, "树叶误检鸟框必须被交叉验证剔除");
         assert_eq!(pruned[0].bbox, real_distant_bird);
+    }
+
+    #[test]
+    fn test_classifier_mode_routing_controls_single_and_batch_dispatch() {
+        let (_dir, catalog) = temp_empty_catalog();
+        let img = image::DynamicImage::ImageRgb8(image::RgbImage::new(800, 600));
+        let bbox = BBox::new(0.2, 0.2, 0.6, 0.6);
+        let dets = vec![detect::DetectionResult {
+            bbox,
+            raw_score: 0.45,
+            class_name: "bird",
+        }];
+
+        // BioClipOnly：即使提供 bird_classifier 也不走 BirdTrace
+        let mut bio1 = StubClassifier::fixed("bioclip", "bird", "山麻雀", 71.0);
+        let mut bt1 = StubClassifier::fixed("birdtrace", "bird", "麻雀", 99.0);
+        let single_bio = classify_single_for_mode(
+            &mut bio1,
+            Some(&mut bt1),
+            &catalog,
+            &img,
+            bbox,
+            0,
+            ClassifierMode::BioClipOnly,
+        );
+        assert_eq!(single_bio.taxon.as_ref().unwrap().cn_name, "山麻雀");
+        assert!(bt1.calls.is_empty());
+
+        let batch_bio = classify_detections_for_mode(
+            &mut bio1,
+            Some(&mut bt1),
+            &catalog,
+            &img,
+            &dets,
+            32,
+            ClassifierMode::BioClipOnly,
+        );
+        assert_eq!(batch_bio[0].taxon.as_ref().unwrap().cn_name, "山麻雀");
+
+        // BirdTraceOnly：直走 BirdTrace，不经过 BioCLIP（含低分鸟框与非鸟框）
+        let mut bio2 = StubClassifier::fixed("bioclip", "plant", "银杏", 75.0);
+        let mut bt2 = StubClassifier::fixed("birdtrace", "bird", "蛎鹬", 99.5);
+        let single_bt = classify_single_for_mode(
+            &mut bio2,
+            Some(&mut bt2),
+            &catalog,
+            &img,
+            bbox,
+            0,
+            ClassifierMode::BirdTraceOnly,
+        );
+        assert_eq!(single_bt.taxon.as_ref().unwrap().cn_name, "蛎鹬");
+        assert!(bio2.calls.is_empty(), "BirdTraceOnly 不应调用 BioCLIP");
+        assert_eq!(bt2.calls, vec![bbox]);
+
+        let batch_bt = classify_detections_for_mode(
+            &mut bio2,
+            Some(&mut bt2),
+            &catalog,
+            &img,
+            &dets,
+            32,
+            ClassifierMode::BirdTraceOnly,
+        );
+        assert_eq!(batch_bt[0].taxon.as_ref().unwrap().cn_name, "蛎鹬");
+        assert!(bio2.calls.is_empty());
     }
 }

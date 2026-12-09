@@ -210,15 +210,13 @@ pub fn start_scan(state_entity: Entity<AppState>, dir: PathBuf, recursive: bool,
                         if let Some(species) = state.stats_selected_species.clone() {
                             select_stats_species(state, &species);
                         }
-                        // 可移动设备（SD/CF/读卡器）绝不在源卡建 `.pt/thumbs`，重定向至本地配置缓存目录。
-                        let thumb_cache_dir = if is_removable {
-                            photo_config::config_dir()
-                                .ok()
-                                .map(|d| d.join("import-thumbs"))
-                        } else {
-                            Some(dir.join(".pt").join("thumbs"))
-                        };
-                        state.image_manager.set_cache_dir(thumb_cache_dir);
+                        // 集中式缩略图缓存（`<config_dir>/thumbs`）：照片目录仅保留轻量 `.pt/data.db`，
+                        // 可再生缩略图与大体积 RAW 母版集中落盘并由后台 LRU 上限管控，绝不污染照片目录或存储卡。
+                        let thumb_cache_dir = photo_config::thumb_cache_dir().ok();
+                        state.image_manager.set_cache_dir(thumb_cache_dir.clone());
+                        if let Some(cache_dir) = thumb_cache_dir {
+                            maybe_prune_central_thumb_cache_async(cache_dir);
+                        }
 
                         // 记录到最近打开，**并写回配置**。
                         let dir_text = dir.to_string_lossy().to_string();
@@ -283,7 +281,10 @@ pub fn start_scan(state_entity: Entity<AppState>, dir: PathBuf, recursive: bool,
                             None
                         };
                         let explicit = pending.as_ref().and_then(|path| {
-                            state.items.iter().position(|meta| meta.primary_path == *path)
+                            state
+                                .items
+                                .iter()
+                                .position(|meta| Path::new(&meta.primary_path) == Path::new(path))
                         });
                         if explicit.is_some_and(|index| !state.display_order.contains(&index)) {
                             // 显式定位不能被旧筛选挡住，也不能在稍后的 EXIF 重算时再次被剔除。
@@ -333,6 +334,9 @@ pub fn start_scan(state_entity: Entity<AppState>, dir: PathBuf, recursive: bool,
         if escalate {
             let _ = async_cx.update(|cx| {
                 state_entity.update(cx, |state, cx| {
+                    if let Some(path) = pending.clone() {
+                        state.pending_select_path = Some(path);
+                    }
                     state.set_status_message("顶层没有照片，已改为包含子目录重新扫描…");
                     cx.notify();
                 });
@@ -507,6 +511,50 @@ pub fn start_thumb_pipeline(state_entity: Entity<AppState>, generation: u64, cx:
     .detach();
 }
 
+/// 后台节流修剪集中式缩略图缓存（默认上限 2 GiB / 30 天，每 10 分钟最多执行一次），绝不阻塞 UI。
+fn maybe_prune_central_thumb_cache_async(cache_dir: PathBuf) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    const PRUNE_INTERVAL_SECS: u64 = 600;
+    static LAST_PRUNE_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let prev = LAST_PRUNE_EPOCH.load(Ordering::Relaxed);
+    if now.saturating_sub(prev) < PRUNE_INTERVAL_SECS {
+        return;
+    }
+    if LAST_PRUNE_EPOCH
+        .compare_exchange(prev, now, Ordering::Relaxed, Ordering::Relaxed)
+        .is_err()
+    {
+        return;
+    }
+
+    std::thread::spawn(move || {
+        match photo_engine::thumbnail::prune_cache_dir(
+            &cache_dir,
+            photo_engine::thumbnail::DEFAULT_THUMB_CACHE_MAX_BYTES,
+            photo_engine::thumbnail::DEFAULT_THUMB_CACHE_MAX_AGE_DAYS,
+        ) {
+            Ok(stats) if stats.removed_files > 0 => {
+                tracing::info!(
+                    "集中缩略图缓存自动修剪：清理 {} 个过期/超限文件，释放 {:.1} MB",
+                    stats.removed_files,
+                    stats.freed_bytes as f64 / (1024.0 * 1024.0)
+                );
+            }
+            Ok(_) => {}
+            Err(e) => {
+                tracing::debug!("集中缩略图缓存修剪跳过: {e}");
+            }
+        }
+    });
+}
+
 /// 后台扫描核心。
 ///
 /// `skip_raw`：可移动设备（SD 卡 / CF / CFexpress / 读卡器）上默认 true——
@@ -521,10 +569,16 @@ async fn do_background_scan(
     global_db: Option<GlobalDb>,
 ) -> Result<(Vec<CaptureMeta>, Option<FolderDb>), String> {
     // 零写卡硬约束：可移动介质绝不创建 `.pt/data.db` 或 WAL，仅当源卡已有库时以只读方式打开。
+    // 开启直接父目录路由：子目录照片读写各自直接父目录的 `.pt/data.db`，消除递归与单开子目录的数据分裂。
     let folder_db = if is_removable {
-        FolderDb::open_readonly_in_dir(dir).ok().flatten()
+        FolderDb::open_readonly_in_dir(dir)
+            .ok()
+            .flatten()
+            .map(FolderDb::with_subdir_routing)
     } else {
-        FolderDb::open_in_dir(dir).ok()
+        FolderDb::open_in_dir(dir)
+            .ok()
+            .map(FolderDb::with_subdir_routing)
     };
 
     if cancel.load(Ordering::Relaxed) {
@@ -565,24 +619,84 @@ async fn do_background_scan(
         });
     }
 
+    // 按直接父目录收集本次扫描涉及的子目录列表与条目（递归模式下每个子目录由自身 `.pt/data.db` 权威托管）
+    let mut sub_entries_by_dir: HashMap<PathBuf, Vec<FileEntry>> = HashMap::new();
+    let mut root_entries: Vec<FileEntry> = Vec::new();
+    for entry in &entries {
+        let parent = entry.full_path.parent().unwrap_or(dir);
+        if parent == dir {
+            root_entries.push(FileEntry {
+                full_path: entry.full_path.clone(),
+                rel_path: entry.rel_path.clone(),
+                file_size: entry.file_size,
+                mtime_ns: entry.mtime_ns,
+                format: entry.format.clone(),
+            });
+        } else if let Some(file_name) = entry.full_path.file_name() {
+            sub_entries_by_dir
+                .entry(parent.to_path_buf())
+                .or_default()
+                .push(FileEntry {
+                    full_path: entry.full_path.clone(),
+                    rel_path: file_name.to_string_lossy().to_string(),
+                    file_size: entry.file_size,
+                    mtime_ns: entry.mtime_ns,
+                    format: entry.format.clone(),
+                });
+        }
+    }
+
     if !is_removable
         && let Some(db) = &folder_db
     {
-        let _ = db.sync_with_scan(&entries, &|_, _| {});
+        let _ = db.sync_with_scan(&root_entries, &|_, _| {});
+        for (sub_dir, sub_entries) in &sub_entries_by_dir {
+            if let Some(sub_db) = db.open_routed_dir(sub_dir) {
+                let _ = sub_db.sync_with_scan(sub_entries, &|_, _| {});
+            }
+        }
     }
 
-    let xmp_rows = folder_db
+    // 先读父库（兼容历史版本写在父库的子目录记录），再以各子目录库按直接父目录覆盖（子库权威优先）
+    let mut xmp_rows = folder_db
         .as_ref()
         .and_then(|db| db.all_xmp_meta().ok())
         .unwrap_or_default();
-    let keyword_rows = folder_db
+    let mut keyword_rows = folder_db
         .as_ref()
         .and_then(|db| db.all_keywords().ok())
         .unwrap_or_default();
-    let exif_rows: HashMap<String, ExifCacheRow> = folder_db
+    let mut exif_rows: HashMap<String, ExifCacheRow> = folder_db
         .as_ref()
         .and_then(|db| db.all_exif().ok())
         .unwrap_or_default();
+
+    if let Some(db) = &folder_db {
+        for sub_dir in sub_entries_by_dir.keys() {
+            let Ok(prefix) = sub_dir.strip_prefix(dir) else {
+                continue;
+            };
+            let prefix_norm = prefix.to_string_lossy().replace('\\', "/");
+            let Some(sub_db) = db.open_routed_dir(sub_dir) else {
+                continue;
+            };
+            if let Ok(rows) = sub_db.all_xmp_meta() {
+                for (k, v) in rows {
+                    xmp_rows.insert(format!("{prefix_norm}/{k}"), v);
+                }
+            }
+            if let Ok(rows) = sub_db.all_keywords() {
+                for (k, v) in rows {
+                    keyword_rows.insert(format!("{prefix_norm}/{k}"), v);
+                }
+            }
+            if let Ok(rows) = sub_db.all_exif() {
+                for (k, v) in rows {
+                    exif_rows.insert(format!("{prefix_norm}/{k}"), v);
+                }
+            }
+        }
+    }
 
     let mut metas: Vec<CaptureMeta> = captures
         .iter()
@@ -590,15 +704,23 @@ async fn do_background_scan(
         .map(|(i, c)| {
             let mut meta = CaptureMeta::from_capture(c, i);
             let primary = &c.source_files[c.primary_index];
-            let key = primary.path.to_string_lossy().to_string();
-            if let Some(xmp) = xmp_rows.get(&key) {
+            let full_key = primary.path.to_string_lossy().to_string();
+            let rel_key = primary
+                .path
+                .strip_prefix(dir)
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_else(|_| full_key.clone());
+            if let Some(xmp) = xmp_rows.get(&rel_key).or_else(|| xmp_rows.get(&full_key)) {
                 meta.enrich_with_xmp(xmp);
             }
-            if let Some(kws) = keyword_rows.get(&key) {
+            if let Some(kws) = keyword_rows
+                .get(&rel_key)
+                .or_else(|| keyword_rows.get(&full_key))
+            {
                 meta.enrich_with_keywords(kws);
             }
-            if let Some(&(size, mtime_ns)) = fingerprints.get(&key)
-                && let Some(row) = exif_rows.get(&key)
+            if let Some(&(size, mtime_ns)) = fingerprints.get(&full_key)
+                && let Some(row) = exif_rows.get(&rel_key).or_else(|| exif_rows.get(&full_key))
                 && row.file_size == size as i64
                 && row.mtime_ns == mtime_ns
             {
@@ -608,13 +730,29 @@ async fn do_background_scan(
         })
         .collect();
 
-    // 填充已有识别记录，并顺带按 rel_path 收集 EXIF 拍摄时间（全局索引的 date_taken 用）
+    // 填充已有识别记录（先父库兼容兜底，再各直接子目录库覆盖），并收集拍摄日期用于同步全局索引
     let mut date_by_rel: HashMap<String, Option<String>> = HashMap::new();
-    if let Some(db) = &folder_db
-        && let Ok(recs) = db.all_recognitions()
-    {
-        let rec_map: HashMap<&str, &photo_domain::Recognition> =
-            recs.iter().map(|(p, r)| (p.as_str(), r)).collect();
+    let mut rec_map: HashMap<String, photo_domain::Recognition> = HashMap::new();
+    if let Some(db) = &folder_db {
+        if let Ok(recs) = db.all_recognitions() {
+            for (rel, rec) in recs {
+                rec_map.insert(rel, rec);
+            }
+        }
+        for sub_dir in sub_entries_by_dir.keys() {
+            let Ok(prefix) = sub_dir.strip_prefix(dir) else {
+                continue;
+            };
+            let prefix_norm = prefix.to_string_lossy().replace('\\', "/");
+            if let Some(sub_db) = db.open_routed_dir(sub_dir)
+                && let Ok(sub_recs) = sub_db.all_recognitions()
+            {
+                for (k, rec) in sub_recs {
+                    rec_map.insert(format!("{prefix_norm}/{k}"), rec);
+                }
+            }
+        }
+
         for meta in metas.iter_mut() {
             let primary_path = Path::new(&meta.primary_path);
             let rel = primary_path
@@ -627,39 +765,64 @@ async fn do_background_scan(
             date_by_rel.insert(rel, meta.date_taken.clone());
         }
 
-        // 全局索引同步：扫描完成 → 当前文件夹识别行全量替换（多主体按主体展开）。
-        // 派生索引的写入是尽力而为（失败只影响统计页数据源，不阻塞主流程）。
+        // 全局索引同步：始终按照片**直接父目录**归属分桶写入 `global.db`，
+        // 避免父目录递归打开与单开子目录在 `species_index` 中产生双份重复统计。
         if let Some(gdb) = &global_db {
-            let folder_str = dir.to_string_lossy().to_string();
-            let mut rows: Vec<SpeciesRow> = Vec::new();
-            let mut stale: Vec<String> = Vec::new();
-            for (rel, rec) in &recs {
+            let mut rows_by_folder: HashMap<String, Vec<SpeciesRow>> = HashMap::new();
+            let mut stale_by_folder: HashMap<String, Vec<String>> = HashMap::new();
+            rows_by_folder.entry(dir.to_string_lossy().to_string()).or_default();
+            for sub_dir in sub_entries_by_dir.keys() {
+                rows_by_folder
+                    .entry(sub_dir.to_string_lossy().to_string())
+                    .or_default();
+            }
+            for (rel, rec) in &rec_map {
+                let (folder_str, file_rel) =
+                    photo_engine::global_db::canonical_photo_key(dir, rel);
                 let date = date_by_rel.get(rel.as_str()).and_then(|d| d.clone());
-                let new_rows = SpeciesRow::from_recognition(&folder_str, rel, rec, date.as_deref());
+                let new_rows =
+                    SpeciesRow::from_recognition(&folder_str, &file_rel, rec, date.as_deref());
                 if new_rows.is_empty() {
                     // 识别表里有记录但无任何物种结论（Unrecognized / 全部主体失败）：
                     // replace_folder 的「磁盘存在就保留」会留着旧行，必须显式清掉
-                    stale.push(rel.clone());
+                    stale_by_folder.entry(folder_str).or_default().push(file_rel);
+                } else {
+                    rows_by_folder.entry(folder_str).or_default().extend(new_rows);
                 }
-                rows.extend(new_rows);
             }
-            let _ = gdb.replace_folder(&folder_str, &rows);
-            if !stale.is_empty() {
-                let _ = gdb.delete_rows(&folder_str, &stale);
+            for (folder_str, rows) in &rows_by_folder {
+                let _ = gdb.replace_folder(folder_str, rows);
+            }
+            for (folder_str, stale) in &stale_by_folder {
+                if !stale.is_empty() {
+                    let _ = gdb.delete_rows(folder_str, stale);
+                }
             }
         }
     }
 
-    // 调整标记回填：只认**非中性**行（显式全零 = 已复位），供网格 / 胶片条「已调整」徽标
-    if let Some(db) = &folder_db
-        && let Ok(rows) = db.all_adjustments()
-    {
+    // 调整标记回填：只认**非中性**行（显式全零 = 已复位），先父库兜底再各子库覆盖
+    if let Some(db) = &folder_db {
+        let mut adj_map = db.all_adjustments().unwrap_or_default();
+        for sub_dir in sub_entries_by_dir.keys() {
+            let Ok(prefix) = sub_dir.strip_prefix(dir) else {
+                continue;
+            };
+            let prefix_norm = prefix.to_string_lossy().replace('\\', "/");
+            if let Some(sub_db) = db.open_routed_dir(sub_dir)
+                && let Ok(sub_adj) = sub_db.all_adjustments()
+            {
+                for (k, params) in sub_adj {
+                    adj_map.insert(format!("{prefix_norm}/{k}"), params);
+                }
+            }
+        }
         for meta in metas.iter_mut() {
             let rel = Path::new(&meta.primary_path)
                 .strip_prefix(dir)
                 .map(|p| p.to_string_lossy().replace('\\', "/"))
                 .unwrap_or_default();
-            if let Some(params) = rows.get(&rel) {
+            if let Some(params) = adj_map.get(&rel) {
                 meta.has_adjustments = !params.is_neutral();
                 meta.has_crop = !params.crop.is_identity();
                 meta.crop_hash = if meta.has_crop {
@@ -674,7 +837,7 @@ async fn do_background_scan(
     Ok((metas, folder_db))
 }
 
-/// 批量把一批 `(绝对路径, date_taken)` 的拍摄日期增量回写全局索引（单次 `all_recognitions` + `upsert_rows`）。
+/// 批量把一批 `(绝对路径, date_taken)` 的拍摄日期增量回写全局索引（按直接父目录路由兼容递归子目录）。
 fn rewrite_index_dates_for_paths(
     folder_db: &FolderDb,
     global_db: &GlobalDb,
@@ -684,26 +847,19 @@ fn rewrite_index_dates_for_paths(
     if items.is_empty() {
         return 0;
     }
-    let Ok(recs) = folder_db.all_recognitions() else {
-        return 0;
-    };
-    if recs.is_empty() {
-        return 0;
-    }
-    let rec_map: HashMap<String, photo_domain::Recognition> = recs.into_iter().collect();
-    let folder_str = folder.to_string_lossy().to_string();
     let mut rows: Vec<SpeciesRow> = Vec::new();
     for &(path, date) in items {
         let Some(rel) = rel_path_of(folder, path) else {
             continue;
         };
-        let Some(rec) = rec_map.get(&rel) else {
+        let Ok(Some(rec)) = folder_db.get_recognition(&rel) else {
             continue;
         };
+        let (folder_str, file_rel) = photo_engine::global_db::canonical_photo_key(folder, &rel);
         rows.extend(SpeciesRow::from_recognition(
             &folder_str,
-            &rel,
-            rec,
+            &file_rel,
+            &rec,
             Some(date),
         ));
     }

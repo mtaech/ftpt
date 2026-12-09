@@ -192,9 +192,17 @@ fn main() {
                                 w.find("import-workspace").role(),
                                 Some(gpui_kit::Role::Dialog)
                             );
+                            let s = session.read(cx);
+                            assert!(s.source.is_none(), "打开导入默认不应自动选中现有目录");
+                            assert!(s.photos.is_empty(), "打开导入默认不应自动展示图片");
+                            assert!(matches!(s.phase, ImportPhase::Idle));
+                            assert!(
+                                w.find("import-empty-pick-source").visible(),
+                                "打开导入默认应停留在选源空态"
+                            );
                         })
                         .unwrap();
-                        println!("OK: 真实 action 打开独立三栏极简暗房导入窗口");
+                        println!("OK: 真实 action 打开独立三栏极简暗房导入窗口（默认未选目录空态）");
 
                         // 3. 扫描测试卡源（18 图组 + 1 视频 = 19 项；photo_00 折叠 JPG+RAW+XMP）
                         cx.update(|cx| {
@@ -218,11 +226,12 @@ fn main() {
                                     19,
                                     "18 图组(含 JPG+RAW 折叠) + 1 视频应为 19 项"
                                 );
-                                assert_eq!(s.selected.len(), 19);
-                                assert_eq!(
-                                    s.selected_file_count, 21,
-                                    "19 主文件 + 1 配对 RAW + 1 XMP = 21 物理文件"
+                                assert!(
+                                    s.selected.is_empty(),
+                                    "选目录扫描完成后默认不应自动勾选"
                                 );
+                                assert_eq!(s.selected_file_count, 0);
+                                assert_eq!(s.selected_bytes, 0);
                                 let p0 = s
                                     .photos
                                     .iter()
@@ -402,6 +411,16 @@ fn main() {
                         click(cx, handle, &format!("import-date-{date2}"));
                         assert_eq!(cx.update(|cx| session.read(cx).visible_len()), 19);
 
+                        click(cx, handle, "import-select-all");
+                        pump(cx, 80).await;
+                        cx.update(|cx| {
+                            let s = session.read(cx);
+                            assert_eq!(s.selected.len(), 19);
+                            assert_eq!(
+                                s.selected_file_count, 21,
+                                "全选后应包含 19 主文件 + 1 配对 RAW + 1 XMP = 21 物理文件"
+                            );
+                        });
                         click(cx, handle, "import-select-none");
                         pump(cx, 80).await;
                         assert!(cx.update(|cx| session.read(cx).selected.is_empty()));

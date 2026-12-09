@@ -90,6 +90,32 @@ pub enum GlobalDbError {
     Migration(#[from] rusqlite_migration::Error),
 }
 
+/// 将 `(base_dir, rel_path)` 规范化为照片**直接父目录 + 文件名**的全局索引键。
+///
+/// 无论从父目录递归扫描/识别（如 `base_dir="/Photos"`, `rel_path="2026-05/a.jpg"`），
+/// 还是直接打开子目录（`base_dir="/Photos/2026-05"`, `rel_path="a.jpg"`），
+/// 两者产出完全一致的 `(folder, rel_path) = ("/Photos/2026-05", "a.jpg")`，
+/// 杜绝递归视图与子目录视图在 `species_index` 中产生双份重复统计。
+pub fn canonical_photo_key(base_dir: &Path, rel_path: &str) -> (String, String) {
+    let norm = rel_path.replace('\\', "/");
+    if let Some((parent_rel, file_name)) = norm.rsplit_once('/')
+        && !parent_rel.is_empty()
+        && !file_name.is_empty()
+    {
+        let mut parent_dir = base_dir.to_path_buf();
+        for seg in parent_rel.split('/') {
+            if !seg.is_empty() {
+                parent_dir.push(seg);
+            }
+        }
+        return (
+            parent_dir.to_string_lossy().to_string(),
+            file_name.to_string(),
+        );
+    }
+    (base_dir.to_string_lossy().to_string(), norm)
+}
+
 /// 全局索引单行（与 species_index 表一一对应；一张照片的多主体展开为多行）。
 #[derive(Debug, Clone)]
 pub struct SpeciesRow {
@@ -303,6 +329,102 @@ impl GlobalDb {
         Ok(())
     }
 
+    /// 巡检清理失效目录/照片记录，并将旧版含子目录的 `rel_path` 归一化为直接父目录键（去重）。
+    ///
+    /// 离线盘保护：若目录位于常见外接挂载根（`/run/media/`、`/media/`、`/mnt/`、`/Volumes/`）
+    /// 或 Windows 上盘符根当前不可达，视为外接硬盘/存储卡临时未插上，**跳过不删**。
+    /// 返回 `(清理的文件夹数, 清理或去重的记录行数)`。
+    pub fn prune_missing_entries(&self) -> Result<(usize, usize), GlobalDbError> {
+        // 阶段 1：持锁快照当前所有 (folder, rel_path) 键，释放锁后再做磁盘 stat，避免阻塞并发查询
+        let pairs: Vec<(String, String)> = {
+            let conn = self.conn.lock();
+            let mut stmt = conn.prepare_cached(
+                "SELECT DISTINCT folder, rel_path FROM species_index",
+            )?;
+            let iter = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            iter.filter_map(|r| r.ok()).collect()
+        };
+        if pairs.is_empty() {
+            return Ok((0, 0));
+        }
+
+        let mut folder_cache: std::collections::HashMap<String, bool> =
+            std::collections::HashMap::new();
+        let mut missing_folders: HashSet<String> = HashSet::new();
+        let mut missing_photos: Vec<(String, String)> = Vec::new();
+        let mut nested_to_normalize: Vec<(String, String, String, String)> = Vec::new();
+
+        for (folder, rel) in pairs {
+            let folder_path = Path::new(&folder);
+            let folder_exists = *folder_cache
+                .entry(folder.clone())
+                .or_insert_with(|| folder_path.is_dir());
+            if !folder_exists {
+                if !is_likely_offline_mount(folder_path) {
+                    missing_folders.insert(folder);
+                }
+                continue;
+            }
+            if !folder_path.join(&rel).exists() {
+                missing_photos.push((folder, rel));
+                continue;
+            }
+            // 若旧版递归扫描曾写入带 `/` 的 rel_path，归一化到直接父目录并去重
+            if rel.contains('/') || rel.contains('\\') {
+                let (canon_folder, canon_rel) = canonical_photo_key(folder_path, &rel);
+                if canon_folder != folder || canon_rel != rel {
+                    nested_to_normalize.push((folder, rel, canon_folder, canon_rel));
+                }
+            }
+        }
+
+        if missing_folders.is_empty()
+            && missing_photos.is_empty()
+            && nested_to_normalize.is_empty()
+        {
+            return Ok((0, 0));
+        }
+
+        let conn = self.conn.lock();
+        let tx = conn.unchecked_transaction()?;
+        let mut removed_rows = 0usize;
+
+        for folder in &missing_folders {
+            removed_rows += tx.execute(
+                "DELETE FROM species_index WHERE folder = ?1",
+                rusqlite::params![folder],
+            )?;
+        }
+        for (folder, rel) in &missing_photos {
+            if missing_folders.contains(folder) {
+                continue;
+            }
+            removed_rows += tx.execute(
+                "DELETE FROM species_index WHERE folder = ?1 AND rel_path = ?2",
+                rusqlite::params![folder, rel],
+            )?;
+        }
+        for (old_folder, old_rel, new_folder, new_rel) in &nested_to_normalize {
+            tx.execute(
+                "INSERT OR IGNORE INTO species_index
+                     (folder, rel_path, subject_index, species_name, confidence, status, date_taken, updated_at)
+                 SELECT ?1, ?2, subject_index, species_name, confidence, status, date_taken, updated_at
+                 FROM species_index
+                 WHERE folder = ?3 AND rel_path = ?4",
+                rusqlite::params![new_folder, new_rel, old_folder, old_rel],
+            )?;
+            removed_rows += tx.execute(
+                "DELETE FROM species_index WHERE folder = ?1 AND rel_path = ?2",
+                rusqlite::params![old_folder, old_rel],
+            )?;
+        }
+
+        tx.commit()?;
+        Ok((missing_folders.len(), removed_rows))
+    }
+
     /// 全库聚合统计：按鸟种分组。排序 = 张数降序，同张数按鸟名升序（稳定确定性）。
     pub fn species_stats(&self) -> Result<Vec<SpeciesStat>, GlobalDbError> {
         let conn = self.conn.lock();
@@ -470,6 +592,28 @@ fn normalize_date_ymd(raw: &str) -> Option<String> {
         return Some(format!("{year:04}-{month:02}"));
     }
     None
+}
+
+/// 判断一个当前不存在的目录路径是否位于可能离线的外接挂载点上（防止拔出移动硬盘/SD 卡时误删全局统计）。
+fn is_likely_offline_mount(path: &Path) -> bool {
+    let norm = path.to_string_lossy().replace('\\', "/");
+    if norm.starts_with("/run/media/")
+        || norm.starts_with("/media/")
+        || norm.starts_with("/mnt/")
+        || norm.starts_with("/Volumes/")
+    {
+        return true;
+    }
+    // Windows 盘符路径（如 `E:/...`）：若盘符根 `E:/` 当前不存在，说明对应磁盘离线
+    if norm.len() >= 3
+        && norm.as_bytes()[0].is_ascii_alphabetic()
+        && norm.as_bytes()[1] == b':'
+        && norm.as_bytes()[2] == b'/'
+    {
+        let drive_root = format!("{}/", &norm[..2]);
+        return !Path::new(&drive_root).exists();
+    }
+    false
 }
 
 #[cfg(test)]
@@ -1083,4 +1227,94 @@ mod tests {
         assert!(db.photos_of_species_with_date("不存在物种").unwrap().is_empty());
     }
 
+    #[test]
+    fn test_canonical_photo_key_normalizes_nested_subdirectories() {
+        let base = Path::new("/photos/2026");
+        assert_eq!(
+            canonical_photo_key(base, "a.jpg"),
+            ("/photos/2026".to_string(), "a.jpg".to_string())
+        );
+        assert_eq!(
+            canonical_photo_key(base, "05/day1/b.jpg"),
+            (
+                base.join("05").join("day1").to_string_lossy().to_string(),
+                "b.jpg".to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn test_prune_missing_entries_cleans_dead_and_dedups_nested_while_protecting_offline() {
+        let tmp = TempDir::new().unwrap();
+        let db = GlobalDb::open(tmp.path()).unwrap();
+
+        let root = tmp.path().join("photos");
+        let sub = root.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let alive = sub.join("alive.jpg");
+        std::fs::write(&alive, b"jpg").unwrap();
+
+        let dead_folder = tmp.path().join("deleted_trip");
+        let offline_folder = "/run/media/huang/SDCARD/DCIM";
+
+        db.upsert_rows(&[
+            // 旧版递归写入的嵌套键 + 子目录直接键（重复统计）
+            row(
+                &root.to_string_lossy(),
+                "sub/alive.jpg",
+                "白鹭",
+                Some(92.0),
+                "confirmed",
+                Some("2026-05-01"),
+            ),
+            row(
+                &sub.to_string_lossy(),
+                "alive.jpg",
+                "白鹭",
+                Some(92.0),
+                "confirmed",
+                Some("2026-05-01"),
+            ),
+            // 存活目录下已删除的照片
+            row(
+                &sub.to_string_lossy(),
+                "gone.jpg",
+                "翠鸟",
+                Some(88.0),
+                "confirmed",
+                None,
+            ),
+            // 已删除的本地目录
+            row(
+                &dead_folder.to_string_lossy(),
+                "x.jpg",
+                "苍鹭",
+                Some(90.0),
+                "confirmed",
+                None,
+            ),
+            // 离线可移动挂载点（必须保留）
+            row(
+                offline_folder,
+                "card.jpg",
+                "黑脸琵鹭",
+                Some(95.0),
+                "confirmed",
+                None,
+            ),
+        ])
+        .unwrap();
+
+        let (pruned_folders, pruned_rows) = db.prune_missing_entries().unwrap();
+        assert_eq!(pruned_folders, 1);
+        assert!(pruned_rows >= 3);
+
+        let stats = db.species_stats().unwrap();
+        let map: std::collections::HashMap<String, i64> =
+            stats.into_iter().map(|s| (s.species_name, s.photo_count)).collect();
+        assert_eq!(map.get("白鹭"), Some(&1), "嵌套重复键应合并为 1 条");
+        assert_eq!(map.get("翠鸟"), None, "已删单张照片应被清理");
+        assert_eq!(map.get("苍鹭"), None, "已删本地目录应被清理");
+        assert_eq!(map.get("黑脸琵鹭"), Some(&1), "离线移动盘记录必须保留");
+    }
 }
